@@ -2,6 +2,29 @@
 
 <!-- version list -->
 
+## v1.15.4 (2026-11-28)
+
+### Bug Fixes
+
+- **model-selection**: Reject offsets that reorder walk-forward anchors
+  ([#535](https://github.com/skfolio/skfolio/pull/535),
+  [`6794f15`](https://github.com/skfolio/skfolio/commit/6794f15e1475ee83afc137ae021c6b959c7e9055))
+
+- **prior**: Keep sub-estimator moments when scaling to the investment horizon
+  ([#538](https://github.com/skfolio/skfolio/pull/538),
+  [`1181483`](https://github.com/skfolio/skfolio/commit/118148305184e4da7cf2bb4b42e6a3b1bf9e8827))
+
+### Testing
+
+- Cover the remaining 23 statements and raise the Codecov target to 99%
+  ([#532](https://github.com/skfolio/skfolio/pull/532),
+  [`b5aa6b5`](https://github.com/skfolio/skfolio/commit/b5aa6b5795faa42679d006d136237b1eea8e1575))
+
+- **model-selection**: Align offset tests with chronological validation
+  ([#541](https://github.com/skfolio/skfolio/pull/541),
+  [`1de6fbc`](https://github.com/skfolio/skfolio/commit/1de6fbc34b1c43548ce854cb4c23da32bdac7ee8))
+
+
 ## v1.15.3 (2026-11-28)
 
 ### Bug Fixes
