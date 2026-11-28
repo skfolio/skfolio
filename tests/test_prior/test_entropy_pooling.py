@@ -1397,17 +1397,19 @@ def test_tnc_default_and_custom_scale_offset(X, monkeypatch):
     np.testing.assert_array_equal(captured["options"]["offset"], np.zeros_like(x0))
 
     # Caller supplies scale without offset: zero offset is populated on a copy.
+    custom_scale = np.linspace(0.5, 1.5, x0.size)
     params_no_offset = {
         "maxfun": 5000,
         "ftol": 1e-11,
         "xtol": 1e-8,
         "gtol": 1e-8,
         "stepmx": 1,
-        "scale": np.ones_like(x0),
+        "scale": custom_scale,
     }
     EntropyPooling(
         solver="TNC", correlation_views=views, solver_params=params_no_offset
     ).fit(X)
+    np.testing.assert_array_equal(captured["options"]["scale"], custom_scale)
     np.testing.assert_array_equal(captured["options"]["offset"], np.zeros_like(x0))
     assert "offset" not in params_no_offset
 
@@ -1448,21 +1450,25 @@ def test_tnc_default_and_custom_scale_offset(X, monkeypatch):
 
 def test_tnc_fixed_equality_views_match_clarabel(X):
     """TNC with unit scale matches CLARABEL on correlation and variance views."""
-    x = np.array(X)
-
-    # Negative correlation view (regression test for issue #534).
+    # This rounding-level perturbation reproduced the TNC line-search failure in #534.
+    noise = np.random.default_rng(13).standard_normal(X.shape)
+    perturbed = X * (1 + 1e-14 * noise)
     corr_views = ["(RRC, WMT) == -0.1"]
-    tnc_corr = EntropyPooling(solver="TNC", correlation_views=corr_views).fit(X)
+    tnc_corr = EntropyPooling(solver="TNC", correlation_views=corr_views).fit(perturbed)
     clarabel_corr = EntropyPooling(solver="CLARABEL", correlation_views=corr_views).fit(
-        X
+        perturbed
     )
-    corr = sm.correlation(x, tnc_corr.return_distribution_.sample_weight)
-    np.testing.assert_almost_equal(corr[16, 18], -0.1, 5)
+    corr = sm.correlation(
+        perturbed.to_numpy(), tnc_corr.return_distribution_.sample_weight
+    )
+    rrc, wmt = X.columns.get_indexer(["RRC", "WMT"])
+    np.testing.assert_almost_equal(corr[rrc, wmt], -0.1, 5)
     np.testing.assert_allclose(
         tnc_corr.relative_entropy_, clarabel_corr.relative_entropy_, rtol=0, atol=5e-6
     )
 
     # Variance views with fixed mean equality constraints.
+    x = X.to_numpy()
     var_views = ["AAPL == prior(AAPL) * 2", "AMD <= prior(AMD) * 0.8"]
     tnc_var = EntropyPooling(solver="TNC", variance_views=var_views).fit(X)
     clarabel_var = EntropyPooling(solver="CLARABEL", variance_views=var_views).fit(X)
@@ -1471,7 +1477,7 @@ def test_tnc_fixed_equality_views_match_clarabel(X):
         x, sample_weight=tnc_var.return_distribution_.sample_weight, biased=True
     )
     np.testing.assert_almost_equal(post_var[0], prior_var[0] * 2, 6)
-    np.testing.assert_almost_equal(post_var[1], prior_var[1] * 0.8, 6)
+    assert post_var[1] <= prior_var[1] * 0.8 + 1e-6
     np.testing.assert_allclose(
         tnc_var.relative_entropy_, clarabel_var.relative_entropy_, rtol=0, atol=5e-6
     )
