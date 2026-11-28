@@ -30,7 +30,7 @@ _ZERO_CONFIDENCE_EPSILON = 1e-16
 
 
 class BlackLitterman(BasePrior):
-    """Black & Litterman estimator.
+    r"""Black & Litterman estimator.
 
     The Black & Litterman model [1]_ takes a Bayesian approach by using a prior estimate
     of the expected asset returns and covariance matrix, which are updated using the
@@ -75,9 +75,13 @@ class BlackLitterman(BasePrior):
         The default (`None`) is to use `EmpiricalPrior(mu_estimator=EquilibriumMu())`.
 
     tau : float, default=0.05
-        Tau controls the degree of uncertainty given to the analyst views. A low value
-        means high uncertainty and will put less weight on the analyst views compared to
-        the prior returns. The default value is `0.05`.
+        Scales the covariance of the prior mean estimate, :math:`\tau \Sigma`.
+        This estimator also scales the view uncertainty matrix (Omega) by `tau`,
+        both by default and when `view_confidences` is provided. As a result, for a
+        positive `tau`, the posterior expected returns do not depend on `tau`, and the
+        adjustment to the prior covariance matrix is proportional to `tau`. Use
+        `view_confidences` to set the uncertainty of individual views.
+        The default value is `0.05`.
         Other common values used in the literature are `1.0` or the inverse of the
         number of observations.
 
