@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v1.15.5 (2026-11-28)
+
+### Bug Fixes
+
+- **prior**: Pass unit scale and zero offset to TNC in EntropyPooling
+  ([#539](https://github.com/skfolio/skfolio/pull/539),
+  [`f76d64f`](https://github.com/skfolio/skfolio/commit/f76d64f8e80541017407146ccdd17b1cf03f7a08))
+
+
 ## v1.15.4 (2026-11-28)
 
 ### Bug Fixes
