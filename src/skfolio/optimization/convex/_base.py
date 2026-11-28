@@ -1856,7 +1856,7 @@ class ConvexOptimization(BaseOptimization, ABC):
         if return_distribution.sample_weight is None:
             risk = cp.sum(v) / n_observations
         else:
-            risk = cp.sum(cp.multiply(return_distribution.sample_weight, v))
+            risk = return_distribution.sample_weight @ v
 
         constraints = [
             ptf_min_acceptable_return * self._scale_constraints
