@@ -21,7 +21,6 @@ from skfolio.prior import (
 )
 from skfolio.prior._entropy_pooling import (
     _extract_prior_assets,
-    _is_tnc_dual_stationary,
     _parse_correlation_view,
     _replace_prior_views,
 )
@@ -1374,57 +1373,108 @@ def test_conflicting_views_primal_solver_error(X):
         model.fit(X)
 
 
-@pytest.mark.parametrize("gradient", [0.0, 1e-3])
-def test_tnc_line_search_failure(X, monkeypatch, gradient):
-    """A failed TNC line search is accepted only at a stationary point."""
+def test_tnc_default_and_custom_scale_offset(X, monkeypatch):
+    """TNC uses unit scale with explicit zero offset by default and guards caller scale."""
     views = ["(RRC, WMT) == -0.1"]
-    expected = EntropyPooling(solver="TNC", correlation_views=views).fit(X)
+    captured = {}
 
-    def line_search_failed(*args, **kwargs):
-        sol = sco.minimize(*args, **kwargs)
+    def spy_minimize(*args, **kwargs):
         if kwargs.get("method") == "TNC":
-            sol.status = ep_module._TNC_LINE_SEARCH_FAILED
-            sol.success = False
-            sol.message = "Linear search failed"
-            sol.jac = np.full_like(sol.jac, gradient)
-        return sol
+            captured["x0"] = kwargs["x0"]
+            captured["options"] = dict(kwargs["options"])
+        return sco.minimize(*args, **kwargs)
 
     monkeypatch.setattr(
         ep_module,
         "sco",
-        types.SimpleNamespace(minimize=line_search_failed, root_scalar=sco.root_scalar),
+        types.SimpleNamespace(minimize=spy_minimize, root_scalar=sco.root_scalar),
     )
-    model = EntropyPooling(solver="TNC", correlation_views=views)
-    if gradient == 0.0:
-        model.fit(X)
-        np.testing.assert_allclose(
-            model.return_distribution_.sample_weight,
-            expected.return_distribution_.sample_weight,
-        )
-    else:
-        with pytest.raises(SolverError, match="Linear search failed"):
-            model.fit(X)
+
+    # Default solver_params: unit scale and explicit zero offset matching x0 shape.
+    EntropyPooling(solver="TNC", correlation_views=views).fit(X)
+    x0 = captured["x0"]
+    np.testing.assert_array_equal(captured["options"]["scale"], np.ones_like(x0))
+    np.testing.assert_array_equal(captured["options"]["offset"], np.zeros_like(x0))
+
+    # Caller supplies scale without offset: zero offset is populated on a copy.
+    params_no_offset = {
+        "maxfun": 5000,
+        "ftol": 1e-11,
+        "xtol": 1e-8,
+        "gtol": 1e-8,
+        "stepmx": 1,
+        "scale": np.ones_like(x0),
+    }
+    EntropyPooling(
+        solver="TNC", correlation_views=views, solver_params=params_no_offset
+    ).fit(X)
+    np.testing.assert_array_equal(captured["options"]["offset"], np.zeros_like(x0))
+    assert "offset" not in params_no_offset
+
+    # Caller supplies scale with offset=None: zero offset is populated on a copy.
+    params_none_offset = {**params_no_offset, "offset": None}
+    EntropyPooling(
+        solver="TNC", correlation_views=views, solver_params=params_none_offset
+    ).fit(X)
+    np.testing.assert_array_equal(captured["options"]["offset"], np.zeros_like(x0))
+    assert params_none_offset["offset"] is None
+
+    # Caller supplies both scale and offset: caller offset is honored unchanged.
+    custom_offset = np.full_like(x0, 0.1)
+    params_custom_offset = {**params_no_offset, "offset": custom_offset}
+    EntropyPooling(
+        solver="TNC", correlation_views=views, solver_params=params_custom_offset
+    ).fit(X)
+    np.testing.assert_array_equal(captured["options"]["offset"], custom_offset)
+
+    # Caller supplies options without scale: replacement semantics are preserved.
+    # Use a mean view (no fixed_equality bounds) so this does not exercise the
+    # unscaled fixed_equality path.
+    params_without_scale = {
+        "maxfun": 5000,
+        "ftol": 1e-11,
+        "xtol": 1e-8,
+        "gtol": 1e-8,
+        "stepmx": 1,
+    }
+    EntropyPooling(
+        solver="TNC",
+        mean_views=["AAPL == 0.001"],
+        solver_params=params_without_scale,
+    ).fit(X)
+    assert "scale" not in captured["options"]
+    assert "offset" not in captured["options"]
 
 
-@pytest.mark.parametrize(
-    "status,x,jac,expected",
-    [
-        # Failed line search with a zero gradient: stationary.
-        (4, [0.5, 1.0], [1e-10, -1e-10], True),
-        # Failed line search away from the optimum.
-        (4, [0.5, 1.0], [1e-10, 1e-3], False),
-        # Gradient pushing against an active lower bound: stationary.
-        (4, [0.5, 0.0], [1e-10, 1e-3], True),
-        # Gradient pointing into the feasible set at the lower bound.
-        (4, [0.5, 0.0], [1e-10, -1e-3], False),
-        # Other failure statuses are never accepted.
-        (3, [0.5, 1.0], [0.0, 0.0], False),
-    ],
-)
-def test_is_tnc_dual_stationary(status, x, jac, expected):
-    sol = sco.OptimizeResult(status=status, x=np.array(x), jac=np.array(jac))
-    bounds = [(None, None), (0, None)]
-    assert _is_tnc_dual_stationary(sol, bounds) is expected
+def test_tnc_fixed_equality_views_match_clarabel(X):
+    """TNC with unit scale matches CLARABEL on correlation and variance views."""
+    x = np.array(X)
+
+    # Negative correlation view (regression test for issue #534).
+    corr_views = ["(RRC, WMT) == -0.1"]
+    tnc_corr = EntropyPooling(solver="TNC", correlation_views=corr_views).fit(X)
+    clarabel_corr = EntropyPooling(solver="CLARABEL", correlation_views=corr_views).fit(
+        X
+    )
+    corr = sm.correlation(x, tnc_corr.return_distribution_.sample_weight)
+    np.testing.assert_almost_equal(corr[16, 18], -0.1, 5)
+    np.testing.assert_allclose(
+        tnc_corr.relative_entropy_, clarabel_corr.relative_entropy_, rtol=0, atol=5e-6
+    )
+
+    # Variance views with fixed mean equality constraints.
+    var_views = ["AAPL == prior(AAPL) * 2", "AMD <= prior(AMD) * 0.8"]
+    tnc_var = EntropyPooling(solver="TNC", variance_views=var_views).fit(X)
+    clarabel_var = EntropyPooling(solver="CLARABEL", variance_views=var_views).fit(X)
+    prior_var = sm.variance(x)
+    post_var = sm.variance(
+        x, sample_weight=tnc_var.return_distribution_.sample_weight, biased=True
+    )
+    np.testing.assert_almost_equal(post_var[0], prior_var[0] * 2, 6)
+    np.testing.assert_almost_equal(post_var[1], prior_var[1] * 0.8, 6)
+    np.testing.assert_allclose(
+        tnc_var.relative_entropy_, clarabel_var.relative_entropy_, rtol=0, atol=5e-6
+    )
 
 
 def test_parse_correlation_view_prior_expression_errors():
