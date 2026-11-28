@@ -23,15 +23,26 @@ def assert_split_equal(split, res):
 
 
 @pytest.mark.parametrize(
-    "freq,freq_offset", [("h", pd.DateOffset(day=1)), ("30min", pd.DateOffset(hour=1))]
+    "freq,freq_offset,test_size,train_size,n_samples",
+    [
+        ("h", pd.DateOffset(day=1), 1, 2, 72),
+        ("30min", pd.DateOffset(hour=1), 1, 2, 72),
+        ("30min", pd.DateOffset(hour=1), 24, 48, 240),
+    ],
 )
 @pytest.mark.parametrize("previous", [False, True])
-def test_walk_forward_rejects_offsets_that_reorder_anchors(freq, freq_offset, previous):
+def test_walk_forward_rejects_offsets_that_reorder_anchors(
+    freq, freq_offset, test_size, train_size, n_samples, previous
+):
     """Replacing date components must not move later anchors before earlier ones."""
-    index = pd.date_range("2024-01-01", periods=72, freq="h")
+    index = pd.date_range("2024-01-01", periods=n_samples, freq="h")
     X = pd.DataFrame({"x": np.zeros(len(index))}, index=index)
     cv = WalkForward(
-        test_size=1, train_size=2, freq=freq, freq_offset=freq_offset, previous=previous
+        test_size=test_size,
+        train_size=train_size,
+        freq=freq,
+        freq_offset=freq_offset,
+        previous=previous,
     )
 
     with pytest.raises(
@@ -1432,23 +1443,22 @@ def test_walk_forward_negative_offset_keeps_last_rebalancing_date(reduce_test):
     assert cv.get_n_splits(X) == len(expected)
 
 
-def test_freq_offset_with_non_monotonic_anchors():
-    """A replacing offset can reorder anchors; windows still stay within the data.
-
-    Snapping half-hourly anchors to hour 1 maps 00:30 to 01:30 but 01:00 to 01:00,
-    so the shifted anchors are not monotonic. Anchors after the last observation
-    must still be dropped, leaving only full test windows inside the index.
-    """
-    index = pd.date_range("2024-01-01", periods=24 * 10, freq="h")
+@pytest.mark.parametrize("previous", [False, True])
+def test_walk_forward_offset_preserves_duplicate_anchors(previous):
+    """Equal shifted dates remain valid and count towards the window sizes."""
+    index = pd.date_range("2024-01-01", periods=6, freq="h")
     X = pd.DataFrame(np.zeros((len(index), 1)), index=index)
     cv = WalkForward(
-        test_size=24, train_size=48, freq="30min", freq_offset=pd.DateOffset(hour=1)
+        test_size=2,
+        train_size=2,
+        freq="30min",
+        freq_offset=pd.DateOffset(minute=0),
+        previous=previous,
     )
-    with pytest.warns(pd.errors.PerformanceWarning):
-        splits = list(cv.split(X))
-    assert splits
-    for train, test in splits:
-        assert len(train) > 0
-        assert len(test) == 24
-        assert train[-1] < test[0]
-        assert test[-1] < len(index)
+
+    splits = list(cv.split(X))
+
+    # Each hour has two equal anchors, so two periods span one observation.
+    expected = [([0], [1]), ([1], [2]), ([2], [3]), ([3], [4])]
+    assert cv.get_n_splits(X) == len(splits) == len(expected)
+    assert_split_equal(splits, expected)
