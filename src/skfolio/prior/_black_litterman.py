@@ -284,6 +284,9 @@ class BlackLitterman(BasePrior):
             - _v @ np.linalg.solve(_a, _v.T)
         )
         self.return_distribution_ = ReturnDistribution(
-            mu=posterior_mu, covariance=posterior_covariance, returns=prior_returns
+            mu=posterior_mu,
+            covariance=posterior_covariance,
+            returns=prior_returns,
+            sample_weight=self.prior_estimator_.return_distribution_.sample_weight,
         )
         return self

@@ -5,7 +5,12 @@ import pytest
 from sklearn import config_context
 
 from skfolio.moments import ImpliedCovariance
-from skfolio.prior import BlackLitterman, EmpiricalPrior, TimeSeriesFactorModel
+from skfolio.prior import (
+    BlackLitterman,
+    EmpiricalPrior,
+    EntropyPooling,
+    TimeSeriesFactorModel,
+)
 from skfolio.utils.equations import equations_to_matrix
 
 
@@ -611,6 +616,16 @@ def test_black_litterman_factor_model(X, factors):
 
     model.fit(X, factors=factors)
     assert model.return_distribution_.covariance.shape == (20, 20)
+
+
+def test_black_litterman_keeps_prior_sample_weight(X):
+    prior = EntropyPooling(cvar_views=["AMD == 0.12"])
+    model = BlackLitterman(views=["AAPL == 0.001"], prior_estimator=prior)
+    model.fit(X)
+    expected = model.prior_estimator_.return_distribution_.sample_weight
+    assert expected is not None
+    assert np.ptp(expected) > 0
+    np.testing.assert_array_equal(model.return_distribution_.sample_weight, expected)
 
 
 def test_metadata_routing(X, implied_vol):
