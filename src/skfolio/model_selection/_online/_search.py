@@ -387,7 +387,8 @@ class BaseOnlineSearch(skb.MetaEstimatorMixin, skb.BaseEstimator, ABC):
 
         self.cv_results_ = cv_results
 
-        # The current refit/scoring mode may not publish every best_* attribute.
+        # We clear results from the previous fit because the current refit/scoring
+        # settings may leave some best_* attributes unset.
         for name in ("best_index_", "best_params_", "best_score_", "best_estimator_"):
             if hasattr(self, name):
                 delattr(self, name)
