@@ -2,6 +2,24 @@
 
 <!-- version list -->
 
+## v1.15.7 (2026-11-29)
+
+### Bug Fixes
+
+- **model-selection**: Clear stale online search results
+  ([#528](https://github.com/skfolio/skfolio/pull/528),
+  [`4f9d61c`](https://github.com/skfolio/skfolio/commit/4f9d61c74dec9b978c832fb37e2a3b498c98436c))
+
+- **prior**: Keep the prior's sample weights in BlackLitterman
+  ([#543](https://github.com/skfolio/skfolio/pull/543),
+  [`99fd5b4`](https://github.com/skfolio/skfolio/commit/99fd5b4267bcf0374197299790bee86d967d0d87))
+
+### Documentation
+
+- **readme**: Fix broken DOI badge ([#546](https://github.com/skfolio/skfolio/pull/546),
+  [`69fa720`](https://github.com/skfolio/skfolio/commit/69fa720d18f01ca93ebe54a0bd5de588ca8fdf95))
+
+
 ## v1.15.6 (2026-11-29)
 
 ### Bug Fixes
