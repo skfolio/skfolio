@@ -1,0 +1,73 @@
+# Temporary evidence collection for the test-suite performance specification.
+name: CI performance investigation
+
+on:
+  push:
+    branches: [chore/no-ref/speed-up-test-suite]
+    paths:
+      - .github/workflows/ci-performance-investigation.yml
+      - .github/scripts/benchmark_test_suite.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  UV_PYTHON_DOWNLOADS: never
+
+jobs:
+  benchmark:
+    name: Benchmark (${{ matrix.os }}, ${{ matrix.python }} • ${{ matrix.deps }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-latest, python: "3.10", deps: min}
+          - {os: ubuntu-latest, python: "3.10", deps: latest}
+          - {os: ubuntu-latest, python: "3.11", deps: latest}
+          - {os: ubuntu-latest, python: "3.12", deps: latest}
+          - {os: ubuntu-latest, python: "3.13", deps: latest}
+          - {os: ubuntu-latest, python: "3.14", deps: latest}
+          - {os: macos-latest, python: "3.14", deps: latest}
+          - {os: windows-latest, python: "3.14", deps: latest}
+    env:
+      UV_PYTHON: ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: latest
+      - name: Install the CI environment
+        run: |
+          uv venv
+          if [ "${{ matrix.deps }}" = "min" ]; then
+            uv pip compile pyproject.toml --python .venv --resolution lowest-direct --python-version "$UV_PYTHON" --output-file "$RUNNER_TEMP/minimum-runtime.txt"
+            uv pip install --python .venv --editable . --group dev --constraint "$RUNNER_TEMP/minimum-runtime.txt"
+          else
+            uv pip install --python .venv --upgrade --editable . --group dev
+          fi
+          uv pip check --python .venv
+          uv pip freeze --python .venv
+      - name: Compare identical suites in both orders
+        run: |
+          if [ "${{ matrix.os }}" = "ubuntu-latest" ] && [ "${{ matrix.python }}" = "3.14" ]; then
+            uv run --no-sync python .github/scripts/benchmark_test_suite.py --coverage --output benchmark-results
+          else
+            uv run --no-sync python .github/scripts/benchmark_test_suite.py --output benchmark-results
+          fi
+      - name: Retain timings and test outcomes
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: benchmark-${{ matrix.os }}-${{ matrix.python }}-${{ matrix.deps }}
+          path: benchmark-results/
+          retention-days: 14
