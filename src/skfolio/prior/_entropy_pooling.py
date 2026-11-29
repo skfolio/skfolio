@@ -1096,18 +1096,29 @@ class EntropyPooling(BasePrior):
         # We use TNC as it often outperforms L-BFGS-B on EP problems because
         # it builds (implicitly) true curvature information via Hessian-vector products,
         # whereas L-BFGS-B only ever uses a low-rank quasi-Newton approximation.
-        # We set stepmx=1 to avoid large solver defaults when the bounds are not None.
-        solver_params = (
-            self.solver_params
-            if self.solver_params is not None
-            else {
+        # Columns of `a` are already normalized to unit L2 norm in `_add_constraint`.
+        # We pass unit `scale` and zero `offset` so TNC does not rescale
+        # interval-bounded `fixed_equality` multipliers by `up - low = 2000`. Supplying
+        # `offset` explicitly also avoids an uninitialized-offset bug in SciPy < 1.18
+        # when `scale` is provided without `offset`.
+        # We set `stepmx=1` to avoid large solver defaults when bounds are present.
+        if self.solver_params is None:
+            solver_params = {
                 "maxfun": 5000,
                 "ftol": 1e-11,
                 "xtol": 1e-8,
                 "gtol": 1e-8,
                 "stepmx": 1,
+                "scale": np.ones_like(b),
+                "offset": np.zeros_like(b),
             }
-        )
+        else:
+            solver_params = dict(self.solver_params)
+            if (
+                solver_params.get("scale") is not None
+                and solver_params.get("offset") is None
+            ):
+                solver_params["offset"] = np.zeros_like(b)
 
         sol = sco.minimize(
             func,
