@@ -30,7 +30,7 @@ _ZERO_CONFIDENCE_EPSILON = 1e-16
 
 
 class BlackLitterman(BasePrior):
-    """Black & Litterman estimator.
+    r"""Black & Litterman estimator.
 
     The Black & Litterman model [1]_ takes a Bayesian approach by using a prior estimate
     of the expected asset returns and covariance matrix, which are updated using the
@@ -71,15 +71,17 @@ class BlackLitterman(BasePrior):
     prior_estimator : BasePrior, optional
         The assets' :ref:`prior estimator <prior>`. It is used to estimate
         the :class:`~skfolio.prior.ReturnDistribution` containing estimates of
-        expected asset returns, covariance matrix, returns and Cholesky decomposition.
+        expected asset returns, covariance matrix, returns, and optional sample
+        weights.
         The default (`None`) is to use `EmpiricalPrior(mu_estimator=EquilibriumMu())`.
 
     tau : float, default=0.05
-        Tau controls the degree of uncertainty given to the analyst views. A low value
-        means high uncertainty and will put less weight on the analyst views compared to
-        the prior returns. The default value is `0.05`.
-        Other common values used in the literature are `1.0` or the inverse of the
-        number of observations.
+        Scaling factor :math:`\tau > 0` for the uncertainty of the prior expected
+        returns (:math:`\tau \Sigma`). It scales the estimation uncertainty added to
+        the prior covariance matrix and leaves the posterior expected returns
+        unchanged. Use `view_confidences` to control view weights. The default value
+        is `0.05`. Other common values in the literature are `1.0` or
+        `1 / n_observations`.
 
     view_confidences : array-like of floats of shape (n_views,), optional
         Instead of using a diagonal uncertainty matrix (Omega) proportional to the prior
@@ -94,8 +96,12 @@ class BlackLitterman(BasePrior):
     ----------
     return_distribution_ : ReturnDistribution
         Fitted :class:`~skfolio.prior.ReturnDistribution` to be used by the optimization
-        estimators, containing the asset returns distribution and posterior Black &
-        Litterman moments estimation.
+        estimators. `mu` and `covariance` contain the posterior Black & Litterman
+        moments, while `returns` and `sample_weight` are forwarded unchanged from
+        `prior_estimator_`. Risk measures computed from `returns` (such as CVaR, EVaR,
+        or CDaR) therefore depend on the prior distribution rather than `views`. To
+        apply views to scenario-based risk measures, use
+        :class:`~skfolio.prior.EntropyPooling`.
 
     groups_ : ndarray of shape(n_groups, n_assets)
         Assets names and groups converted to an 2D array.
@@ -200,9 +206,10 @@ class BlackLitterman(BasePrior):
         # fitting prior estimator
         self.prior_estimator_.fit(X, y, **routed_params.prior_estimator.fit)
 
-        prior_mu = self.prior_estimator_.return_distribution_.mu
-        prior_covariance = self.prior_estimator_.return_distribution_.covariance
-        prior_returns = self.prior_estimator_.return_distribution_.returns
+        prior_dist = self.prior_estimator_.return_distribution_
+        prior_mu = prior_dist.mu
+        prior_covariance = prior_dist.covariance
+        prior_returns = prior_dist.returns
 
         # we validate after all models have been fitted to keep features names
         # information.
@@ -284,6 +291,9 @@ class BlackLitterman(BasePrior):
             - _v @ np.linalg.solve(_a, _v.T)
         )
         self.return_distribution_ = ReturnDistribution(
-            mu=posterior_mu, covariance=posterior_covariance, returns=prior_returns
+            mu=posterior_mu,
+            covariance=posterior_covariance,
+            returns=prior_returns,
+            sample_weight=prior_dist.sample_weight,
         )
         return self
