@@ -1,7 +1,7 @@
 # -----------------------------------------------------------------------------
 # Continuous Integration
 #
-# Stages:
+# Independent jobs:
 #   1. Lint & format, type check (ty)
 #   2. Full test matrix on Linux
 #        • Latest deps on all supported Pythons
@@ -134,10 +134,17 @@ jobs:
   tests-linux:
     name: Tests (Linux, ${{ matrix.python-version }} • ${{ matrix.deps }})
     runs-on: ubuntu-latest
-    needs: lint
     timeout-minutes: 50
     env:
       UV_PYTHON: ${{ matrix.python-version }}
+      # We limit nested parallelism so the four pytest workers do not compete
+      # with large numerical thread pools and joblib process pools.
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      BLIS_NUM_THREADS: "1"
+      VECLIB_MAXIMUM_THREADS: "1"
+      LOKY_MAX_CPU_COUNT: "2"
     permissions:
       contents: read
       # Authenticate protected-branch uploads without exposing a repository token.
@@ -202,12 +209,24 @@ jobs:
       # dependencies selected for the minimum/latest compatibility checks.
       - name: Run tests
         if: ${{ !(matrix.python-version == env.MAIN_PYTHON && matrix.deps == 'latest') }}
-        run: uv run --no-sync pytest -q tests
+        run: uv run --no-sync pytest -q tests --durations=50 --junitxml=test-results.xml
 
       # Coverage on a single representative job (Py MAIN_PYTHON + latest)
       - name: Run tests with coverage (main Python • latest only)
         if: ${{ matrix.python-version == env.MAIN_PYTHON && matrix.deps == 'latest' }}
-        run: uv run --no-sync pytest -q --cov=skfolio --cov-report=xml
+        run: uv run --no-sync pytest -q --cov=skfolio --cov-report=xml --durations=50 --junitxml=test-results.xml
+
+      # Timing reports remain useful after failures, but an upload outage
+      # should not change the test job's result.
+      - name: Upload test timings
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          name: test-results-linux-${{ matrix.python-version }}-${{ matrix.deps }}
+          path: test-results.xml
+          retention-days: 7
 
       # Upload failures block same-repo pull requests, where they reveal an
       # authentication or configuration regression before it reaches `main`.
@@ -238,7 +257,6 @@ jobs:
   tests-os:
     name: Cross-OS (${{ matrix.os }} • latest)
     runs-on: ${{ matrix.os }}
-    needs: lint
     timeout-minutes: 50
     strategy:
       fail-fast: false
@@ -272,7 +290,17 @@ jobs:
         run: uv pip check --python .venv
 
       - name: Run tests
-        run: uv run --no-sync pytest -q tests
+        run: uv run --no-sync pytest -q tests --durations=50 --junitxml=test-results.xml
+
+      - name: Upload test timings
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          name: test-results-${{ matrix.os }}-${{ env.MAIN_PYTHON }}-latest
+          path: test-results.xml
+          retention-days: 7
 
 # -----------------------------------------------------------------------------
 # 4) Documentation build
@@ -280,7 +308,6 @@ jobs:
   docs:
     name: Docs build (Linux)
     runs-on: ubuntu-latest
-    needs: lint
     timeout-minutes: 10
 
     steps:
