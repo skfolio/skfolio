@@ -2,6 +2,20 @@
 
 <!-- version list -->
 
+## v1.15.6 (2026-11-29)
+
+### Bug Fixes
+
+- **optimization**: Ignore risk_free_rate in FLPM constraint
+  ([#526](https://github.com/skfolio/skfolio/pull/526),
+  [`5f817b3`](https://github.com/skfolio/skfolio/commit/5f817b378e9db84250351ad0f9d6e16e2190c8be))
+
+### Documentation
+
+- **readme**: Update introduction ([#545](https://github.com/skfolio/skfolio/pull/545),
+  [`0b15322`](https://github.com/skfolio/skfolio/commit/0b15322396a021798697893804cbdafff3107a80))
+
+
 ## v1.15.5 (2026-11-28)
 
 ### Bug Fixes
