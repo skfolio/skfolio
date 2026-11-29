@@ -647,44 +647,44 @@ def _check_vine_output(model, expected_marginals, expected_trees):
 
 
 def test_vine_copula(X, expected_marginals, expected_trees):
-    # s = time.time()
     model = VineCopula(n_jobs=-1, max_depth=None)
     model.fit(X)
-    # e = time.time()
-    # assert (e - s) < 20 # For local sanity check
-    # 10s
     _check_vine_output(model, expected_marginals, expected_trees)
-    sample = model.sample(n_samples=1000)
-    assert sample.shape == (1000, 20)
+
+    # The shape and plotting checks only need a small batch of samples.
+    n_samples = 100
+    sample = model.sample(n_samples=n_samples)
+    assert sample.shape == (n_samples, 20)
     with pytest.warns(UserWarning, match="^When performing conditional sampling"):
         sample = model.sample(
-            n_samples=1000,
+            n_samples=n_samples,
             conditioning={
                 0: -0.4,
                 1: (None, -0.5),
-                2: np.full(1000, -0.3),
+                2: np.full(n_samples, -0.3),
             },
         )
-        assert sample.shape == (1000, 20)
+        assert sample.shape == (n_samples, 20)
 
     _ = model.fitted_repr
 
-    _ = model.plot_scatter_matrix(X)
+    _ = model.plot_scatter_matrix(X, n_samples=n_samples)
     with pytest.warns(UserWarning, match="^When performing conditional sampling"):
         _ = model.plot_scatter_matrix(
+            n_samples=n_samples,
             conditioning={
                 0: -0.4,
                 1: (None, -0.5),
-                2: np.full(1000, -0.3),
+                2: np.full(n_samples, -0.3),
             },
         )
         _ = model.plot_marginal_distributions(
-            X,
-            n_samples=len(X),
+            X.iloc[:n_samples],
+            n_samples=n_samples,
             conditioning={
                 0: -0.4,
                 1: (None, -0.5),
-                2: np.full(len(X), -0.3),
+                2: np.full(n_samples, -0.3),
             },
         )
     model.display_vine()
