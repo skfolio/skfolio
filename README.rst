@@ -53,10 +53,9 @@
 
 .. skfolio-shared-introduction-start
 
-**skfolio** is a Python library for portfolio optimization, factor model construction,
-and risk management built on top of scikit-learn. It offers a unified interface and
-tools compatible with scikit-learn to build, fine-tune, cross-validate, and stress-test
-portfolio models.
+**skfolio** is a Python library for portfolio optimization and risk models, built on
+scikit-learn. It offers a unified interface and tools compatible with scikit-learn to
+build, fine-tune, cross-validate, and stress-test portfolio and factor models.
 
 It is distributed under the open-source 3-Clause BSD license.
 
