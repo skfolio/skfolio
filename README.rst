@@ -39,7 +39,7 @@
 .. |Discord| image:: https://img.shields.io/badge/Discord-Join%20Chat-5865F2?logo=discord&logoColor=white
    :target: https://discord.gg/Bu7EtNYugS
 
-.. |DOI| image:: https://zenodo.org/badge/731792488.svg
+.. |DOI| image:: https://img.shields.io/badge/DOI-10.5281%2Fzenodo.16148630-blue.svg
    :target: https://doi.org/10.5281/zenodo.16148630
 
 
@@ -53,10 +53,9 @@
 
 .. skfolio-shared-introduction-start
 
-**skfolio** is a Python library for portfolio optimization, factor model construction,
-and risk management built on top of scikit-learn. It offers a unified interface and
-tools compatible with scikit-learn to build, fine-tune, cross-validate, and stress-test
-portfolio models.
+**skfolio** is a Python library for portfolio optimization and risk models, built on
+scikit-learn. It offers a unified interface and tools compatible with scikit-learn to
+build, fine-tune, cross-validate, and stress-test portfolio and factor models.
 
 It is distributed under the open-source 3-Clause BSD license.
 
