@@ -4,7 +4,9 @@ import numpy as np
 import pytest
 from sklearn import config_context
 
+from skfolio import RiskMeasure
 from skfolio.moments import ImpliedCovariance
+from skfolio.optimization import MeanRisk
 from skfolio.prior import (
     BlackLitterman,
     EmpiricalPrior,
@@ -619,6 +621,9 @@ def test_black_litterman_factor_model(X, factors):
 
 
 def test_black_litterman_keeps_prior_sample_weight(X):
+    default_model = BlackLitterman(views=["AAPL == 0.001"]).fit(X)
+    assert default_model.return_distribution_.sample_weight is None
+
     prior = EntropyPooling(cvar_views=["AMD == 0.12"])
     model = BlackLitterman(views=["AAPL == 0.001"], prior_estimator=prior)
     model.fit(X)
@@ -626,6 +631,19 @@ def test_black_litterman_keeps_prior_sample_weight(X):
     assert expected is not None
     assert np.ptp(expected) > 0
     np.testing.assert_array_equal(model.return_distribution_.sample_weight, expected)
+
+    # Downstream scenario-based optimization uses the forwarded sample weights
+    X_sub = X.iloc[-500:, :8]
+    opt_prior = MeanRisk(risk_measure=RiskMeasure.CVAR, prior_estimator=prior).fit(
+        X_sub
+    )
+    opt_bl = MeanRisk(
+        risk_measure=RiskMeasure.CVAR,
+        prior_estimator=BlackLitterman(views=["AAPL == 0.001"], prior_estimator=prior),
+    ).fit(X_sub)
+    opt_unweighted = MeanRisk(risk_measure=RiskMeasure.CVAR).fit(X_sub)
+    np.testing.assert_allclose(opt_bl.weights_, opt_prior.weights_, atol=1e-5)
+    assert not np.allclose(opt_bl.weights_, opt_unweighted.weights_, atol=1e-3)
 
 
 def test_metadata_routing(X, implied_vol):
