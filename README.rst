@@ -39,7 +39,7 @@
 .. |Discord| image:: https://img.shields.io/badge/Discord-Join%20Chat-5865F2?logo=discord&logoColor=white
    :target: https://discord.gg/Bu7EtNYugS
 
-.. |DOI| image:: https://zenodo.org/badge/731792488.svg
+.. |DOI| image:: https://img.shields.io/badge/DOI-10.5281%2Fzenodo.16148630-blue.svg
    :target: https://doi.org/10.5281/zenodo.16148630
 
 
