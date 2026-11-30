@@ -3343,3 +3343,12 @@ class TestEmpiricalCovarianceSampleWeight:
         )
         np.testing.assert_allclose(model.return_distribution_.mu, X.mean(axis=0))
         assert model.return_distribution_.sample_weight is None
+
+
+@pytest.mark.parametrize("estimator_class", [LedoitWolf, OAS, ShrunkCovariance])
+def test_fit_rejects_sample_weight(estimator_class):
+    # These estimators have no weighted fit: passing sample weights must raise,
+    # as in scikit-learn, rather than being silently ignored.
+    X = np.random.default_rng(0).normal(size=(100, 3))
+    with pytest.raises(TypeError, match="sample_weight"):
+        estimator_class().fit(X, sample_weight=np.arange(100.0))
