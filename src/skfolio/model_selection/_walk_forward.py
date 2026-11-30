@@ -602,6 +602,50 @@ def _split_by_calendar(
         yield train_indices, test_indices
 
 
+def _fixed_grid_start(
+    origin: pd.Timestamp, lower: pd.Timestamp, freq: str | pd.offsets.BaseOffset
+) -> pd.Timestamp:
+    """Align a backward extension of a fixed-frequency schedule to its original grid."""
+    step = pd.tseries.frequencies.to_offset(freq)
+    if isinstance(step, pd.offsets.Tick | pd.offsets.Day):
+        duration = pd.Timedelta(step)
+    elif isinstance(step, pd.offsets.Week) and step.weekday is None:
+        duration = pd.Timedelta(weeks=step.n)
+    elif type(step) is pd.DateOffset and all(
+        unit
+        in {
+            "weeks",
+            "days",
+            "hours",
+            "minutes",
+            "seconds",
+            "milliseconds",
+            "microseconds",
+            "nanoseconds",
+        }
+        or (unit in {"months", "years"} and value == 0)
+        for unit, value in step.kwds.items()
+    ):
+        local = lower.tz_localize(None)
+        duration = (local + step) - local
+    else:
+        return lower
+
+    if step.normalize or duration <= pd.Timedelta(0):
+        return lower
+    if origin.tz is None or (
+        isinstance(step, pd.offsets.Tick) and not isinstance(step, pd.offsets.Day)
+    ):
+        return lower + (origin - lower) % duration  # ty: ignore[unsupported-operator]
+
+    # The search bound can fall in a repeated hour between two valid anchors.
+    anchors = pd.date_range(origin, lower, freq=-step, ambiguous="NaT")
+    if anchors.hasnans:
+        # An actual anchor is ambiguous. Propagate the native scheduling error.
+        anchors = pd.date_range(origin, lower, freq=-step)
+    return anchors[-1]
+
+
 def _calendar_window_bounds(
     train_size: int | pd.offsets.BaseOffset | dt.timedelta,
     test_size: int,
@@ -687,6 +731,8 @@ def _calendar_window_bounds(
         # the anchor range is extended on both sides before shifting.
         start = min(start, start - freq_offset)
         anchor_end = max(end, end - freq_offset)
+        if start < ts_index[0]:
+            start = _fixed_grid_start(ts_index[0], start, freq)
 
     date_range = pd.date_range(start=start, end=anchor_end, freq=freq)
     if freq_offset is not None:
