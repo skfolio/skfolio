@@ -1237,7 +1237,7 @@ def correlation(X: ArrayLike, sample_weight: FloatArray | None = None) -> FloatA
         if not sample_weight.any():
             return np.full((n_assets, n_assets), np.nan)
         sample_weight = _normalize_sample_weight(sample_weight)
-    cov = np.cov(X, rowvar=False, aweights=sample_weight)
+    cov = np.atleast_2d(np.cov(X.T, aweights=sample_weight))
     std = np.sqrt(np.diag(cov))
     return cov / np.outer(std, std)
 

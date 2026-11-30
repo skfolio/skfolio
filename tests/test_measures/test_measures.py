@@ -1470,6 +1470,15 @@ def test_correlation(returns, sample_weight, expected):
     )
 
 
+@pytest.mark.parametrize("sample_weight", [None, np.array([1.0, 2.0, 3.0])])
+def test_correlation_single_asset(sample_weight):
+    returns = np.array([[0.01], [0.03], [-0.02]])
+    result = skm.correlation(returns, sample_weight=sample_weight)
+
+    assert result.shape == (1, 1)
+    np.testing.assert_allclose(result, [[1.0]])
+
+
 def test_correlation_with_zero_sample_weight_is_nan():
     returns = np.array([[0.01, 0.02], [-0.01, 0.03], [0.02, -0.01]])
     result = skm.correlation(returns, sample_weight=np.zeros(3))
