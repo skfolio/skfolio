@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import UserList
 from collections.abc import Iterator
 from types import SimpleNamespace
 
@@ -68,6 +69,159 @@ def test_check_method_params_slices_mixed_metadata(container, columns):
     np.testing.assert_array_equal(
         fitted["asset_metadata"], asset_metadata[train][:, columns]
     )
+
+
+@pytest.mark.parametrize("axis", [0, 1])
+def test_check_method_params_preserves_non_sample_metadata(axis):
+    X = np.arange(24).reshape(6, 4)
+    params = {
+        "scale": 2.0,
+        "enabled": False,
+        "optional": None,
+        "callback": np.sum,
+        "options": {"mode": "fixed"},
+        "reference": np.arange(2),
+        "labels": ["a", "b"],
+    }
+    indices = np.array([3, 1])
+
+    result = _check_method_params(X, params, indices=indices, axis=axis)
+    for key, value in params.items():
+        assert result[key] is value
+
+
+@pytest.mark.parametrize("container", [list, tuple, UserList])
+def test_check_method_params_accepts_sequence_X(container):
+    X = container([[1, 2], [3, 4], [5, 6]])
+    result = _check_method_params(
+        X, {"sample_weight": [1.0, 2.0, 3.0]}, indices=np.array([2, 0])
+    )
+    np.testing.assert_array_equal(result["sample_weight"], [3.0, 1.0])
+
+
+@pytest.mark.parametrize("container", [list, tuple, UserList])
+@pytest.mark.parametrize("axis", [0, 1])
+def test_check_method_params_preserves_sequences_without_selection(container, axis):
+    X = np.arange(6).reshape(3, 2)
+    metadata = container([[1, "a"], [2, "b"], [3, "c"]])
+    result = _check_method_params(
+        X, {"metadata": metadata, "sparse_metadata": sp.coo_matrix(X)}, axis=axis
+    )
+
+    assert result["metadata"] is metadata
+    assert result["sparse_metadata"].format == "csr"
+    np.testing.assert_array_equal(result["sparse_metadata"].toarray(), X)
+
+
+@pytest.mark.parametrize("container", [list, tuple, UserList])
+@pytest.mark.parametrize("column_indices", [None, np.array([3, 1])])
+@pytest.mark.parametrize(
+    "values",
+    [
+        pytest.param([1, "a", 2, "b", 3, "c"], id="mixed"),
+        pytest.param([[1], [2, 3], [], [4], [5, 6, 7], [8]], id="ragged"),
+    ],
+)
+@pytest.mark.parametrize(
+    "indices, positions",
+    [
+        (None, [0, 1, 2, 3, 4, 5]),
+        (slice(1, 5, 2), [1, 3]),
+        (np.array([5, 2, 0]), [5, 2, 0]),
+        (np.array([True, False, True, False, False, True]), [0, 2, 5]),
+    ],
+)
+def test_check_method_params_preserves_sequence_elements(
+    container, column_indices, values, indices, positions
+):
+    X = np.arange(24).reshape(6, 4)
+    params = {"metadata": container(values)}
+
+    if column_indices is not None:
+        selected = _check_method_params(X, params, indices=column_indices, axis=1)
+        assert selected["metadata"] is params["metadata"]
+        params = selected
+
+    result = _check_method_params(X, params, indices=indices)["metadata"]
+    expected_type = container if indices is None or isinstance(indices, slice) else list
+    assert type(result) is expected_type
+    for actual_value, position in zip(result, positions, strict=True):
+        assert actual_value is values[position]
+
+
+@pytest.mark.parametrize("value", [np.array(2.0), np.float64(2.0)])
+def test_check_method_params_rejects_zero_dimensional_arrays(value):
+    with pytest.raises(TypeError, match="at least one dimension"):
+        _check_method_params(np.zeros((6, 4)), {"metadata": value})
+
+
+def test_check_method_params_accepts_array_protocol():
+    class ArrayOnly:
+        def __array__(self, dtype=None, copy=None):
+            return np.array([1, 2, 3, 4, 5, 6], dtype=dtype)
+
+    result = _check_method_params(
+        np.zeros((6, 4)), {"metadata": ArrayOnly()}, indices=np.array([5, 2, 0])
+    )
+    np.testing.assert_array_equal(result["metadata"], [6, 3, 1])
+
+
+@pytest.mark.parametrize("container", [list, tuple])
+@pytest.mark.parametrize("index", [1, np.int64(1)])
+def test_safe_indexing_sequence_scalar(container, index):
+    values = container([{"a": 1}, {"b": 2}, {"c": 3}])
+    assert safe_indexing(values, index) is values[1]
+
+
+@pytest.mark.parametrize("container", [list, tuple, UserList])
+def test_safe_indexing_sequence_nullable_boolean_mask(container):
+    values = container(["a", "b", "c", "d"])
+    indices = pd.array([True, False, True, False], dtype="boolean")
+
+    assert safe_indexing(values, indices) == ["a", "c"]
+
+
+def test_check_method_params_slices_sparse_metadata():
+    X = np.arange(24).reshape(6, 4)
+    params = {"metadata": sp.coo_matrix(X)}
+    columns = np.array([3, 1])
+    train = np.array([5, 2, 0])
+
+    selected = _check_method_params(X, params, indices=columns, axis=1)
+    result = _check_method_params(X, selected, indices=train)["metadata"]
+
+    assert sp.isspmatrix_csr(result)
+    np.testing.assert_array_equal(result.toarray(), X[train][:, columns])
+
+
+def test_check_method_params_keeps_sparse_weights_indexable():
+    weights = np.arange(6, dtype=float)
+    result = _check_method_params(
+        np.zeros((6, 4)),
+        {"sample_weight": sp.coo_array(weights)},
+        indices=np.array([3, 1]),
+        axis=1,
+    )
+
+    assert result["sample_weight"].format == "csr"
+    np.testing.assert_array_equal(result["sample_weight"].toarray(), weights)
+
+
+def test_check_method_params_propagates_column_index_errors():
+    X = np.arange(24).reshape(6, 4)
+    with pytest.raises(IndexError):
+        _check_method_params(X, {"metadata": X.tolist()}, indices=np.array([4]), axis=1)
+
+
+@pytest.mark.parametrize("axis", [0, 1])
+def test_check_method_params_keeps_numpy_slice_views(axis):
+    X = np.arange(24).reshape(6, 4)
+    result = _check_method_params(X, {"metadata": X}, indices=slice(1, 3), axis=axis)
+
+    np.testing.assert_array_equal(
+        result["metadata"], X[1:3] if axis == 0 else X[:, 1:3]
+    )
+    assert np.shares_memory(result["metadata"], X)
 
 
 @pytest.mark.parametrize("offset", [-1.002e-5, -1e-5, 0, 1e-5, 1.002e-5])
@@ -743,6 +897,37 @@ def test_safe_indexing_dataframe_slice(axis, indices):
 
     expected = X.iloc[indices] if axis == 0 else X.iloc[:, indices]
     pd.testing.assert_frame_equal(result, expected)
+
+
+@pytest.mark.parametrize("as_series, axis", [(False, 0), (False, 1), (True, 0)])
+@pytest.mark.parametrize(
+    "indices",
+    [
+        1,
+        np.int64(1),
+        [True, False, True, False],
+        np.array([True, False, True, False]),
+        pd.array([True, False, True, False], dtype="boolean"),
+        [3, 1],
+        np.array([3, 1]),
+    ],
+)
+def test_safe_indexing_pandas_positional(as_series, axis, indices):
+    X = pd.DataFrame(
+        np.arange(16).reshape(4, 4), index=list("dcba"), columns=list("DCBA")
+    )
+    if as_series:
+        X = X["D"]
+
+    result = safe_indexing(X, indices, axis=axis)
+    expected = X.iloc[indices] if axis == 0 else X.iloc[:, indices]
+
+    if np.isscalar(expected):
+        assert result == expected
+    elif isinstance(expected, pd.Series):
+        pd.testing.assert_series_equal(result, expected)
+    else:
+        pd.testing.assert_frame_equal(result, expected)
 
 
 def test_safe_split_dataframe_column_slice():

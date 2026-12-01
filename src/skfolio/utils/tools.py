@@ -15,6 +15,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from enum import Enum
 from functools import wraps
 from inspect import signature
+from itertools import compress
 from numbers import Integral, Real
 from types import FunctionType, MethodType
 from typing import Any, Literal, TypeGuard
@@ -164,6 +165,65 @@ def _make_key(args: tuple, kwds: dict[str, Any]) -> int:
     return hash(key)
 
 
+def _is_arraylike(value: Any) -> bool:  # noqa: ANN401  # array or sequence protocol
+    """Return whether a value exposes an array or sequence interface.
+
+    Parameters
+    ----------
+    value : object
+        Value to inspect.
+
+    Returns
+    -------
+    is_arraylike : bool
+        Whether `value` has a `__len__`, `shape`, or `__array__` attribute.
+        This includes sparse matrices and sparse arrays.
+    """
+    return (
+        hasattr(value, "__len__")
+        or hasattr(value, "shape")
+        or hasattr(value, "__array__")
+    )
+
+
+def _num_samples(value: Any) -> int:  # noqa: ANN401  # sparse, pandas or array-like
+    """Return the number of observations in an array-like value.
+
+    Parameters
+    ----------
+    value : array-like or sparse matrix
+        Input whose first dimension represents observations. Values exposing only the
+        `__array__` interface are converted to a NumPy array.
+
+    Returns
+    -------
+    n_samples : int
+        Size of the first dimension when `shape[0]` is an integer, or the length of
+        `value` otherwise.
+
+    Raises
+    ------
+    TypeError
+        If `value` has a callable `fit` method, is zero-dimensional, or has no valid
+        length.
+    """
+    if callable(getattr(value, "fit", None)):
+        # An estimator's length can count its components rather than observations.
+        raise TypeError("Expected an array-like value, not an estimator")
+
+    if not hasattr(value, "__len__") and not hasattr(value, "shape"):
+        value = np.asarray(value)
+
+    shape = getattr(value, "shape", None)
+    if shape is not None:
+        if len(shape) == 0:
+            raise TypeError("Input must have at least one dimension")
+        if isinstance(shape[0], Integral):
+            return int(shape[0])
+
+    return len(value)
+
+
 def _make_indexable(iterable: Any) -> Any:  # noqa: ANN401  # sparse, pandas or array-like
     """Ensure iterable supports indexing or convert to an indexable variant.
 
@@ -198,7 +258,9 @@ def _check_method_params(
         Data array.
 
     params : dict
-        Dictionary containing the parameters passed to the method.
+        Dictionary containing the parameters passed to the method. Array-like or
+        sparse values with one entry per observation are sliced with `X`. Other
+        values are passed through unchanged for the receiving method to validate.
 
     indices : ndarray, slice, optional
         Indices or slice to be selected if the parameter has the same size as `X`.
@@ -206,29 +268,44 @@ def _check_method_params(
     axis : int, default=0
         The axis along which `X` will be sub-sampled. `axis=0` will select rows while
         `axis=1` will select columns. With `axis=1`, one-dimensional metadata has one
-        value per observation and is returned unchanged, and metadata with more
-        dimensions must have one column per asset.
+        value per observation and is returned unchanged. Ragged observation
+        sequences are also preserved because they have no shared asset axis.
+        Rectangular metadata with more dimensions must have one column per asset.
 
     Returns
     -------
     method_params_validated : dict
-        Validated parameters. We ensure that the values support indexing.
+        Parameters with sample-aligned values made indexable and sliced.
     """
-    n_observations = X.shape[0]
-    method_params_validated = {}
+    n_observations = _num_samples(X)
+    method_params_validated = params.copy()
     for param_key, param_value in params.items():
-        if not hasattr(param_value, "shape"):
-            param_value = np.asarray(param_value)
-        if param_value.shape[0] != n_observations:
-            raise ValueError(
-                f"{param_key} has wrong number of observations, "
-                f"received={param_value.shape[0]}, "
-                f"expected={n_observations}"
-            )
+        if (
+            not _is_arraylike(param_value)
+            or _num_samples(param_value) != n_observations
+        ):
+            continue
+
         param_value = _make_indexable(param_value)
-        if axis == 0 or param_value.ndim > 1:
-            param_value = safe_indexing(param_value, indices=indices, axis=axis)
         method_params_validated[param_key] = param_value
+
+        if indices is None:
+            continue
+
+        if axis == 1:
+            if not hasattr(param_value, "shape"):
+                try:
+                    param_value = np.asarray(param_value)
+                except ValueError:
+                    # Ragged observation payloads have no shared asset axis.
+                    continue
+            if param_value.ndim < 2:
+                continue
+
+        method_params_validated[param_key] = safe_indexing(
+            param_value, indices=indices, axis=axis
+        )
+
     return method_params_validated
 
 
@@ -242,10 +319,12 @@ def safe_indexing(
     Parameters
     ----------
     X : array-like, sparse matrix, DataFrame or AssetPanel
-        Data from which to sample rows.
+        Data from which to sample rows or columns. Lists and tuples support row
+        indexing.
 
-    indices : array-like, slice, or None
-        Indices, slice, or None. When `None`, the entire data is returned.
+    indices : int, array-like, slice, or None
+        An integer, integer indices, a boolean mask, slice, or None.
+        When `None`, the entire data is returned.
         When a `slice`, standard Python slicing is used (zero-copy for
         NumPy arrays and :class:`~skfolio.containers.AssetPanel`).
 
@@ -256,20 +335,36 @@ def safe_indexing(
     Returns
     -------
     subset :
-        Subset of X on axis 0.
+        Subset of X along the selected axis.
     """
     if indices is None:
         return X
+
     if isinstance(indices, slice):
         if axis == 0:
             return X[indices]
         if hasattr(X, "iloc"):
             return X.iloc[:, indices]
         return X[:, indices]
+
     if hasattr(X, "iloc"):
-        return X.take(indices, axis=axis)
+        if not np.isscalar(indices):
+            indices_array = np.asarray(indices)
+            # Nullable boolean arrays become object arrays during conversion.
+            if getattr(indices, "dtype", indices_array.dtype).kind != "b":
+                return X.take(indices_array, axis=axis)
+            indices = indices_array
+        return X.iloc[indices] if axis == 0 else X.iloc[:, indices]
+
     if axis == 0:
-        return X[indices]
+        if hasattr(X, "shape") or np.isscalar(indices):
+            return X[indices]
+        # Sequence indexing preserves ragged values and mixed element types.
+        indices_array = np.asarray(indices)
+        if getattr(indices, "dtype", indices_array.dtype).kind == "b":
+            return list(compress(X, indices_array))
+        return [X[index] for index in indices_array]
+
     return X[:, indices]
 
 

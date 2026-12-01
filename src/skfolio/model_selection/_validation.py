@@ -130,6 +130,8 @@ def cross_val_predict(
 
     params : dict, optional
         Parameters to pass to the underlying estimator's `fit` and the CV splitter.
+        Fit parameters with one entry per observation are sliced for each training
+        fold. Other values are passed through unchanged for the estimator to validate.
 
     pre_dispatch : int or str, default='2*n_jobs'
         Number of task batches dispatched ahead of execution. Use an integer,
