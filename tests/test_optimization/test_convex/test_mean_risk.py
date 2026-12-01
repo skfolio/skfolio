@@ -193,22 +193,37 @@ def test_cvx_cache(X):
     w = cp.Variable(n_assets)
     factor = cp.Constant(1)
     model._clear_models_cache()
-    res = model._cvx_drawdown(
+    args = dict(
         return_distribution=model.prior_estimator_.return_distribution_,
         w=w,
         factor=factor,
     )
-    a = res[0]
-    assert len(res[1]) != 0
-    res = model._cvx_drawdown(
-        return_distribution=model.prior_estimator_.return_distribution_,
-        w=w,
-        factor=factor,
-    )
-    b = res[0]
-    assert len(res[1]) == 0
-    assert "__cvx_drawdown" in model._cvx_cache
-    assert hash(a) == hash(b)
+    drawdown, constraints = model._cvx_drawdown(**args)
+    assert isinstance(constraints, tuple) and constraints
+    cached_drawdown, cached_constraints = model._cvx_drawdown(**args)
+    assert cached_drawdown is drawdown
+    assert cached_constraints is constraints
+
+    for risk_func in (model._max_drawdown_risk, model._cdar_risk):
+        _, risk_constraints = risk_func(**args)
+        assert risk_constraints[:-1] == list(constraints)
+
+    model.set_params(cdar_beta=1)
+    for risk_func in (
+        model._average_drawdown_risk,
+        model._cdar_risk,
+        model._ulcer_index_risk,
+    ):
+        _, risk_constraints = risk_func(**args)
+        assert risk_constraints == list(constraints)
+        risk_constraints.clear()
+        _, next_constraints = risk_func(**args)
+        assert next_constraints == list(constraints)
+
+    other_drawdown, other_constraints = model._cvx_drawdown(**{**args, "w": -w})
+    assert other_drawdown is not drawdown
+    assert len(other_constraints) == len(constraints)
+    assert set(constraints).isdisjoint(other_constraints)
     model._clear_models_cache()
     assert len(model._cvx_cache) == 0
     res = model._cvx_returns(
@@ -280,6 +295,32 @@ def test_mean_risk_drawdown_from_first_observation(X, risk_measure):
     np.testing.assert_almost_equal(
         getattr(p, risk_measure.value), model.problem_values_["risk"], 4
     )
+
+
+@pytest.mark.parametrize(
+    "max_drawdown,max_cdar,binding_measure",
+    [(0.01, 0.5, "max_drawdown"), (0.5, 0.01, "cdar")],
+)
+def test_mean_risk_joint_active_drawdown_limits(
+    X, max_drawdown, max_cdar, binding_measure
+):
+    target_weights = np.full(X.shape[1], 1 / X.shape[1])
+    model = MeanRisk(
+        objective_function=ObjectiveFunction.MAXIMIZE_RETURN,
+        target_weights=target_weights,
+        max_max_drawdown=max_drawdown,
+        max_cdar=max_cdar,
+        save_problem=True,
+    ).fit(X)
+
+    active_portfolio = Portfolio(X=X, weights=model.weights_ - target_weights)
+    assert active_portfolio.max_drawdown <= max_drawdown + 1e-7
+    assert active_portfolio.cdar <= max_cdar + 1e-7
+    assert getattr(active_portfolio, binding_measure) == pytest.approx(0.01, abs=1e-7)
+    constraints = model.problem_.constraints
+    assert len({id(c) for c in constraints}) == len(constraints)
+    # Both limits refer to one drawdown series, including its initial zero.
+    assert sum(v.shape == (len(X) + 1,) for v in model.problem_.variables()) == 1
 
 
 def test_mean_risk_minimize_risk_2(
@@ -628,6 +669,36 @@ def test_mean_risk_ratio_squared_risk_limit(X, squared_measure, root_measure):
         assert getattr(p_i, squared_measure.value) <= limit_i * (1 + 1e-6)
 
 
+def test_mean_risk_ratio_shares_nominal_variance_cone(
+    X_tiny, fixed_return_distribution_prior
+):
+    mu = np.array([0.01, 0.02])
+    covariance = 0.01 * np.eye(2)
+    prior = fixed_return_distribution_prior(mu=mu, covariance=covariance)
+    model = MeanRisk(
+        objective_function=ObjectiveFunction.MAXIMIZE_RATIO,
+        risk_measure=RiskMeasure.VARIANCE,
+        max_variance=[0.0052, 0.006],
+        prior_estimator=prior,
+        save_problem=True,
+    ).fit(X_tiny.iloc[:, :2])
+
+    # The tighter cap binds at 60% in the second asset. With the looser cap,
+    # the portfolio can reach the unconstrained maximum Sharpe ratio.
+    np.testing.assert_allclose(model.weights_[0], [0.4, 0.6], atol=1e-7)
+    weights = model.weights_[1]
+    sharpe = (mu @ weights) / np.sqrt(weights @ covariance @ weights)
+    max_sharpe = np.sqrt(mu @ np.linalg.solve(covariance, mu))
+    assert sharpe == pytest.approx(max_sharpe, abs=1e-9)
+    for weights, values, limit in zip(
+        model.weights_, model.problem_values_, model.max_variance, strict=True
+    ):
+        variance = weights @ covariance @ weights
+        assert variance <= limit + 1e-9
+        assert values["risk"] == pytest.approx(variance, abs=1e-9)
+    assert sum(isinstance(c, cp.SOC) for c in model.problem_.constraints) == 1
+
+
 @pytest.mark.parametrize(
     "risk_measure", [RiskMeasure.VARIANCE, RiskMeasure.SEMI_VARIANCE]
 )
@@ -651,6 +722,86 @@ def test_mean_risk_ratio_squared_risk_limit_numeric_arrays(
     model = MeanRisk(**params, **{limit_name: risk_limit}).fit(X_tiny)
 
     np.testing.assert_allclose(model.weights_, reference.weights_, atol=1e-8)
+
+
+@pytest.mark.parametrize(
+    "limit_name", ["max_variance", "max_semi_variance", "max_cvar"]
+)
+@pytest.mark.parametrize(
+    "objective", [ObjectiveFunction.MAXIMIZE_RATIO, ObjectiveFunction.MINIMIZE_RISK]
+)
+@pytest.mark.parametrize(
+    "limit", [-0.01, np.inf, [0.01, np.nan], np.array([complex(0.01, np.nan)])]
+)
+def test_mean_risk_invalid_risk_limit(X_tiny, limit_name, objective, limit):
+    model = MeanRisk(objective_function=objective, **{limit_name: limit})
+    with (
+        config_context(assume_finite=True),
+        np.errstate(invalid="raise"),
+        pytest.raises(ValueError, match=rf"{limit_name}.*finite, non-negative"),
+    ):
+        model.fit(X_tiny)
+    assert model._cvx_cache == {}
+
+
+@pytest.mark.parametrize("limit_name", ["max_variance", "max_semi_variance"])
+def test_mean_risk_rejects_empty_squared_risk_limit(X_tiny, limit_name):
+    model = MeanRisk(**{limit_name: []})
+    with pytest.raises(
+        ValueError,
+        match=rf"Parameter arrays must be nonempty.*`{limit_name}` is empty",
+    ):
+        model.fit(X_tiny)
+
+
+@pytest.mark.parametrize("limit_name", ["max_variance", "max_semi_variance"])
+def test_mean_risk_rejects_2d_squared_risk_limit(X_tiny, limit_name):
+    model = MeanRisk(**{limit_name: [[0.01]]})
+    with pytest.raises(
+        ValueError, match=rf"`{limit_name}` must be a scalar or a 1D array"
+    ):
+        model.fit(X_tiny)
+
+
+@pytest.mark.parametrize(
+    "params,match",
+    [
+        ({"max_variance": -1}, "max_variance"),
+        ({"max_cvar": -1}, "max_cvar"),
+        ({"max_standard_deviation": -1e-12}, "max_standard_deviation"),
+        ({"max_cvar": [0.1, 0.2], "max_standard_deviation": [0.1]}, "same length"),
+        ({"max_cvar": [0.1, 0.2], "min_return": [-0.1]}, "same length"),
+    ],
+)
+def test_invalid_risk_limits_leave_online_batch_available_for_retry(
+    X_tiny, params, match
+):
+    initial_batch, next_batch = X_tiny.iloc[:-1], X_tiny.iloc[-1:]
+    model = _make_online_mean_risk().partial_fit(initial_batch)
+    prior_distribution = model.prior_estimator_.return_distribution_
+    model.set_params(**params)
+
+    with pytest.raises(ValueError, match=match):
+        model.partial_fit(next_batch)
+    assert model.prior_estimator_.return_distribution_ is prior_distribution
+    assert model._cvx_cache == {}
+
+    valid_params = {name: -0.1 if name == "min_return" else 0.1 for name in params}
+    model.set_params(**valid_params).partial_fit(next_batch)
+    reference = _make_online_mean_risk(**valid_params).partial_fit(initial_batch)
+    reference.partial_fit(next_batch)
+    np.testing.assert_allclose(model.weights_, reference.weights_)
+
+
+def test_mean_risk_zero_squared_risk_limits(X_tiny):
+    target = np.full(X_tiny.shape[1], 1 / X_tiny.shape[1])
+    model = MeanRisk(
+        objective_function=ObjectiveFunction.MAXIMIZE_RATIO,
+        target_weights=target,
+        max_variance=0.0,
+        max_semi_variance=0.0,
+    ).fit(X_tiny)
+    np.testing.assert_allclose(model.weights_, target, atol=1e-6)
 
 
 def test_mean_risk_feature_names_in_(X):
