@@ -2,6 +2,18 @@
 
 <!-- version list -->
 
+## v1.15.9 (2026-12-01)
+
+### Bug Fixes
+
+- Align fit metadata handling with scikit-learn
+  ([`1417887`](https://github.com/skfolio/skfolio/commit/1417887e4d918b782365704efab79676e072c9a9))
+
+- **prior**: Keep the covariance 2D for a single asset in EntropyPooling and OpinionPooling
+  ([#555](https://github.com/skfolio/skfolio/pull/555),
+  [`705af68`](https://github.com/skfolio/skfolio/commit/705af6828d3d1c5d23f648d245c52516b5953f02))
+
+
 ## v1.15.8 (2026-12-01)
 
 ### Bug Fixes
