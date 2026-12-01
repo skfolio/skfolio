@@ -2,6 +2,20 @@
 
 <!-- version list -->
 
+## v1.15.8 (2026-12-01)
+
+### Bug Fixes
+
+- **measures**: Preserve single-asset correlation shape
+  ([#551](https://github.com/skfolio/skfolio/pull/551),
+  [`935eaab`](https://github.com/skfolio/skfolio/commit/935eaab17dce54703b638894790a7a2043ee9e00))
+
+### Continuous Integration
+
+- Reduce test suite runtime ([#547](https://github.com/skfolio/skfolio/pull/547),
+  [`ab46c8c`](https://github.com/skfolio/skfolio/commit/ab46c8ce84b2c173473b67daa62f7f7f9a9df30c))
+
+
 ## v1.15.7 (2026-11-29)
 
 ### Bug Fixes
