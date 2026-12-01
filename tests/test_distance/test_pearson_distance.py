@@ -40,6 +40,15 @@ class TestPearsonDistance:
         )
         assert np.all(distance.distance_ >= 0) and np.all(distance.distance_ <= 1)
 
+    @pytest.mark.parametrize("absolute,power", [(False, 1), (True, 1), (False, 2)])
+    def test_pearson_distance_single_asset(self, returns, absolute, power):
+        distance = PearsonDistance(absolute=absolute, power=power)
+        distance.fit(returns)
+        assert distance.codependence_.shape == (1, 1)
+        assert distance.distance_.shape == (1, 1)
+        np.testing.assert_almost_equal(distance.codependence_, [[1.0]])
+        np.testing.assert_almost_equal(distance.distance_, [[0.0]])
+
     #  PearsonDistance can be instantiated with default parameters
     def test_instantiation_with_default_parameters(self):
         pd = PearsonDistance()
