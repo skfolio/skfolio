@@ -1302,6 +1302,23 @@ def test_small_prior():
     model.fit(X)
 
 
+def test_single_asset(X, solver):
+    X = X[["AAPL"]]
+    model = EntropyPooling(solver=solver, mean_views=["AAPL == 0.0015"])
+    model.fit(X)
+    return_distribution = model.return_distribution_
+    sw = return_distribution.sample_weight
+    returns = X.to_numpy()[:, 0]
+    mean = sw @ returns
+    expected_variance = sw @ (returns - mean) ** 2 / (1 - sw @ sw)
+
+    assert return_distribution.covariance.shape == (1, 1)
+    np.testing.assert_almost_equal(return_distribution.mu, [0.0015], 5)
+    np.testing.assert_almost_equal(
+        return_distribution.covariance, [[expected_variance]]
+    )
+
+
 def test_get_metadata_routing():
     router = EntropyPooling(prior_estimator=EmpiricalPrior()).get_metadata_routing()
     assert isinstance(router, skm.MetadataRouter)
