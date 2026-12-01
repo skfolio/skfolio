@@ -324,6 +324,30 @@ def test_named_estimators_and_params():
     assert model1.mean_views == ["AAPL == 0.01"]
 
 
+@pytest.mark.parametrize("is_linear_pooling", [True, False])
+def test_single_asset(X, is_linear_pooling):
+    X = X[["AAPL"]]
+    model = OpinionPooling(
+        estimators=[
+            ("expert_1", EntropyPooling(mean_views=["AAPL == 0.002"])),
+            ("expert_2", EntropyPooling(mean_views=["AAPL == 0.0005"])),
+        ],
+        is_linear_pooling=is_linear_pooling,
+    )
+    model.fit(X)
+    return_distribution = model.return_distribution_
+    sw = return_distribution.sample_weight
+    returns = X.to_numpy()[:, 0]
+    mean = sw @ returns
+    expected_variance = sw @ (returns - mean) ** 2 / (1 - sw @ sw)
+
+    assert return_distribution.covariance.shape == (1, 1)
+    np.testing.assert_almost_equal(return_distribution.mu, [mean])
+    np.testing.assert_almost_equal(
+        return_distribution.covariance, [[expected_variance]]
+    )
+
+
 def test_get_metadata_routing():
     model = OpinionPooling(
         estimators=[("expert_1", EntropyPooling()), ("expert_2", EntropyPooling())]

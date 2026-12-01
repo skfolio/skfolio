@@ -584,7 +584,9 @@ class EntropyPooling(BasePrior):
         self.effective_number_of_scenarios_ = np.exp(sts.entropy(sample_weight))
         self.return_distribution_ = ReturnDistribution(
             mu=sm.mean(self._returns, sample_weight=sample_weight),  # ty: ignore[invalid-argument-type]
-            covariance=np.cov(self._returns, rowvar=False, aweights=sample_weight),
+            covariance=np.atleast_2d(
+                np.cov(self._returns, rowvar=False, aweights=sample_weight)
+            ),
             returns=self._returns,
             sample_weight=sample_weight,
         )
