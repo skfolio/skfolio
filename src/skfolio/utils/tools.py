@@ -217,6 +217,8 @@ def _check_method_params(
     n_observations = X.shape[0]
     method_params_validated = {}
     for param_key, param_value in params.items():
+        if not hasattr(param_value, "shape"):
+            param_value = np.asarray(param_value)
         if param_value.shape[0] != n_observations:
             raise ValueError(
                 f"{param_key} has wrong number of observations, "

@@ -43,15 +43,17 @@ from skfolio.utils.tools import (
 )
 
 
-@pytest.mark.parametrize("as_pandas", [False, True])
+@pytest.mark.parametrize("container", [np.asarray, pd.DataFrame, list, tuple])
 @pytest.mark.parametrize("columns", [np.array([3, 1]), slice(1, 3)])
-def test_check_method_params_slices_mixed_metadata(as_pandas, columns):
+def test_check_method_params_slices_mixed_metadata(container, columns):
     X = np.arange(24).reshape(6, 4)
     weights = np.arange(6) + 1.0
     asset_metadata = X + 0.5
     params = {
-        "sample_weight": pd.Series(weights) if as_pandas else weights,
-        "asset_metadata": pd.DataFrame(asset_metadata) if as_pandas else asset_metadata,
+        "sample_weight": pd.Series(weights)
+        if container is pd.DataFrame
+        else container(weights),
+        "asset_metadata": container(asset_metadata),
     }
 
     selected = _check_method_params(X, params, indices=columns, axis=1)
