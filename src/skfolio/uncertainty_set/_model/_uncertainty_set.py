@@ -215,8 +215,8 @@ class CompactCovarianceUncertaintySet:
     def __post_init__(self) -> None:
         """Validate parameters."""
         radius = float(self.radius)
-        if radius < 0:
-            raise ValueError("`radius` must be non-negative.")
+        if not np.isfinite(radius) or radius < 0:
+            raise ValueError("`radius` must be finite and non-negative.")
 
         metric_sqrt = np.asarray(self.metric_sqrt, dtype=float)
         if metric_sqrt.ndim != 1:
