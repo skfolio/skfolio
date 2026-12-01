@@ -266,9 +266,7 @@ def test_metadata_routing(X_medium, implied_vol, implied_vol_medium):
         with pytest.raises(ValueError, match="`implied_vol` cannot be None"):
             model.fit(X_medium)
 
-        with pytest.raises(
-            ValueError, match="implied_vol has wrong number of observations"
-        ):
+        with pytest.raises(ValueError, match=r"implied_vol\.shape == .*expected"):
             model.fit(X_medium, implied_vol=implied_vol)
 
         model.fit(X_medium, implied_vol=implied_vol_medium)
