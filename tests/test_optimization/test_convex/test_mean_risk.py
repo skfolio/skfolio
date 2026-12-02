@@ -188,24 +188,34 @@ def mean_risk_params_coef(request):
 def test_cvx_cache(X):
     _n_observations, n_assets = X.shape
 
-    model = MeanRisk()
+    model = MeanRisk(
+        target_weights=np.full(n_assets, 1 / n_assets),
+        transaction_costs=0.001,
+        management_fees=0.0005,
+    )
     model.fit(X)
+    return_distribution = model.prior_estimator_.return_distribution_
     w = cp.Variable(n_assets)
     factor = cp.Constant(1)
     model._clear_models_cache()
-    args = dict(
-        return_distribution=model.prior_estimator_.return_distribution_,
-        w=w,
-        factor=factor,
-    )
-    drawdown, constraints = model._cvx_drawdown(**args)
+
+    active_weights = model._cvx_active_weights(w, factor)
+    assert model._cvx_active_weights(w, factor) is active_weights
+    active_returns = model._cvx_active_returns(return_distribution, w, factor)
+    assert model._cvx_active_returns(return_distribution, w, factor) is active_returns
+    costs_and_fees = model._cvx_costs_and_fees(w, factor)
+    assert model._cvx_costs_and_fees(w, factor) is costs_and_fees
+
+    drawdown, constraints = model._cvx_drawdown(return_distribution, w, factor)
     assert isinstance(constraints, tuple) and constraints
-    cached_drawdown, cached_constraints = model._cvx_drawdown(**args)
+    cached_drawdown, cached_constraints = model._cvx_drawdown(
+        return_distribution, w, factor
+    )
     assert cached_drawdown is drawdown
     assert cached_constraints is constraints
 
     for risk_func in (model._max_drawdown_risk, model._cdar_risk):
-        _, risk_constraints = risk_func(**args)
+        _, risk_constraints = risk_func(return_distribution, w, factor)
         assert risk_constraints[:-1] == list(constraints)
 
     model.set_params(cdar_beta=1)
@@ -214,31 +224,28 @@ def test_cvx_cache(X):
         model._cdar_risk,
         model._ulcer_index_risk,
     ):
-        _, risk_constraints = risk_func(**args)
+        _, risk_constraints = risk_func(return_distribution, w, factor)
         assert risk_constraints == list(constraints)
         risk_constraints.clear()
-        _, next_constraints = risk_func(**args)
+        _, next_constraints = risk_func(return_distribution, w, factor)
         assert next_constraints == list(constraints)
 
-    other_drawdown, other_constraints = model._cvx_drawdown(**{**args, "w": -w})
+    other_drawdown, other_constraints = model._cvx_drawdown(
+        return_distribution, -w, factor
+    )
     assert other_drawdown is not drawdown
     assert len(other_constraints) == len(constraints)
     assert set(constraints).isdisjoint(other_constraints)
+
     model._clear_models_cache()
     assert len(model._cvx_cache) == 0
-    res = model._cvx_returns(
-        return_distribution=model.prior_estimator_.return_distribution_, w=w
-    )
+    res = model._cvx_returns(return_distribution, w)
     assert "_cvx_returns" in model._cvx_cache
-    res2 = model._cvx_returns(
-        return_distribution=model.prior_estimator_.return_distribution_, w=w
-    )
-    assert hash(res) == hash(res2)
+    res2 = model._cvx_returns(return_distribution, w)
+    assert res2 is res
     model._clear_models_cache()
-    res3 = model._cvx_returns(
-        return_distribution=model.prior_estimator_.return_distribution_, w=w
-    )
-    assert hash(res) != hash(res3)
+    res3 = model._cvx_returns(return_distribution, w)
+    assert res3 is not res
 
 
 def test_mean_risk_minimize_risk(
@@ -372,7 +379,9 @@ def test_mean_risk_under_risk_and_return_constraint(
     )
 
     min_risk_model_ptf = min_risk_model.fit_predict(X)
-    risk_constraint = min_risk_model.problem_values_["risk"] * 1.05
+    # When cash is feasible, the minimum risk is zero. We want a positive cap
+    # so the two optimizations can reach the same point on the frontier.
+    risk_constraint = max(min_risk_model.problem_values_["risk"] * 1.05, 1e-7)
 
     # Maximize return under upper risk constraint
     max_return_model = MeanRisk(
@@ -3077,16 +3086,6 @@ def test_non_default_solver(X_tiny):
     np.testing.assert_almost_equal(np.sum(model.weights_), 1.0, 4)
 
 
-def test_unimplemented_fourth_moment_risks():
-    model = MeanRisk()
-    w = cp.Variable(2)
-    # Both methods raise a bare `NotImplementedError`, so there is no message to match.
-    with pytest.raises(NotImplementedError):
-        model._fourth_central_moment_risk(w=w, factor=cp.Constant(1))
-    with pytest.raises(NotImplementedError):
-        model._fourth_lower_partial_moment_risk(w=w, factor=cp.Constant(1))
-
-
 def test_mip_threshold_short_with_group_cardinalities(X_tiny):
     model = MeanRisk(
         min_weights=-0.5,
@@ -3435,6 +3434,56 @@ def test_covariance_uncertainty_variance_limit_maximize_ratio(X):
     ).fit(X)
     assert robust.weights_ @ cov @ robust.weights_ <= limit * (1 + 1e-3)
     np.testing.assert_allclose(robust.weights_, reference.weights_, atol=2e-3)
+
+
+def test_lifted_variance_ratio_with_target_and_binding_cap(X):
+    X = X.iloc[-400:, :6]
+    cov = X.cov().to_numpy()
+    target = np.zeros(X.shape[1])
+    target[int(np.argmin(X.mean().to_numpy()))] = 1.0
+    risk_free_rate = 0.0005
+
+    uncapped = MeanRisk(
+        objective_function=ObjectiveFunction.MAXIMIZE_RATIO,
+        target_weights=target,
+        risk_free_rate=risk_free_rate,
+    ).fit(X)
+    uncapped_active = uncapped.weights_ - target
+    limit = 0.5 * (uncapped_active @ cov @ uncapped_active)
+
+    reference = MeanRisk(
+        objective_function=ObjectiveFunction.MAXIMIZE_RATIO,
+        target_weights=target,
+        risk_free_rate=risk_free_rate,
+        max_standard_deviation=np.sqrt(limit),
+    ).fit(X)
+    robust = MeanRisk(
+        objective_function=ObjectiveFunction.MAXIMIZE_RATIO,
+        target_weights=target,
+        risk_free_rate=risk_free_rate,
+        max_variance=limit,
+        covariance_uncertainty_set_estimator=EmpiricalCovarianceUncertaintySet(
+            confidence_level=0
+        ),
+    ).fit(X)
+    active = robust.weights_ - target
+    assert robust.problem_values_["factor"] > 1.5
+    assert active @ cov @ active == pytest.approx(limit, rel=1e-3)
+    np.testing.assert_allclose(robust.weights_, reference.weights_, atol=2e-3)
+    assert robust.problem_values_["risk"] == pytest.approx(limit, rel=1e-3)
+
+
+def test_overwrite_expected_return_scalar_with_maximize_ratio(X_tiny):
+    model = MeanRisk(
+        objective_function=ObjectiveFunction.MAXIMIZE_RATIO,
+        risk_measure=RiskMeasure.STANDARD_DEVIATION,
+        risk_free_rate=0.0005,
+        overwrite_expected_return=lambda w: 0.002,
+    ).fit(X_tiny)
+    assert np.isfinite(model.weights_).all()
+    assert model.problem_values_["expected_return"] == pytest.approx(
+        0.002 / model.problem_values_["factor"]
+    )
 
 
 def test_first_lower_partial_moment_ignores_risk_free_rate(X):

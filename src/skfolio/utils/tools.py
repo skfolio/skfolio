@@ -413,6 +413,10 @@ def safe_split(
 def cache_method(cache_name: str) -> Callable:
     """Decorator that caches class method results into a class dictionary.
 
+    Cache keys are built from the raw positional and keyword arguments, so
+    cached methods should use positional-only parameters (`/`) when callers
+    could otherwise mix positional and keyword forms.
+
     Parameters
     ----------
     cache_name : str
@@ -662,6 +666,28 @@ def _normalize_sample_weight(weights: FloatArray) -> FloatArray:
             weights = weights / weights.max(axis=0)
             total = weights.sum(axis=0)
         return weights / total
+
+
+def _weighted_variance_correction(sample_weight: FloatArray) -> float | FloatArray:
+    """Return the unbiased variance correction for normalized observation weights.
+
+    Parameters
+    ----------
+    sample_weight : ndarray of shape (n_observations,) or (n_observations, n_assets)
+        Observation weights summing to one, separately for each column.
+
+    Returns
+    -------
+    correction : float or ndarray of shape (n_assets,)
+        One minus the sum of squared weights. A single positive weight gives zero.
+    """
+    correction = 1.0 - np.einsum("i...,i...->...", sample_weight, sample_weight)
+    if np.any(correction < np.sqrt(np.finfo(float).eps)):
+        # When one weight is close to one, the subtraction loses precision.
+        # The same correction is twice the sum of products of distinct pairs.
+        preceding = np.cumsum(sample_weight[:-1], axis=0)
+        return 2 * np.einsum("i...,i...->...", preceding, sample_weight[1:])
+    return correction
 
 
 def check_estimator(

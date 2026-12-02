@@ -123,6 +123,18 @@ With :math:`risk_{i}` a risk measure among:
     * Ulcer Index
     * Gini Mean Difference
 
+For mean absolute deviation, first lower partial moment, semi-variance and
+semi-deviation, `min_acceptable_return` sets the portfolio return threshold
+independent of the budget, and `None` uses the asset means from the fitted
+prior. Mean absolute deviation measures the average absolute distance from
+`min_acceptable_return`.
+
+When `target_weights` is set, risk measures and `min_acceptable_return` apply
+to active returns. Transaction costs depend on the change from
+`previous_weights` to the asset weights, and management fees apply to the
+asset weights. CVaR, EVaR, worst realization and drawdown measures include
+transaction costs and management fees.
+
 It supports the following parameters:
 
     * Weight Constraints
@@ -421,7 +433,8 @@ It supports the following parameters:
     * Prior Estimator
 
 Limitations are imposed on certain constraints, such as long-only weights, to ensure the
-problem remains convex.
+problem remains convex. `min_acceptable_return`, `transaction_costs` and
+`management_fees` follow the same definitions as in :class:`MeanRisk`.
 
 **Example:**
 
