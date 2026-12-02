@@ -227,12 +227,15 @@ def test_weighted_downside_risk_undefined_correction(
 @pytest.mark.parametrize(
     "risk_measure", [RiskMeasure.SEMI_VARIANCE, RiskMeasure.SEMI_DEVIATION]
 )
-def test_concentrated_scenario_weights(fixed_return_distribution_prior, risk_measure):
+@pytest.mark.parametrize("minor_weight", [1e-18, 1e-24, 1e-30])
+def test_concentrated_scenario_weights(
+    fixed_return_distribution_prior, risk_measure, minor_weight
+):
     returns = np.zeros((100, 2))
-    returns[0] = 0.01
-    returns[1] = -0.02
+    returns[0] = [0.01, 0.01]
+    returns[1] = [-0.02, -0.01]
     probabilities = np.zeros(100)
-    probabilities[:2] = [1 - 1e-14, 1e-18]
+    probabilities[:2] = [1.0, minor_weight]
     model = MeanRisk(
         risk_measure=risk_measure,
         prior_estimator=fixed_return_distribution_prior(
@@ -242,8 +245,9 @@ def test_concentrated_scenario_weights(fixed_return_distribution_prior, risk_mea
     ).fit(returns)
     # For two probabilities p and q, the sample correction is 2*p*q.
     p = probabilities[0] / probabilities.sum()
-    expected = 0.02**2 / (2 * p)
+    expected = 0.01**2 / (2 * p)
     if risk_measure == RiskMeasure.SEMI_DEVIATION:
         expected = np.sqrt(expected)
-    assert model.problem_values_["risk"] == pytest.approx(expected)
-    assert model.problem_values_["objective"] == pytest.approx(expected)
+    np.testing.assert_allclose(model.weights_, [0.0, 1.0], atol=1e-4)
+    assert model.problem_values_["risk"] == pytest.approx(expected, rel=1e-5)
+    assert model.problem_values_["objective"] == pytest.approx(expected, rel=1e-5)

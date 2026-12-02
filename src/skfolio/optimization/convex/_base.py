@@ -2272,18 +2272,27 @@ class ConvexOptimization(BaseOptimization, ABC):
         constraints : list[cvxpy Constraint]
             Constraints linking the downside slack variable to return deviations.
         """
-        n_observations = return_distribution.returns.shape[0]
-        deviations = self._cvx_return_deviations(return_distribution, w, factor)
-        v = cp.Variable(n_observations, nonneg=True)
-
-        if return_distribution.sample_weight is None:
-            risk = cp.sum_squares(v) / (n_observations - 1)
-        else:
-            sample_weight = return_distribution.sample_weight
+        sample_weight = return_distribution.sample_weight
+        if sample_weight is not None:
             correction = _weighted_variance_correction(sample_weight)
             _validate_positive_real(
                 float(correction), "semi-variance correction 1 - sum(sample_weight**2)"
             )
+            if correction < np.sqrt(np.finfo(float).eps):
+                # Squaring the semi-deviation SOC avoids dividing a quadratic
+                # objective by a tiny correction, which can lose precision.
+                risk, constraints = self._semi_deviation_risk(
+                    return_distribution, w, factor
+                )
+                return cp.square(risk), constraints
+
+        n_observations = return_distribution.returns.shape[0]
+        deviations = self._cvx_return_deviations(return_distribution, w, factor)
+        v = cp.Variable(n_observations, nonneg=True)
+
+        if sample_weight is None:
+            risk = cp.sum_squares(v) / (n_observations - 1)
+        else:
             risk = cp.sum_squares(cp.multiply(np.sqrt(sample_weight), v)) / correction
 
         constraints = [
