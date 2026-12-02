@@ -122,6 +122,8 @@ def test_downside_target_with_nonunit_budget(
     model.set_params(
         objective_function=ObjectiveFunction.MAXIMIZE_RETURN,
         raise_on_failure=False,
+        # Scaling helps Clarabel detect infeasibility for small semi-variance caps.
+        scale_constraints=100,
         **{f"max_{risk_measure.value}": [1.1 * expected, 0.9 * expected]},
     )
     with pytest.warns(UserWarning, match="infeasible"):
