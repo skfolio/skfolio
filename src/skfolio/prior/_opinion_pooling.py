@@ -347,16 +347,19 @@ class OpinionPooling(BasePrior, BaseComposition):
     def get_metadata_routing(self) -> skm.MetadataRouter:
         """Get metadata routing for this estimator.
 
-        Routes metadata passed to `fit` to the `fit` method of each estimator in
-        `estimators`.
+        Routes metadata passed to `fit` to the `fit` method of `prior_estimator`
+        and each estimator in `estimators`.
 
         Returns
         -------
         routing : MetadataRouter
             Metadata routing configuration.
         """
-        router = skm.MetadataRouter(owner=self.__class__.__name__)
-        for name, estimator in self.estimators:
+        router = skm.MetadataRouter(owner=self.__class__.__name__).add(
+            prior_estimator=self.prior_estimator,
+            method_mapping=skm.MethodMapping().add(caller="fit", callee="fit"),
+        )
+        for name, estimator in self.estimators or ():
             router.add(
                 **{name: estimator},
                 method_mapping=skm.MethodMapping().add(caller="fit", callee="fit"),
