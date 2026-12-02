@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+import sklearn as sk
 import sklearn.utils.metadata_routing as skm
+from sklearn.exceptions import UnsetMetadataPassedError
 
 from skfolio import RiskMeasure
 from skfolio.distribution import Gaussian, GaussianCopula, VineCopula
+from skfolio.moments import EmpiricalCovariance, ImpliedCovariance
 from skfolio.optimization import MeanRisk
 from skfolio.prior import (
     BasePrior,
@@ -350,9 +353,65 @@ def test_single_asset(X, is_linear_pooling):
 
 def test_get_metadata_routing():
     model = OpinionPooling(
-        estimators=[("expert_1", EntropyPooling()), ("expert_2", EntropyPooling())]
+        estimators=[("expert_1", EntropyPooling()), ("expert_2", EntropyPooling())],
+        prior_estimator=EmpiricalPrior(),
     )
-    assert isinstance(model.get_metadata_routing(), skm.MetadataRouter)
+    router = model.get_metadata_routing()
+    assert isinstance(router, skm.MetadataRouter)
+    assert "prior_estimator" in dict(router)
+    assert isinstance(
+        OpinionPooling(estimators=None).get_metadata_routing(), skm.MetadataRouter
+    )
+
+
+def test_metadata_routing_to_prior_estimator(X_medium, factors_medium):
+    with sk.config_context(enable_metadata_routing=True):
+        with pytest.raises(UnsetMetadataPassedError):
+            OpinionPooling(
+                estimators=[("expert_1", EntropyPooling())],
+                prior_estimator=EmpiricalPrior(
+                    covariance_estimator=ImpliedCovariance()
+                ),
+            ).fit(X_medium, implied_vol=X_medium)
+
+        factor_op = OpinionPooling(
+            estimators=[
+                ("expert_1", EntropyPooling(mean_views=["AAPL >= 0.002"])),
+                ("expert_2", EntropyPooling()),
+            ],
+            prior_estimator=TimeSeriesFactorModel(),
+        )
+        factor_op.fit(X_medium, factors=factors_medium)
+        expected_tsfm = TimeSeriesFactorModel().fit(X_medium, factors=factors_medium)
+        assert factor_op.prior_estimator_.return_distribution_.factor_model is not None
+        np.testing.assert_allclose(
+            factor_op.prior_estimator_.return_distribution_.covariance,
+            expected_tsfm.return_distribution_.covariance,
+        )
+
+        mean_risk = MeanRisk(prior_estimator=factor_op)
+        mean_risk.fit(X_medium, factors=factors_medium)
+        assert np.isfinite(mean_risk.weights_).all()
+
+        sw = np.linspace(1.0, 2.0, len(X_medium))
+        weighted_prior = EmpiricalPrior(
+            covariance_estimator=EmpiricalCovariance().set_fit_request(
+                sample_weight=True
+            )
+        )
+        weighted_op = OpinionPooling(
+            estimators=[
+                ("expert_1", EntropyPooling(mean_views=["AAPL >= 0.002"])),
+                ("expert_2", EntropyPooling()),
+            ],
+            prior_estimator=weighted_prior,
+        )
+        weighted_op.fit(X_medium, sample_weight=sw)
+        expected_prior = sk.clone(weighted_prior).fit(X_medium, sample_weight=sw)
+        np.testing.assert_allclose(
+            weighted_op.prior_estimator_.return_distribution_.covariance,
+            expected_prior.return_distribution_.covariance,
+        )
 
 
 def test_estimator_without_sample_weight_raises(X):
