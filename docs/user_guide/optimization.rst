@@ -123,6 +123,11 @@ With :math:`risk_{i}` a risk measure among:
     * Ulcer Index
     * Gini Mean Difference
 
+When `target_weights` is set, risk measures apply to active returns, while
+`transaction_costs` and `management_fees` apply to the asset weights. Tail and
+drawdown measures (CVaR, EVaR, worst realization, and drawdowns) include
+transaction costs and management fees.
+
 It supports the following parameters:
 
     * Weight Constraints

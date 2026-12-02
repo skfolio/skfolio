@@ -22,6 +22,7 @@ from skfolio.utils.tools import (
     _validate_non_negative_real,
     _validate_positive_real,
     _validate_sample_weight,
+    _weighted_variance_correction,
 )
 
 
@@ -823,6 +824,10 @@ def evar(
     else:
         # The EVaR is translation equivariant and positively homogeneous.
         scaled_losses = (losses - max_loss) / spread
+        if log_probabilities is None and beta < np.sqrt(np.finfo(float).eps):
+            # Near zero, adding log(1 - beta) to log(n) loses precision.
+            # The weighted calculation keeps these terms separate.
+            log_probabilities = np.full(losses.size, -np.log(losses.size))
         if log_probabilities is None:
             scaled_evar = _unweighted_evar(scaled_losses, beta)
         else:
@@ -1741,16 +1746,32 @@ def _weighted_variance(
     )
     if len(returns) == 0:
         return np.full(returns.shape[1:], np.nan)[()]
+    correction = None if biased else _weighted_variance_correction(sample_weight)
     if min_acceptable_return is None:
-        min_acceptable_return = _weighted_sum(returns, sample_weight=sample_weight)
-    deviations = returns - min_acceptable_return
+        if correction is not None and np.any(correction < np.sqrt(np.finfo(float).eps)):
+            # Subtracting the dominant-weight observation before centering prevents
+            # rounding error in near-unit weights from being amplified by a tiny
+            # variance correction.
+            if sample_weight.ndim == 1:
+                dominant_return = returns[int(np.argmax(sample_weight))]
+            else:
+                dominant_return = returns[
+                    np.argmax(sample_weight, axis=0), np.arange(returns.shape[1])
+                ]
+            shifted_returns = returns - dominant_return
+            deviations = shifted_returns - _weighted_sum(
+                shifted_returns, sample_weight=sample_weight
+            )
+        else:
+            deviations = returns - _weighted_sum(returns, sample_weight=sample_weight)
+    else:
+        deviations = returns - min_acceptable_return
     if downside:
         np.minimum(deviations, 0.0, out=deviations)
     np.square(deviations, out=deviations)
     result = _weighted_sum(deviations, sample_weight=sample_weight)
     if biased:
         return result
-    correction = 1.0 - _weighted_sum(sample_weight, sample_weight=sample_weight)
     return result / np.where(correction == 0, np.nan, correction)
 
 

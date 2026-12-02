@@ -16,6 +16,7 @@ from skfolio.optimization import (
     RiskBudgeting,
 )
 from skfolio.optimization.convex._base import _solve, _solve_error_message
+from skfolio.prior import ReturnDistribution
 
 
 @pytest.mark.parametrize("params_string", ["", " with parameters 0.1"])
@@ -162,6 +163,78 @@ def test_quadratic_risk_normalization_overflow_is_rejected(solve_kwargs):
     solve_kwargs["expressions"] = {"risk": cp.Constant(1e300) / factor / factor}
     with pytest.raises(ConvexOptimizationError, match="non-finite 'risk'"):
         _solve(**solve_kwargs)
+
+
+@pytest.mark.parametrize(
+    "risk_measure,first_weight",
+    [
+        pytest.param(RiskMeasure.WORST_REALIZATION, 3.0, id="scenario-returns"),
+        pytest.param(RiskMeasure.MAX_DRAWDOWN, 2.0, id="cumulative-returns"),
+        pytest.param(RiskMeasure.EVAR, 2.0, id="loss-spread"),
+    ],
+)
+def test_sweep_continues_after_risk_reporting_overflows(risk_measure, first_weight):
+    model = MeanRisk(risk_measure=risk_measure, raise_on_failure=False)
+    model._set_scales()
+    model._set_solver_params(default=None)
+    distribution = ReturnDistribution(
+        mu=np.zeros(1),
+        covariance=np.eye(1),
+        returns=np.array([[8e307], [8e307], [-4e307]]),
+    )
+    w = cp.Variable(1)
+    target_weight = cp.Parameter()
+    factor = cp.Constant(16)
+    risk = model._reported_risk_expression(cp.Constant(0), distribution, w, factor)
+    # Both scaled holdings overflow in the first scenario. In portfolio units,
+    # only the first allocation overflows during reporting.
+    problem = cp.Problem(cp.Minimize(0), [w[0] == target_weight * factor])
+    with pytest.warns(UserWarning, match="non-finite 'risk'"):
+        model._solve_problem(
+            problem,
+            w,
+            factor,
+            parameters_values=[(target_weight, [first_weight, 0.25])],
+            expressions={"risk": risk},
+        )
+    assert np.isnan(model.weights_[0]).all()
+    assert model.problem_values_[0] is None
+    assert model.problem_values_[1]["risk"] == pytest.approx(1e307)
+    np.testing.assert_allclose(model.weights_[1], [0.25])
+
+
+def test_sweep_continues_after_risk_reporting_measure_error(monkeypatch):
+    def flaky_cvar(returns, beta=0.95, sample_weight=None):
+        if returns[0] > 0.02:
+            raise ValueError("bracket failure")
+        return float(-np.min(returns))
+
+    monkeypatch.setattr("skfolio.measures.cvar", flaky_cvar)
+    model = MeanRisk(risk_measure=RiskMeasure.CVAR, raise_on_failure=False)
+    model._set_scales()
+    model._set_solver_params(default=None)
+    distribution = ReturnDistribution(
+        mu=np.zeros(1),
+        covariance=np.eye(1),
+        returns=np.array([[0.05], [-0.01], [0.02]]),
+    )
+    w = cp.Variable(1)
+    target_weight = cp.Parameter()
+    factor = cp.Constant(1)
+    risk = model._reported_risk_expression(cp.Constant(0), distribution, w, factor)
+    problem = cp.Problem(cp.Minimize(0), [w[0] == target_weight])
+    with pytest.warns(UserWarning, match="Failed to compute reported 'risk'"):
+        model._solve_problem(
+            problem,
+            w,
+            factor,
+            parameters_values=[(target_weight, [1.0, 0.2])],
+            expressions={"risk": risk},
+        )
+    assert np.isnan(model.weights_[0]).all()
+    assert model.problem_values_[0] is None
+    assert model.problem_values_[1]["risk"] == pytest.approx(0.002)
+    np.testing.assert_allclose(model.weights_[1], [0.2])
 
 
 def test_reporting_expression_does_not_enter_problem(solve_kwargs):

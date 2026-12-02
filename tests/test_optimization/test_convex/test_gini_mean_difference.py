@@ -39,11 +39,12 @@ def _pairwise_gmd(values):
 class _PairwiseMeanRisk(MeanRisk):
     """Independent quadratic-size risk formulation for small oracle problems."""
 
-    def _gini_mean_difference_risk(self, return_distribution, w):
+    def _gini_mean_difference_risk(self, return_distribution, w, factor):
+        active_weights = self._cvx_active_weights(w, factor)
         returns = return_distribution.returns
         n_observations = len(returns)
         row, col = np.triu_indices(n_observations, k=1)
-        differences = (returns[row] - returns[col]) @ w
+        differences = (returns[row] - returns[col]) @ active_weights
         return 2 * cp.norm1(differences) / (n_observations * (n_observations - 1)), []
 
 

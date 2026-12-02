@@ -18,10 +18,10 @@ import sklearn.utils.validation as skv
 
 import skfolio.typing as skt
 from skfolio.measures import RiskMeasure
-from skfolio.optimization.convex._base import ConvexOptimization, _gmd_reported_risk
+from skfolio.optimization.convex._base import ConvexOptimization
 from skfolio.prior import BasePrior, EmpiricalPrior
 from skfolio.typing import ArrayLike
-from skfolio.utils.tools import args_names, check_estimator
+from skfolio.utils.tools import check_estimator
 
 
 class RiskBudgeting(ConvexOptimization):
@@ -303,6 +303,7 @@ class RiskBudgeting(ConvexOptimization):
             * Semi-Variance
             * Semi-Deviation
 
+        It is also used as the target return for Mean Absolute Deviation.
         The default (`None`) is to use the mean.
 
     cvar_beta : float, default=0.95
@@ -429,8 +430,11 @@ class RiskBudgeting(ConvexOptimization):
     weights_ : ndarray of shape (n_assets,) or (n_optimizations, n_assets)
         Weights of the assets.
 
-    problem_values_ :  dict[str, float] | list[dict[str, float]] of size n_optimizations
-        Expression values retrieved from the CVXPY problem.
+    problem_values_ : dict[str, float] | list[dict[str, float]] of size n_optimizations
+        Expression values reported after solving the CVXPY problem. For scenario-based
+        risk measures, `"risk"` is evaluated on the solved weights; for variance and
+        standard deviation, it reports the solver expression, which can be an upper
+        bound when risk is not minimized.
 
     prior_estimator_ : BasePrior
         Fitted `prior_estimator`.
@@ -533,7 +537,7 @@ class RiskBudgeting(ConvexOptimization):
         right_inequality: skt.Inequality | None = None,
         risk_free_rate: float = 0.0,
         min_return: skt.Target | None = None,
-        min_acceptable_return: skt.Target | None = None,
+        min_acceptable_return: float | None = None,
         cvar_beta: float = 0.95,
         evar_beta: float = 0.95,
         cdar_beta: float = 0.95,
@@ -610,8 +614,7 @@ class RiskBudgeting(ConvexOptimization):
             self, X, skip_check_array=True, ensure_all_finite="allow-nan"
         )
 
-        if not isinstance(self.risk_measure, RiskMeasure):
-            raise TypeError("risk_measure must be of type `RiskMeasure`")
+        self._validate_params()
 
         # Used to avoid adding multiple times similar constrains linked to identical
         # risk models
@@ -654,13 +657,9 @@ class RiskBudgeting(ConvexOptimization):
         factor = cp.Variable()
 
         # Expected returns
-        expected_return = (
-            self._cvx_expected_return(return_distribution=return_distribution, w=w)
-            - self._cvx_transaction_cost(
-                return_distribution=return_distribution, w=w, factor=factor
-            )
-            - self._cvx_management_fee(return_distribution=return_distribution, w=w)
-        )
+        expected_return = self._cvx_expected_return(
+            return_distribution=return_distribution, w=w
+        ) - self._cvx_costs_and_fees(w, factor)
 
         # risk budgeting constraint
         constraints = [risk_budget @ cp.log(w) * self._scale_constraints >= 0]
@@ -687,24 +686,11 @@ class RiskBudgeting(ConvexOptimization):
 
         # risk and risk constraints
         risk_func = getattr(self, f"_{self.risk_measure.value}_risk")
-        args = {}
-        for arg_name in args_names(risk_func):
-            if arg_name == "return_distribution":
-                args[arg_name] = return_distribution
-            elif arg_name == "w":
-                args[arg_name] = w
-            elif arg_name == "factor":
-                args[arg_name] = factor
-            else:
-                args[arg_name] = getattr(self, arg_name)
-        risk, constraints_i = risk_func(**args)
+        risk, constraints_i = risk_func(return_distribution, w, factor)
         constraints += constraints_i
-        if self.risk_measure == RiskMeasure.GINI_MEAN_DIFFERENCE:
-            reported_risk = _gmd_reported_risk(return_distribution.returns, w / factor)
-        elif self.risk_measure in [RiskMeasure.VARIANCE, RiskMeasure.SEMI_VARIANCE]:
-            reported_risk = risk / factor / factor
-        else:
-            reported_risk = risk / factor
+        reported_risk = self._reported_risk_expression(
+            risk, return_distribution, w, factor
+        )
 
         # custom objectives and constraints
         custom_objective = self._get_custom_objective(w=w)
