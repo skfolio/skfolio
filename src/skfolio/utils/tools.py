@@ -1034,10 +1034,11 @@ def format_measure(x: float, percent: bool = False) -> str:
     Returns
     -------
     formatted : str
-        Formatted string.
+        Formatted string. NaN and infinite values are returned as `"nan"`, `"inf"`
+        or `"-inf"`.
     """
-    if np.isnan(x):
-        return str(x)
+    if not np.isfinite(x):
+        return str(float(x))
     if percent:
         xn = x * 100
         f = "%"
@@ -1062,9 +1063,9 @@ def optimal_rounding_decimals(x: float) -> int:
     Returns
     -------
     n : int
-        Rounding decimal number.
+        Rounding decimal number. Zero and non-finite values use 2 decimals.
     """
-    if np.isclose(x, 0.0):
+    if not np.isfinite(x) or np.isclose(x, 0.0):
         return 2
     return min(6, max(int(-np.log10(abs(x))) + 2, 2))
 
