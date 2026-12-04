@@ -1740,3 +1740,28 @@ def test_deflated_sharpe_ratio_constant_series():
     # A real but very quiet series still gets a number
     quiet = np.random.default_rng(1).normal(0, 1e-8, 250)
     assert 0 <= skm.deflated_sharpe_ratio(quiet, sharpe_ratios) <= 1
+
+
+@pytest.mark.parametrize(
+    "measure,weighted",
+    [
+        (skm.value_at_risk, True),
+        (skm.cvar, True),
+        (skm.worst_realization, False),
+        (skm.drawdown_at_risk, True),
+        (skm.max_drawdown, False),
+        (skm.average_drawdown, True),
+        (skm.cdar, True),
+    ],
+)
+@pytest.mark.parametrize("ndim", [1, 2])
+def test_zero_risk_is_positive_zero(measure, weighted, ndim):
+    # These measures negate a statistic. A zero statistic must not become -0.0,
+    # otherwise a ratio with a positive excess return flips to -inf.
+    values = np.zeros(4) if ndim == 1 else np.zeros((4, 2))
+    results = [measure(values)]
+    if weighted:
+        results.append(measure(values, sample_weight=np.full(4, 0.25)))
+    for result in results:
+        np.testing.assert_array_equal(result, 0.0)
+        assert not np.signbit(result).any()
