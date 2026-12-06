@@ -274,7 +274,11 @@ class RiskBudgeting(ConvexOptimization):
         (asset name/asset groups) and the input `X` of the `fit` method must be a
         DataFrame with the assets names in columns.
         Asset names from the columns of a DataFrame `X` remain valid in
-        `linear_constraints` when `groups` is an array.
+        `linear_constraints` when `groups` is an array and none of those names
+        is already a group label. If any name overlaps, the array is left
+        unchanged: the shared name keeps its group meaning, and constraints on
+        asset names that are not group labels warn and are skipped. An array
+        that already contains the full asset-name row is left unchanged.
 
         For example:
 

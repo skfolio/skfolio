@@ -6,7 +6,9 @@ import warnings
 
 import numpy as np
 import pandas as pd
+import pytest
 
+from skfolio.exceptions import DuplicateGroupsError
 from skfolio.optimization import MeanRisk
 from skfolio.prior import BasePrior, FactorModel, ReturnDistribution
 
@@ -86,6 +88,45 @@ def test_asset_name_row_in_array_groups_is_not_duplicated():
     assert weights[0] + weights[1] <= 0.15 + 1e-6
     assert not any("missing" in message for message in messages)
     np.testing.assert_allclose(weights, reference, atol=1e-6)
+
+
+def test_overlapping_asset_and_group_label_keeps_the_group_meaning():
+    """A group label that matches one ticker keeps the previous array behavior."""
+    rng = np.random.default_rng(0)
+    names = ["TECH", "B", "C"]
+    returns = rng.normal(0.0, 0.01, size=(120, 3))
+    returns[:, 0] *= 4
+    X = pd.DataFrame(returns, columns=names)
+    groups = [["TECH", "TECH", "OTHER"]]
+
+    unconstrained, _ = _fit(X, groups, None)
+    assert unconstrained[1] < 0.80
+    assert unconstrained[0] + unconstrained[1] > 0.25
+
+    group_weights, group_warnings = _fit(X, groups, ["TECH <= 0.25"])
+    assert not any("missing" in message for message in group_warnings)
+    assert abs(group_weights[0] + group_weights[1] - 0.25) <= 1e-6
+    assert not np.allclose(group_weights, unconstrained, atol=1e-5)
+
+    asset_weights, asset_warnings = _fit(X, groups, ["B >= 0.80"])
+    assert any("'B'" in message and "missing" in message for message in asset_warnings)
+    assert asset_weights[1] < 0.80
+    np.testing.assert_allclose(asset_weights, unconstrained, atol=1e-6)
+
+    both_weights, both_warnings = _fit(X, groups, ["TECH <= 0.25", "B >= 0.80"])
+    assert any("'B'" in message and "missing" in message for message in both_warnings)
+    assert not any(
+        "TECH" in message and "missing" in message for message in both_warnings
+    )
+    assert both_weights[1] < 0.80
+    np.testing.assert_allclose(both_weights, group_weights, atol=1e-6)
+
+    with pytest.raises(DuplicateGroupsError, match="'TECH' appear in two levels"):
+        _fit(
+            X,
+            {"TECH": "TECH", "B": "TECH", "C": "OTHER"},
+            ["TECH <= 0.25"],
+        )
 
 
 def test_missing_names_still_warn_and_skip_with_array_groups():

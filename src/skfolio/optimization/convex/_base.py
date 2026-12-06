@@ -399,7 +399,11 @@ class ConvexOptimization(BaseOptimization, ABC):
         (asset name/asset groups) and the input `X` of the `fit` method must be a
         DataFrame with the assets names in columns.
         Asset names from the columns of a DataFrame `X` remain valid in
-        `linear_constraints` when `groups` is an array.
+        `linear_constraints` when `groups` is an array and none of those names
+        is already a group label. If any name overlaps, the array is left
+        unchanged: the shared name keeps its group meaning, and constraints on
+        asset names that are not group labels warn and are skipped. An array
+        that already contains the full asset-name row is left unchanged.
 
         For example:
 
@@ -1142,10 +1146,11 @@ class ConvexOptimization(BaseOptimization, ABC):
         """Build equalities and inequalities from `linear_constraints`.
 
         Supplied groups must already be aligned with the investable assets.
-        Asset names from `X` are included while resolving equations, including
-        when `groups` is an array. Factor constraints use the factor model from
-        `return_distribution`. Names absent from the current assets are skipped
-        with a warning.
+        Asset names from `X` are included while resolving equations when
+        `groups` is an array and none of those names is already a group label.
+        An overlap leaves the supplied groups unchanged. Factor constraints use
+        the factor model from `return_distribution`. Names absent from the
+        current assets are skipped with a warning.
         """
         constraints = []
         if self.linear_constraints is not None:
@@ -2781,12 +2786,13 @@ def _groups_for_linear_constraints(
 ) -> AnyArray | None:
     """Return group labels for resolving linear constraints.
 
-    Asset names from `X` are valid constraint names for dictionary and array
-    `groups`. Dictionary groups already include one asset-name row, and so does
-    an array that supplies that row explicitly. An array that does not is given
-    the row here, and only for equation parsing. Group cardinality keeps the
-    caller's groups. Names that are not in the current asset set are left for
-    the equation parser, which warns and skips them.
+    Dictionary groups already include one asset-name row. An array that already
+    contains that exact row is left unchanged. Otherwise the current asset
+    names are added as one row, and only for equation parsing, when none of
+    those names already appears as a group label. If any name overlaps, the
+    whole array is left unchanged: no partial name row is added, and the shared
+    name keeps its existing group meaning. Asset-name constraints that are then
+    absent warn and are skipped. Group cardinality keeps the caller's groups.
 
     Parameters
     ----------
@@ -2826,9 +2832,16 @@ def _groups_for_linear_constraints(
         )
 
     expected = [str(name) for name in asset_names]
-    for row in groups:
-        if [str(label) for label in row] == expected:
-            return groups
+    label_rows = [[str(label) for label in row] for row in groups]
+    # A caller-supplied asset-name row is already the right level. Leave it,
+    # including when another row repeats one of those names.
+    if any(row == expected for row in label_rows):
+        return groups
+
+    # One shared label keeps the caller's array. A partial asset-name row would
+    # give that label a second meaning or drop only some of the assets.
+    if set(expected).intersection(label for row in label_rows for label in row):
+        return groups
 
     return np.vstack([asset_names, groups])
 
