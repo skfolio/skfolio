@@ -9,7 +9,7 @@ import pandas as pd
 import pytest
 
 from skfolio.exceptions import DuplicateGroupsError
-from skfolio.optimization import MeanRisk
+from skfolio.optimization import MeanRisk, ObjectiveFunction
 from skfolio.prior import BasePrior, FactorModel, ReturnDistribution
 
 _NAMES = ["AAPL", "MSFT", "NVDA", "XOM", "JPM"]
@@ -294,3 +294,107 @@ def test_array_groups_keep_factor_and_asset_constraints():
         prior_estimator=_FactorPrior(distribution),
     )
     assert float(forced @ loading[:, 0]) > 0.50
+
+
+def test_factor_label_overlap_keeps_the_factor_constraint():
+    """A factor label that matches one ticker keeps the previous array behavior."""
+    rng = np.random.default_rng(0)
+    names = np.array(["AAPL", "MSFT", "MTUM"])
+    loading = np.array([[0.1], [0.2], [1.2]])
+    factor_covariance = np.array([[0.05]])
+    idio_covariance = np.array([0.01, 0.01, 0.04])
+    covariance = loading @ factor_covariance @ loading.T + np.diag(idio_covariance)
+    n_observations = 40
+    returns = rng.normal(0.0, 0.01, (n_observations, 3))
+    X = pd.DataFrame(returns, columns=names)
+    array_groups = [["Growth", "Value", "Growth"]]
+    collision = "exists in both groups and factor_groups"
+
+    def distribution(factor_names, factor_families):
+        return ReturnDistribution(
+            mu=np.array([0.01, 0.01, 0.08]),
+            covariance=covariance,
+            returns=returns,
+            factor_model=FactorModel(
+                observations=np.arange(n_observations),
+                asset_names=names,
+                factor_names=np.array(factor_names),
+                factor_families=None
+                if factor_families is None
+                else np.array(factor_families),
+                loading_matrix=loading,
+                exposures=None,
+                factor_covariance=factor_covariance,
+                factor_mu=np.array([0.0]),
+                factor_returns=None,
+                idio_covariance=idio_covariance,
+                idio_mu=None,
+                idio_returns=None,
+                idio_variances=None,
+            ),
+        )
+
+    def fit(groups, constraints, factor_names, factor_families):
+        return _fit(
+            X,
+            groups,
+            constraints,
+            objective_function=ObjectiveFunction.MAXIMIZE_RETURN,
+            prior_estimator=_FactorPrior(distribution(factor_names, factor_families)),
+        )
+
+    def assert_factor_cap_binds(factor_names, factor_families):
+        capped, capped_warnings = fit(
+            array_groups,
+            ["MTUM <= 0.40", "Growth <= 0.80"],
+            factor_names,
+            factor_families,
+        )
+        assert not any("missing" in message for message in capped_warnings)
+        exposure = float(capped @ loading[:, 0])
+        assert abs(exposure - 0.40) <= 1e-6
+        assert abs(capped[0] + capped[2] - 0.80) <= 1e-6
+        assert capped[2] < 0.35
+
+        group_only, _ = fit(
+            array_groups,
+            ["Growth <= 0.80"],
+            factor_names,
+            factor_families,
+        )
+        assert group_only[2] >= 0.80 - 1e-6
+        assert float(group_only @ loading[:, 0]) > 0.40
+
+        skipped, skipped_warnings = fit(
+            array_groups,
+            ["MTUM <= 0.40", "Growth <= 0.80", "AAPL >= 0.90"],
+            factor_names,
+            factor_families,
+        )
+        assert any(
+            "'AAPL'" in message and "missing" in message for message in skipped_warnings
+        )
+        assert not any(
+            "MTUM" in message and "missing" in message for message in skipped_warnings
+        )
+        np.testing.assert_allclose(skipped, capped, atol=1e-6)
+
+    assert_factor_cap_binds(["MTUM"], ["style"])
+    assert_factor_cap_binds(["MOM"], ["MTUM"])
+
+    with pytest.raises(DuplicateGroupsError, match=collision):
+        fit(None, ["MTUM <= 0.40"], ["MTUM"], ["style"])
+    with pytest.raises(DuplicateGroupsError, match=collision):
+        fit(
+            {"AAPL": "Growth", "MSFT": "Value", "MTUM": "Growth"},
+            ["MTUM <= 0.40"],
+            ["MTUM"],
+            ["style"],
+        )
+    with pytest.raises(DuplicateGroupsError, match=collision):
+        fit(
+            [["AAPL", "MSFT", "MTUM"], ["Growth", "Value", "Growth"]],
+            ["MTUM <= 0.40"],
+            ["MTUM"],
+            ["style"],
+        )

@@ -164,10 +164,12 @@ class DistributionallyRobustCVaR(ConvexOptimization):
         DataFrame with the assets names in columns.
         Asset names from the columns of a DataFrame `X` remain valid in
         `linear_constraints` when `groups` is an array and none of those names
-        is already a group label. If any name overlaps, the array is left
-        unchanged: the shared name keeps its group meaning, and constraints on
-        asset names that are not group labels warn and are skipped. An array
-        that already contains the full asset-name row is left unchanged.
+        is already a group label, factor name, or factor family. If any name
+        overlaps one of those labels, the array is left unchanged: a shared
+        group label keeps its group meaning, a shared factor label keeps its
+        factor meaning, and constraints on asset names that are not those
+        labels warn and are skipped. An array that already contains the full
+        asset-name row is left unchanged.
 
         For example:
 
