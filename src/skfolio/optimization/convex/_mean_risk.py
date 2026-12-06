@@ -464,6 +464,8 @@ class MeanRisk(ConvexOptimization):
         If a dictionary is provided, its (key/value) pair must be the
         (asset name/asset groups) and the input `X` of the `fit` method must be a
         DataFrame with the assets names in columns.
+        Asset names from the columns of a DataFrame `X` remain valid in
+        `linear_constraints` when `groups` is an array.
 
         For example:
 

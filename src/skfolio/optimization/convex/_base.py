@@ -398,6 +398,8 @@ class ConvexOptimization(BaseOptimization, ABC):
         If a dictionary is provided, its (key/value) pair must be the
         (asset name/asset groups) and the input `X` of the `fit` method must be a
         DataFrame with the assets names in columns.
+        Asset names from the columns of a DataFrame `X` remain valid in
+        `linear_constraints` when `groups` is an array.
 
         For example:
 
@@ -1140,20 +1142,23 @@ class ConvexOptimization(BaseOptimization, ABC):
         """Build equalities and inequalities from `linear_constraints`.
 
         Supplied groups must already be aligned with the investable assets.
-        Factor constraints use the factor model from `return_distribution`.
+        Asset names from `X` are included while resolving equations, including
+        when `groups` is an array. Factor constraints use the factor model from
+        `return_distribution`. Names absent from the current assets are skipped
+        with a warning.
         """
         constraints = []
         if self.linear_constraints is not None:
+            groups = _groups_for_linear_constraints(
+                groups=groups,
+                assets_names=assets_names,
+                investable_mask=investable_mask,
+            )
             if groups is None:
-                if assets_names is None:
-                    raise ValueError(
-                        "If `linear_constraints` is provided you must provide either"
-                        " `groups` or `X` as a DataFrame with asset names in columns"
-                    )
-                if investable_mask is None:
-                    groups = np.asarray([assets_names])
-                else:
-                    groups = np.asarray([assets_names[investable_mask]])
+                raise ValueError(
+                    "If `linear_constraints` is provided you must provide either"
+                    " `groups` or `X` as a DataFrame with asset names in columns"
+                )
 
             # Extract factor info from return_distribution for factor constraints
             loading_matrix = None
@@ -2767,6 +2772,65 @@ class ConvexOptimization(BaseOptimization, ABC):
         ]
         risk = return_scale * (risk_coefficients @ z)
         return risk, constraints
+
+
+def _groups_for_linear_constraints(
+    groups: AnyArray | None,
+    assets_names: StrArray | None,
+    investable_mask: BoolArray | None,
+) -> AnyArray | None:
+    """Return group labels for resolving linear constraints.
+
+    Asset names from `X` are valid constraint names for dictionary and array
+    `groups`. Dictionary groups already include one asset-name row, and so does
+    an array that supplies that row explicitly. An array that does not is given
+    the row here, and only for equation parsing. Group cardinality keeps the
+    caller's groups. Names that are not in the current asset set are left for
+    the equation parser, which warns and skips them.
+
+    Parameters
+    ----------
+    groups : ndarray of shape (n_groups, n_assets) or None
+        Group labels aligned with the investable assets. None when the user did
+        not provide groups.
+
+    assets_names : ndarray of shape (n_assets,) or None
+        Asset names from `X`, before `investable_mask` is applied.
+
+    investable_mask : ndarray of shape (n_assets,) or None
+        True for assets included in the optimization. None when every asset is
+        investable.
+
+    Returns
+    -------
+    groups : ndarray of shape (n_levels, n_investable_assets) or None
+        Labels for the equation parser. None when both groups and asset names
+        are missing.
+    """
+    if assets_names is None:
+        return groups
+
+    asset_names = np.asarray(assets_names)
+    if investable_mask is not None:
+        asset_names = asset_names[investable_mask]
+
+    if groups is None:
+        return np.asarray([asset_names])
+
+    groups = np.asarray(groups)
+    n_assets = asset_names.shape[0]
+    if groups.ndim != 2 or groups.shape[1] != n_assets:
+        raise ValueError(
+            "`groups` must have shape (n_groups, n_assets) with "
+            f"n_assets={n_assets} for the current assets, got {groups.shape}."
+        )
+
+    expected = [str(name) for name in asset_names]
+    for row in groups:
+        if [str(label) for label in row] == expected:
+            return groups
+
+    return np.vstack([asset_names, groups])
 
 
 def _mip_weight_constraints_no_short_threshold(
