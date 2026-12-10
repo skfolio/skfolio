@@ -14,8 +14,11 @@ from skfolio import RiskMeasure
 from skfolio.exceptions import ConvexOptimizationError
 from skfolio.moments import EWCovariance, EWMu
 from skfolio.optimization import MaximumDiversification, MeanRisk, ObjectiveFunction
-from skfolio.optimization.convex._mean_risk import _excess_return_floor
-from skfolio.prior import EmpiricalPrior
+from skfolio.optimization.convex._mean_risk import (
+    _excess_return_floor,
+    _volatility_factor_bound,
+)
+from skfolio.prior import CovarianceSqrt, EmpiricalPrior, ReturnDistribution
 
 
 @pytest.fixture
@@ -298,11 +301,95 @@ def test_negative_long_only_budget_reports_infeasibility(ratio_fit):
         ratio_fit([0.001] * 3, [0.01] * 3, budget=-1, cardinality=2)
 
 
+def test_nonfinite_min_return_reaches_parameter_validation(ratio_fit):
+    with pytest.raises(ValueError, match="Parameter value must be real"):
+        ratio_fit([0.001] * 3, [0.01] * 3, cardinality=2, min_return=np.nan)
+
+
+@pytest.mark.parametrize(
+    "means,max_weight,min_return",
+    [
+        pytest.param([0.002, 0, 0], 0.5, None, id="break-even-after-weight-limit"),
+        pytest.param([0.0010005, 0.001, 0.0005], 1, 0.0010006, id="unreachable-target"),
+    ],
+)
+def test_ratio_skips_volatility_comparison_for_unreachable_return(
+    ratio_fit, monkeypatch, means, max_weight, min_return
+):
+    def unexpected_comparison(**kwargs):
+        pytest.fail("The comparison portfolio cannot meet the return requirement")
+
+    monkeypatch.setattr(
+        "skfolio.optimization.convex._mean_risk._volatility_factor_bound",
+        unexpected_comparison,
+    )
+    with pytest.raises(ConvexOptimizationError, match="infeasible"):
+        ratio_fit(
+            means,
+            [0.01] * 3,
+            risk_free_rate=0.001,
+            cardinality=2,
+            max_weights=max_weight,
+            min_return=min_return,
+        )
+
+
+def test_ratio_with_offsetting_exposures_keeps_return_bound(
+    fixed_return_distribution_prior, monkeypatch
+):
+    # Equal weights have zero volatility, so volatility gives no positive floor.
+    exposures = np.array([[0.01], [-0.01]])
+    monkeypatch.setattr(
+        ReturnDistribution, "covariance_sqrt", CovarianceSqrt(components=(exposures,))
+    )
+    model = MeanRisk(
+        prior_estimator=fixed_return_distribution_prior(
+            [0.001, 0.001], exposures @ exposures.T
+        ),
+        solver="SCIP",
+        objective_function=ObjectiveFunction.MAXIMIZE_RATIO,
+        risk_measure=RiskMeasure.STANDARD_DEVIATION,
+        risk_free_rate=0.0009995,
+        threshold_long=0.1,
+        save_problem=True,
+    ).fit(np.eye(2))
+    assert model.problem_.param_dict["factor_bound"].value == pytest.approx(2000)
+    np.testing.assert_allclose(model.weights_, [0.5, 0.5], atol=1e-5)
+
+
+@pytest.mark.parametrize(
+    "component,factor",
+    [
+        pytest.param([[1e-150, 0], [-1e20, 1e-150]], 1, id="nonfinite-direction"),
+        pytest.param([[1, -1], [-1, 1]], 1, id="zero-volatility-portfolio"),
+        pytest.param([[2, 0], [0, 1]], 2**1023, id="factor-bound-overflow"),
+    ],
+)
+def test_volatility_bound_requires_a_finite_upper_bound(component, factor, monkeypatch):
+    component = np.asarray(component, dtype=float)
+    distribution = ReturnDistribution(
+        mu=np.zeros(2), covariance=component @ component.T, returns=np.eye(2)
+    )
+    monkeypatch.setattr(
+        ReturnDistribution, "covariance_sqrt", CovarianceSqrt(components=(component,))
+    )
+    result = _volatility_factor_bound(
+        distribution=distribution,
+        weights=np.array([1.0, 0.0]),
+        factor=Fraction(factor),
+        budget=Fraction(1),
+        l2_coef=0,
+    )
+    assert result is None
+
+
 @pytest.mark.parametrize(
     "selection, returned_weights, valid",
     [
         ({"cardinality": 2}, [0.5, 0.499995, 0.000005], True),
         ({"cardinality": 2}, [0.5, 0.49997, 0.00003], False),
+        ({"cardinality": 2, "max_weights": 0.6}, [0.7, 0.3, 0], False),
+        ({"cardinality": 2, "max_weights": 2}, [1.01, -0.01, 0], False),
         (
             {"groups": [["A", "A", "B"]], "group_cardinalities": {"A": 1}},
             [0.5, 0.5, 0],
