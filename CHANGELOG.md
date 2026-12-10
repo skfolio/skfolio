@@ -2,6 +2,20 @@
 
 <!-- version list -->
 
+## v1.15.11 (2026-12-10)
+
+### Bug Fixes
+
+- **optimization**: Avoid excluding valid portfolios in ratio optimization or under long/short
+  threshold constraints ([#572](https://github.com/skfolio/skfolio/pull/572),
+  [`d9de531`](https://github.com/skfolio/skfolio/commit/d9de531e30bce23aa6895b71a9d3e1f505cf6aab))
+
+### Continuous Integration
+
+- Restore PR title validation on pull requests ([#573](https://github.com/skfolio/skfolio/pull/573),
+  [`47df309`](https://github.com/skfolio/skfolio/commit/47df3091c1e42a1df89de5079e7a1311503f14e4))
+
+
 ## v1.15.10 (2026-12-02)
 
 ### Bug Fixes
