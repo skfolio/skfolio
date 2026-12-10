@@ -12,6 +12,7 @@ import functools
 import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
 from enum import auto
 from typing import Any, TypeVar
 
@@ -53,9 +54,19 @@ from skfolio.utils.tools import (
 )
 
 INSTALLED_SOLVERS = cp.installed_solvers()
+
 # Conic residuals can represent an equality-constrained zero as a tiny positive
 # value. Dividing homogeneous weights by such a value is unsafe.
 _MIN_HOMOGENIZATION_FACTOR = 1e-12
+
+# We allow 0.1 basis point on the returned weights when checking position limits.
+# This matches the cutoff Portfolio uses to count invested assets.
+_POSITION_WEIGHT_TOLERANCE = 1e-5
+
+# Mixed-integer ratio optimization needs a finite upper bound on the homogenization
+# factor. We use this default when we cannot derive a bound from the model.
+_DEFAULT_FACTOR_BOUND = 1_000.0
+_BOUND_TO_FACTOR_WARNING_RATIO = 100_000
 
 _ResultT = TypeVar("_ResultT")
 
@@ -832,7 +843,7 @@ class ConvexOptimization(BaseOptimization, ABC):
         factor: skt.Factor,
         allow_negative_weights: bool = True,
         return_distribution: ReturnDistribution | None = None,
-    ) -> list[cpc.Constraint]:
+    ) -> tuple[list[cpc.Constraint], _RatioBounds | None]:
         """Compute weight constraints from input parameters.
 
         Parameters
@@ -857,6 +868,10 @@ class ConvexOptimization(BaseOptimization, ABC):
         -------
         constraints : list[cvxpy Constraint]
             The list of weight constraints.
+
+        ratio_bounds : _RatioBounds or None
+            Factor parameter and investable position limits for a mixed-integer ratio
+            optimization.
         """
         constraints = []
 
@@ -941,8 +956,9 @@ class ConvexOptimization(BaseOptimization, ABC):
         )
         constraints += self._budget_constraints(w=w, factor=factor)
 
+        ratio_bounds = None
         if is_mip:
-            constraints += self._mixed_integer_constraints(
+            selection_constraints, ratio_bounds = self._mixed_integer_constraints(
                 n_assets=n_assets,
                 w=w,
                 factor=factor,
@@ -952,6 +968,7 @@ class ConvexOptimization(BaseOptimization, ABC):
                 threshold_short=threshold_short,
                 groups=groups,
             )
+            constraints += selection_constraints
 
         constraints += self._linear_constraints(
             w=w,
@@ -965,7 +982,7 @@ class ConvexOptimization(BaseOptimization, ABC):
             n_assets=n_assets, w=w, factor=factor, investable_mask=investable_mask
         )
 
-        return constraints
+        return constraints, ratio_bounds
 
     def _weight_and_exposure_constraints(
         self,
@@ -1060,8 +1077,8 @@ class ConvexOptimization(BaseOptimization, ABC):
         threshold_long: float | FloatArray | None,
         threshold_short: float | FloatArray | None,
         groups: AnyArray | None,
-    ) -> list[cpc.Constraint]:
-        """Build cardinality and position-threshold constraints.
+    ) -> tuple[list[cpc.Constraint], _RatioBounds | None]:
+        """Build cardinality and threshold constraints.
 
         Bounds, thresholds, and groups must already be aligned with the investable
         assets. All-zero thresholds must be converted to `None`. The caller checks
@@ -1072,6 +1089,13 @@ class ConvexOptimization(BaseOptimization, ABC):
                 "'max_weights' and 'min_weights' must be provided with cardinality "
                 "constraint"
             )
+
+        if not (np.all(np.isfinite(min_weights)) and np.all(np.isfinite(max_weights))):
+            raise ValueError(
+                "Mixed-integer constraints require finite 'max_weights' and "
+                "'min_weights'."
+            )
+
         is_short = np.any(min_weights < 0)
 
         if np.all(min_weights > 0):
@@ -1100,33 +1124,96 @@ class ConvexOptimization(BaseOptimization, ABC):
                 "provided"
             )
 
+        scale = self._scale_constraints
+        cardinality = self.cardinality
+        has_cardinality = cardinality is not None and cardinality < n_assets
         if threshold_short is not None and is_short:
-            return _mip_weight_constraints_threshold_short(
-                n_assets=n_assets,
-                w=w,
-                factor=factor,
-                scale_constraints=self._scale_constraints,
-                cardinality=self.cardinality,
-                group_cardinalities=self.group_cardinalities,
-                max_weights=max_weights,
+            long = cp.Variable(n_assets, boolean=True)
+            # With a global cardinality constraint, one flag lets the solver exclude
+            # an asset in one decision. Without that constraint, separate sign flags
+            # were faster with threshold or group cardinality constraints.
+            if has_cardinality:
+                invested = cp.Variable(n_assets, boolean=True)
+                short = invested - long
+                sign_constraint = long <= invested
+            else:
+                short = cp.Variable(n_assets, boolean=True)
+                invested = long + short
+                sign_constraint = invested <= 1
+            selected = long
+        else:
+            selected = cp.Variable(n_assets, boolean=True)
+            invested = selected
+            short = None
+            sign_constraint = None
+
+        long_min = (
+            min_weights if threshold_long is None else np.maximum(threshold_long, 0)
+        )
+        short_max = 0 if threshold_short is None else np.minimum(threshold_short, 0)
+
+        constraints = []
+        if has_cardinality:
+            constraints.append(cp.sum(invested) <= cardinality)
+
+        group_limits = None
+        if self.group_cardinalities is not None:
+            matrix, limits = group_cardinalities_to_matrix(
                 groups=groups,
+                group_cardinalities=self.group_cardinalities,
+                raise_if_group_missing=False,
+            )
+            constraints.append(matrix @ invested <= limits)
+            group_limits = matrix, limits
+
+        if sign_constraint is not None:
+            constraints.append(sign_constraint)
+
+        selected_factor, short_factor = selected, short
+        ratio_bounds = None
+        if isinstance(factor, cp.Variable):
+            factor_bound = cp.Parameter(nonneg=True, name="factor_bound")
+            # We keep the product of the factor and each position flag explicit.
+            # Eliminating it slowed the cardinality-constrained Sharpe benchmark.
+            selected_factor = cp.Variable(n_assets, nonneg=True)
+            constraints.append(selected_factor <= factor_bound * selected)
+            total_factor = selected_factor
+            if short is not None:
+                short_factor = cp.Variable(n_assets, nonneg=True)
+                constraints.append(short_factor <= factor_bound * short)
+                total_factor = selected_factor + short_factor
+            # A selected position takes the full factor. Bounding the sum keeps
+            # fractional long and short flags from each taking the full factor.
+            constraints += [
+                total_factor <= factor,
+                total_factor >= factor - factor_bound * (1 - invested),
+            ]
+
+            ratio_bounds = _RatioBounds(
+                factor_bound=factor_bound,
                 min_weights=min_weights,
-                threshold_long=threshold_long,  # ty: ignore[invalid-argument-type]
+                max_weights=max_weights,
+                cardinality=cardinality,
+                group_limits=group_limits,
+                threshold_long=threshold_long,
                 threshold_short=threshold_short,
             )
 
-        return _mip_weight_constraints_no_short_threshold(
-            n_assets=n_assets,
-            w=w,
-            factor=factor,
-            scale_constraints=self._scale_constraints,
-            cardinality=self.cardinality,
-            group_cardinalities=self.group_cardinalities,
-            max_weights=max_weights,
-            groups=groups,
-            min_weights=min_weights,
-            threshold_long=threshold_long,
-        )
+        # Only the selected side contributes to the weight bounds, so an inactive long
+        # threshold cannot limit the size of a short position, or vice versa.
+        upper = cp.multiply(max_weights, selected_factor)
+
+        if short_factor is not None:
+            upper += cp.multiply(short_max, short_factor)
+        constraints.append(w * scale <= upper * scale)
+
+        if is_short or threshold_long is not None:
+            lower = cp.multiply(long_min, selected_factor)
+            if short_factor is not None:
+                lower += cp.multiply(min_weights, short_factor)
+            constraints.append(w * scale >= lower * scale)
+
+        return constraints, ratio_bounds
 
     def _linear_constraints(
         self,
@@ -1341,6 +1428,7 @@ class ConvexOptimization(BaseOptimization, ABC):
         factor: skt.Factor,
         parameters_values: skt.ParametersValues | None = None,
         expressions: dict[str, cp.Expression] | None = None,
+        ratio_bounds: _RatioBounds | None = None,
     ) -> None:
         """Solve the CVXPY problem and store `weights_` and `problem_values_`.
 
@@ -1367,6 +1455,9 @@ class ConvexOptimization(BaseOptimization, ABC):
             CVXPY expressions in reporting units, evaluated after each solve and saved
             in `problem_values_`. The `"objective"` entry contains the solver objective
             divided by `_scale_objective`.
+
+        ratio_bounds : _RatioBounds, optional
+            Bounds on the homogenization factor and position limits for a ratio MIP.
 
         Raises
         ------
@@ -1429,6 +1520,7 @@ class ConvexOptimization(BaseOptimization, ABC):
                     problem=problem,
                     solver=self.solver,
                     solver_params=self._solver_params,
+                    ratio_bounds=ratio_bounds,
                 )
                 self.weights_ = self._expand_weights_to_full_universe(weights=weights)
             else:
@@ -1449,6 +1541,8 @@ class ConvexOptimization(BaseOptimization, ABC):
                                 problem=problem,
                                 solver=self.solver,
                                 solver_params=self._solver_params,
+                                ratio_bounds=ratio_bounds,
+                                index=i,
                             )
                             error = None
                         except OptimizationError as optimization_error:
@@ -1594,9 +1688,9 @@ class ConvexOptimization(BaseOptimization, ABC):
             scenario_returns = asset_returns @ weights
             kwargs["min_acceptable_return"] = min_acceptable_return
         else:
+            costs_and_fees, _, _ = self._cvx_costs_and_fees(w, factor)
             scenario_returns = (
-                return_distribution.returns @ weights
-                - self._cvx_costs_and_fees(w, factor) / factor
+                return_distribution.returns @ weights - costs_and_fees / factor
             )
 
         return _measure_reported_risk(
@@ -1609,17 +1703,23 @@ class ConvexOptimization(BaseOptimization, ABC):
     # CVXPY models reused among multiple risk measure
     def _cvx_expected_return(
         self, return_distribution: ReturnDistribution, w: cp.Variable
-    ) -> cp.Expression:
-        """Expected Return expression."""
+    ) -> tuple[cp.Expression, FloatArray | None]:
+        """Return the expected-return expression before costs and fees.
+
+        The second return value is the array of asset coefficients, or `None`
+        when `overwrite_expected_return` is used.
+        """
         if self.overwrite_expected_return is None:
-            expected_return = return_distribution.mu @ w
+            return_coefficients = return_distribution.mu
+            gross_return = return_coefficients @ w
         else:
-            expected_return = self._call_custom_func(
+            return_coefficients = None
+            gross_return = self._call_custom_func(
                 func=self.overwrite_expected_return,
                 w=w,
                 name="overwrite_expected_return",
             )
-        return expected_return
+        return gross_return, return_coefficients
 
     def _cvx_mu_uncertainty_set(
         self, mu_uncertainty_set: UncertaintySet, w: cp.Expression
@@ -1672,10 +1772,11 @@ class ConvexOptimization(BaseOptimization, ABC):
         regularization = l1_reg + l2_reg
         return regularization
 
-    def _cvx_transaction_cost(
-        self, w: cp.Expression, factor: skt.Factor
-    ) -> cp.Expression:
-        """Transaction cost expression on asset weights.
+    @cache_method("_cvx_cache")
+    def _cvx_costs_and_fees(
+        self, w: cp.Expression, factor: skt.Factor, /
+    ) -> tuple[cp.Expression, float | FloatArray, float]:
+        """Combined transaction costs and management fees on asset weights.
 
         Parameters
         ----------
@@ -1683,13 +1784,18 @@ class ConvexOptimization(BaseOptimization, ABC):
             Scaled asset weights.
 
         factor : cvxpy Variable | cvxpy Constant
-            Homogenization factor used to scale `previous_weights` and liquidation
-            costs.
+            Homogenization factor used to scale previous weights and liquidation costs.
 
         Returns
         -------
-        expression : cvxpy Expression
-            Transaction cost expression in optimization units.
+        costs_and_fees : cvxpy Expression
+            Sum of transaction costs and management fees in optimization units.
+
+        management_fees : float or ndarray of shape (n_assets,)
+            Management fee rates for investable assets.
+
+        liquidation_cost : float
+            Cost of closing positions in excluded assets, before scaling by the factor.
         """
         n_assets = w.shape[0]
 
@@ -1721,60 +1827,17 @@ class ConvexOptimization(BaseOptimization, ABC):
         if liquidation_cost:
             cost = cost + liquidation_cost * factor
 
-        return cost
-
-    def _cvx_management_fee(self, w: cp.Expression) -> cp.Expression:
-        """Management fee expression on asset weights.
-
-        Parameters
-        ----------
-        w : cvxpy Expression of shape (n_assets,)
-            Scaled asset weights.
-
-        Returns
-        -------
-        expression : cvxpy Expression
-            Management fee expression in optimization units.
-        """
-        n_assets = w.shape[0]
-
         management_fees = self._clean_input(
             self.management_fees,
             n_assets=n_assets,
             fill_value=0,
             name=_MANAGEMENT_FEES,
         )
-        if np.all(management_fees == 0):
-            return cp.Constant(0)
+        if np.any(management_fees != 0):
+            fee_rates = np.broadcast_to(management_fees, (n_assets,))
+            cost = cost + fee_rates @ w
 
-        if np.isscalar(management_fees):
-            management_fees *= np.ones(n_assets)
-        return management_fees @ w
-
-    @cache_method("_cvx_cache")
-    def _cvx_costs_and_fees(
-        self, w: cp.Expression, factor: skt.Factor, /
-    ) -> cp.Expression:
-        """Combined transaction costs and management fees on asset weights.
-
-        Parameters
-        ----------
-        w : cvxpy Expression of shape (n_assets,)
-            Scaled asset weights.
-
-        factor : cvxpy Variable | cvxpy Constant
-            Homogenization factor used to scale `previous_weights` and liquidation
-            costs.
-
-        Returns
-        -------
-        expression : cvxpy Expression
-            Sum of transaction costs and management fees in optimization units, or
-            `cp.Constant(0)` when both are zero.
-        """
-        return self._cvx_transaction_cost(
-            w=w, factor=factor
-        ) + self._cvx_management_fee(w=w)
+        return cost, management_fees, liquidation_cost
 
     @cache_method("_cvx_cache")
     def _cvx_active_weights(
@@ -1957,7 +2020,8 @@ class ConvexOptimization(BaseOptimization, ABC):
         """
         n_observations = return_distribution.returns.shape[0]
         active_returns = self._cvx_active_returns(return_distribution, w, factor)
-        net_returns = active_returns - self._cvx_costs_and_fees(w, factor)
+        costs_and_fees, _, _ = self._cvx_costs_and_fees(w, factor)
+        net_returns = active_returns - costs_and_fees
         drawdown = cp.Variable(n_observations + 1)
         constraints = (
             drawdown[1:] * self._scale_constraints
@@ -2094,6 +2158,7 @@ class ConvexOptimization(BaseOptimization, ABC):
         # Setting nonneg=True instead of adding a separate constraint simplifies
         # DCP analysis.
         risk = cp.Variable(nonneg=True)
+        # We use the configured scale for this shared cone.
         scale = self._scale_constraints
         covariance_sqrt = return_distribution.covariance_sqrt
 
@@ -2378,7 +2443,7 @@ class ConvexOptimization(BaseOptimization, ABC):
             Constraints bounding each scenario loss by the auxiliary variable.
         """
         active_returns = self._cvx_active_returns(return_distribution, w, factor)
-        costs_and_fees = self._cvx_costs_and_fees(w, factor)
+        costs_and_fees, _, _ = self._cvx_costs_and_fees(w, factor)
         v = cp.Variable()
         # A cost shared by all scenarios shifts worst realization by the same amount.
         risk = v + costs_and_fees
@@ -2417,7 +2482,7 @@ class ConvexOptimization(BaseOptimization, ABC):
         """
         n_observations = return_distribution.returns.shape[0]
         active_returns = self._cvx_active_returns(return_distribution, w, factor)
-        costs_and_fees = self._cvx_costs_and_fees(w, factor)
+        costs_and_fees, _, _ = self._cvx_costs_and_fees(w, factor)
         if self.cvar_beta == 1:
             risk = _cvx_worst_loss(
                 -active_returns,
@@ -2473,7 +2538,7 @@ class ConvexOptimization(BaseOptimization, ABC):
             Entropic risk cone constraints.
         """
         active_returns = self._cvx_active_returns(return_distribution, w, factor)
-        costs_and_fees = self._cvx_costs_and_fees(w, factor)
+        costs_and_fees, _, _ = self._cvx_costs_and_fees(w, factor)
         risk, constraints = _cvx_entropic_risk(
             losses=-active_returns,
             beta=self.evar_beta,
@@ -2769,162 +2834,66 @@ class ConvexOptimization(BaseOptimization, ABC):
         return risk, constraints
 
 
-def _mip_weight_constraints_no_short_threshold(
-    n_assets: int,
-    w: cp.Variable,
-    factor: skt.Factor,
-    scale_constraints: cp.Constant,
-    cardinality: int | None,
-    group_cardinalities: dict[str, int] | None,
-    max_weights: float | FloatArray,
-    groups: AnyArray | None,
-    min_weights: float | FloatArray,
-    threshold_long: float | FloatArray | None,
-) -> list[cpc.Constraint]:
+@dataclass
+class _RatioBounds:
+    """Position limits and bounds on the homogenization factor for a ratio MIP.
+
+    When we cannot derive an upper bound for an optimization, we store `np.inf` in
+    `factor_bound_values` and use the default bound of 1,000 for that solve.
     """
-    Create a list of MIP constraints for cardinality and threshold conditions
-    when no short threshold is present. This only requires the creation of a single
-    boolean variable array.
-    """
-    constraints = []
 
-    is_short = np.any(min_weights < 0)
+    factor_bound: cp.Parameter
+    min_weights: float | FloatArray
+    max_weights: float | FloatArray
+    cardinality: int | None
+    group_limits: tuple[FloatArray, FloatArray] | None
+    threshold_long: float | FloatArray | None
+    threshold_short: float | FloatArray | None
+    factor_bound_values: FloatArray = field(init=False)
 
-    is_invested_bool = cp.Variable(n_assets, boolean=True)
+    def positions_are_valid(self, weights: FloatArray, tolerance: float) -> bool:
+        """Check weight bounds, threshold constraints and cardinality constraints.
 
-    if cardinality is not None and cardinality < n_assets:
-        constraints.append(cp.sum(is_invested_bool) <= cardinality)
+        Parameters
+        ----------
+        weights : ndarray of shape (n_assets,)
+            Portfolio weights, one per investable asset.
 
-    if group_cardinalities is not None:
-        a_card, b_card = group_cardinalities_to_matrix(
-            groups=groups,
-            group_cardinalities=group_cardinalities,
-            raise_if_group_missing=False,
-        )
-        constraints.append(a_card @ is_invested_bool - b_card <= 0)
+        tolerance : float
+            Absolute tolerance for weight bounds and threshold constraints. Weights
+            within this distance of zero count as zero for threshold and cardinality
+            constraints.
+        """
+        if np.any(weights < self.min_weights - tolerance) or np.any(
+            weights > self.max_weights + tolerance
+        ):
+            return False
 
-    if isinstance(factor, cp.Variable):
-        is_invested_factor = cp.Variable(n_assets, nonneg=True)
-        # We want (w <= cp.multiply(is_invested_short_bool, max_weights) * factor
-        # but this is not DCP. So we introduce another variable and set
-        # constraint to ensure its value is equal to is_invested_short_bool * factor
+        long = weights > tolerance
+        short = weights < -tolerance
+        if self.threshold_long is not None and np.any(
+            long & (weights < self.threshold_long - tolerance)
+        ):
+            return False
 
-        M = 1e3
-        # Big M method to activate or deactivate constraints
-        # In the ratio homogenization procedure, the factor has been calibrated
-        # to be around 0.1-10. By using M=1e3, we ensure that M is large enough while
-        # not too large for improved MIP convergence.
+        if self.threshold_short is not None and np.any(
+            short & (weights > self.threshold_short + tolerance)
+        ):
+            return False
 
-        constraints += [
-            is_invested_factor <= factor,
-            is_invested_factor <= M * is_invested_bool,
-            is_invested_factor >= factor - M * (1 - is_invested_bool),
-        ]
-        is_invested = is_invested_factor
-    else:
-        is_invested = is_invested_bool
+        invested = long | short
+        if (
+            self.cardinality is not None
+            and np.count_nonzero(invested) > self.cardinality
+        ):
+            return False
 
-    if threshold_long is not None:
-        constraints.append(
-            w * scale_constraints
-            >= cp.multiply(is_invested, threshold_long) * scale_constraints
-        )
+        if self.group_limits is not None:
+            matrix, limits = self.group_limits
+            if np.any(matrix @ invested > limits):
+                return False
 
-    constraints.append(
-        w * scale_constraints
-        <= cp.multiply(is_invested, max_weights) * scale_constraints
-    )
-
-    if is_short:
-        constraints.append(
-            w * scale_constraints
-            >= cp.multiply(is_invested, min_weights) * scale_constraints
-        )
-
-    return constraints
-
-
-def _mip_weight_constraints_threshold_short(
-    n_assets: int,
-    w: cp.Variable,
-    factor: skt.Factor,
-    scale_constraints: cp.Constant,
-    max_weights: float | FloatArray,
-    min_weights: float | FloatArray,
-    threshold_long: float | FloatArray,
-    threshold_short: float | FloatArray,
-    cardinality: int | None,
-    group_cardinalities: dict[str, int] | None,
-    groups: AnyArray | None,
-) -> list[cpc.Constraint]:
-    """
-    Create a list of MIP constraints for cardinality and threshold constraints
-    when a short threshold is allowed. This requires the creation of two boolean
-    variable arrays, one for long positions and one for short positions.
-    """
-    constraints = []
-
-    is_invested_short_bool = cp.Variable(n_assets, boolean=True)
-    is_invested_long_bool = cp.Variable(n_assets, boolean=True)
-    is_invested_bool = is_invested_short_bool + is_invested_long_bool
-
-    if cardinality is not None and cardinality < n_assets:
-        constraints.append(cp.sum(is_invested_bool) <= cardinality)
-
-    if group_cardinalities is not None:
-        a_card, b_card = group_cardinalities_to_matrix(
-            groups=groups,
-            group_cardinalities=group_cardinalities,
-            raise_if_group_missing=False,
-        )
-        constraints.append(a_card @ is_invested_bool - b_card <= 0)
-
-    M = 1e3
-    # Big M method to activate or deactivate constraints
-    # In the ratio homogenization procedure, the factor has been calibrated
-    # to be around 0.1-10. By using M=1e3, we ensure that M is large enough while
-    # not too large for improved MIP convergence.
-
-    if isinstance(factor, cp.Variable):
-        is_invested_short_factor = cp.Variable(n_assets, nonneg=True)
-        is_invested_long_factor = cp.Variable(n_assets, nonneg=True)
-        # We want (w <= cp.multiply(is_invested_short_bool, max_weights) * factor
-        # but this is not DCP. So we introduce another variable and set
-        # constraint to ensure its value is equal to is_invested_short_bool * factor
-
-        constraints += [
-            is_invested_short_factor <= factor,
-            is_invested_long_factor <= factor,
-            is_invested_short_factor <= M * is_invested_short_bool,
-            is_invested_long_factor <= M * is_invested_long_bool,
-            is_invested_short_factor >= factor - M * (1 - is_invested_short_bool),
-            is_invested_long_factor >= factor - M * (1 - is_invested_long_bool),
-        ]
-        is_invested_short = is_invested_short_factor
-        is_invested_long = is_invested_long_factor
-    else:
-        is_invested_short = is_invested_short_bool
-        is_invested_long = is_invested_long_bool
-
-    constraints += [
-        is_invested_bool <= 1.0,
-        w * scale_constraints
-        <= cp.multiply(is_invested_long, max_weights) * scale_constraints,
-        w * scale_constraints
-        >= cp.multiply(is_invested_short, min_weights) * scale_constraints,
-        # Apply threshold_long if is_invested_long == 1,
-        # unrestricted if is_invested_long == 0
-        w * scale_constraints
-        >= cp.multiply(is_invested_long, threshold_long) * scale_constraints
-        - M * (1 - is_invested_long_bool) * scale_constraints,
-        # # Apply threshold_short if is_invested_short == 1,
-        # # unrestricted if is_invested_short == 0
-        w * scale_constraints
-        <= cp.multiply(is_invested_short, threshold_short) * scale_constraints
-        + M * (1 - is_invested_short_bool) * scale_constraints,
-    ]
-
-    return constraints
+        return True
 
 
 def _get_n_optimizations(parameter_values: Iterable[FloatArray]) -> int:
@@ -3022,6 +2991,8 @@ def _solve(
     problem: cp.Problem,
     solver: str,
     solver_params: dict,
+    ratio_bounds: _RatioBounds | None = None,
+    index: int = 0,
 ) -> tuple[FloatArray, dict[str, float]]:
     """Solve `problem` and return normalized weights and reported values.
 
@@ -3031,7 +3002,7 @@ def _solve(
         Portfolio weights in optimization units.
 
     factor : cvxpy Variable | cvxpy Constant
-        Scalar normalization factor. Its solved value must be finite and greater
+        Scalar homogenization factor. Its solved value must be finite and greater
         than 1e-12.
 
     expressions : dict[str, cvxpy Expression]
@@ -3046,6 +3017,12 @@ def _solve(
     solver_params : dict
         Additional keyword arguments passed to `problem.solve`.
 
+    ratio_bounds : _RatioBounds, optional
+        Upper bound on the homogenization factor and position limits for the final weights.
+
+    index : int, default=0
+        Optimization index in a parameter sweep.
+
     Returns
     -------
     weights : ndarray of shape (n_assets,)
@@ -3056,14 +3033,27 @@ def _solve(
     Raises
     ------
     ConvexOptimizationError
-        If solving fails, weights are unavailable, the factor is invalid, or the
-        normalized weights or reported values are non-finite.
+        If solving fails, weights are unavailable, the factor is invalid, the
+        normalized weights violate position limits, or results are non-finite.
 
     Warns
     -----
     UserWarning
-        If the solver returns a usable solution with a status other than `optimal`.
+        If the solver returns a usable solution with a status other than
+        `optimal`, or the upper bound on the homogenization factor is large
+        relative to its value at the solution.
     """
+    factor_bound = None
+    bound_is_unknown = False
+    if ratio_bounds is not None:
+        bounds = ratio_bounds.factor_bound_values
+        factor_bound = float(bounds.flat[0 if bounds.size == 1 else index])
+        bound_is_unknown = not np.isfinite(factor_bound)
+        if bound_is_unknown:
+            # A larger default bound could still exclude the optimum.
+            factor_bound = _DEFAULT_FACTOR_BOUND
+        ratio_bounds.factor_bound.value = factor_bound
+
     # CVXPY may retain a previous solve's status if solve() raises so we only use the
     # status after solve() returns normally.
     status = None
@@ -3081,7 +3071,18 @@ def _solve(
         params_string = " ".join([f"{p.value:0g}" for p in problem.parameters()])
         if len(params_string) != 0:
             params_string = f" with parameters {params_string}"
-        error = _solve_error_message(solver, status, params_string)
+        if bound_is_unknown and status in (
+            cp.INFEASIBLE,
+            cp.INFEASIBLE_INACCURATE,
+            cp.settings.INFEASIBLE_OR_UNBOUNDED,
+        ):
+            error = (
+                f"Solver '{solver}' returned '{status}' for the ratio problem "
+                f"with the default upper bound of {_DEFAULT_FACTOR_BOUND:,g} on the "
+                "homogenization factor. A feasible portfolio may require a larger value."
+            )
+        else:
+            error = _solve_error_message(solver, status, params_string)
         raise ConvexOptimizationError(error) from solver_error
 
     factor_value = factor.value
@@ -3091,7 +3092,7 @@ def _solve(
         or factor_value <= _MIN_HOMOGENIZATION_FACTOR
     ):
         raise ConvexOptimizationError(
-            "The optimization returned an invalid homogeneous normalization factor"
+            "The optimization returned an invalid homogenization factor."
         )
     factor_value = float(factor_value)
 
@@ -3099,6 +3100,20 @@ def _solve(
         weights = w.value / factor_value
     if not np.isfinite(weights).all():
         raise ConvexOptimizationError("Allocation produced non-finite weights.")
+
+    # In ratio optimization with cardinality or threshold constraints, the big-M bound
+    # can far exceed the solved homogenization factor when another feasible portfolio's
+    # expected return is just above the risk-free rate. The solver's integrality
+    # tolerance can then allow a material weight in an asset it treats as unselected.
+    if ratio_bounds is not None and not ratio_bounds.positions_are_valid(
+        weights, _POSITION_WEIGHT_TOLERANCE
+    ):
+        raise ConvexOptimizationError(
+            f"Solver '{solver}' returned portfolio weights that violate the mixed-integer "
+            f"position constraints (homogenization factor {factor_value:g}, "
+            f"upper bound {factor_bound:g}). "
+            "Check the problem scaling or try another solver."
+        )
     with np.errstate(over="ignore", invalid="ignore"):
         problem_values = {
             name: expression.value for name, expression in expressions.items()
@@ -3115,6 +3130,18 @@ def _solve(
         warnings.warn(
             "Solution may be inaccurate. Try changing the solver params or the"
             " scale. For more details, set `solver_params=dict(verbose=True)`",
+            stacklevel=2,
+        )
+    if (
+        factor_bound is not None
+        and factor_bound >= _BOUND_TO_FACTOR_WARNING_RATIO * factor_value
+    ):
+        warnings.warn(
+            "Solution may be inaccurate. "
+            f"The solver scaled the portfolio weights by {factor_value:g}. "
+            f"The upper bound on this homogenization factor was {factor_bound:g}, at "
+            f"least {_BOUND_TO_FACTOR_WARNING_RATIO:,} times as large. "
+            "Try tighter solver tolerances or another mixed-integer solver.",
             stacklevel=2,
         )
     return weights, problem_values  # ty: ignore[invalid-explicit-return]

@@ -90,7 +90,7 @@ def test_invalid_normalization_factor_is_rejected(solve_kwargs, value):
     factor = cp.Variable()
     factor.save_value(None if value is None else np.asarray(value))
     solve_kwargs["factor"] = factor
-    with pytest.raises(ConvexOptimizationError, match="invalid homogeneous"):
+    with pytest.raises(ConvexOptimizationError, match="invalid homogenization factor"):
         _solve(**solve_kwargs)
 
 
@@ -115,9 +115,9 @@ def test_ratio_with_zero_normalization_factor_is_rejected(
         save_problem=True,
     )
     expectation = (
-        pytest.raises(ConvexOptimizationError, match="invalid homogeneous")
+        pytest.raises(ConvexOptimizationError, match="invalid homogenization factor")
         if raise_on_failure
-        else pytest.warns(UserWarning, match="invalid homogeneous")
+        else pytest.warns(UserWarning, match="invalid homogenization factor")
     )
     with expectation:
         model.fit(pd.DataFrame(returns, columns=["A", "B", "C"]))

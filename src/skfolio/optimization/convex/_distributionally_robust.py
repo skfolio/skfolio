@@ -502,7 +502,7 @@ class DistributionallyRobustCVaR(ConvexOptimization):
         factor = cp.Constant(1)
 
         # constraints
-        constraints = self._get_weight_constraints(
+        constraints, _ = self._get_weight_constraints(
             n_assets=n_assets, w=w, factor=factor
         )
         constraints += [

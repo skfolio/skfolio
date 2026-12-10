@@ -9,13 +9,17 @@
 from __future__ import annotations
 
 import warnings
+from fractions import Fraction
 from functools import partial
+from itertools import chain
+from math import hypot, nextafter, sqrt
 from typing import Any
 
 import cvxpy as cp
 import cvxpy.constraints.constraint as cpc
 import numpy as np
 import pandas as pd
+import scipy.linalg as sla
 import sklearn as sk
 import sklearn.utils as sku
 import sklearn.utils.metadata_routing as skm
@@ -24,8 +28,10 @@ import sklearn.utils.validation as skv
 import skfolio.typing as skt
 from skfolio.measures import RiskMeasure
 from skfolio.optimization.convex._base import (
+    _DEFAULT_FACTOR_BOUND,
     ConvexOptimization,
     ObjectiveFunction,
+    _RatioBounds,
     _get_n_optimizations,
 )
 from skfolio.prior import BasePrior, EmpiricalPrior, ReturnDistribution
@@ -135,6 +141,16 @@ class MeanRisk(ConvexOptimization):
             * MAXIMIZE_RATIO
 
         The default is `ObjectiveFunction.MINIMIZE_RISK`.
+
+        With `MAXIMIZE_RATIO`, the solver scales the portfolio weights by a
+        positive variable called the homogenization factor. Constraints on
+        `cardinality`, `group_cardinalities`, `threshold_long` or `threshold_short`
+        require an upper bound on this variable. The optimizer derives the
+        bound from excess return or, for some volatility and variance fits,
+        from the objective. Otherwise it uses 1,000, which
+        can exclude a better portfolio. A warning is issued if the upper bound
+        is at least 100,000 times the value of the homogenization factor at the
+        solution.
 
     risk_measure : RiskMeasure, default=RiskMeasure.VARIANCE
         :class:`~skfolio.meta.RiskMeasure` of the optimization.
@@ -1147,11 +1163,32 @@ class MeanRisk(ConvexOptimization):
             )
 
         # Expected returns
-        expected_return = (
-            self._cvx_expected_return(return_distribution=return_distribution, w=w)
-            - self._cvx_costs_and_fees(w, factor)
-            - mu_uncertainty_set
+        gross_return, return_coefficients = self._cvx_expected_return(
+            return_distribution, w
         )
+        costs_and_fees, fee_rates, liquidation_cost = self._cvx_costs_and_fees(
+            w, factor
+        )
+        expected_return = gross_return - costs_and_fees - mu_uncertainty_set
+
+        # With long-only weights, the weighted sum cannot exceed the budget times the
+        # largest asset coefficient after fees.
+        if (
+            self.objective_function == ObjectiveFunction.MAXIMIZE_RATIO
+            and return_coefficients is not None
+            and self.budget is not None
+            and self.budget >= 0
+            and np.isscalar(self.min_weights)
+            and self.min_weights >= 0  # ty: ignore[unsupported-operator]
+            and self.budget * np.max(return_coefficients - fee_rates) - liquidation_cost
+            <= self.risk_free_rate
+        ):
+            raise ValueError(
+                "MAXIMIZE_RATIO requires positive excess return. "
+                f"With budget={self.budget:g}, no long-only portfolio can exceed "
+                f"risk_free_rate={self.risk_free_rate:.4%}. "
+                "Use the same frequency for 'risk_free_rate' and the input returns."
+            )
 
         # Regularization
         regularization = self._cvx_regularization(w=w)
@@ -1187,14 +1224,26 @@ class MeanRisk(ConvexOptimization):
             ]
 
         # weight constraints
-        constraints += self._get_weight_constraints(
+        weight_constraints, ratio_bounds = self._get_weight_constraints(
             n_assets=n_assets,
             w=w,
             factor=factor,
             return_distribution=return_distribution,
         )
 
+        constraints += weight_constraints
         parameters_values = []
+        if ratio_bounds is not None:
+            ratio_bounds.factor_bound_values = self._factor_bound_values(
+                ratio_bounds=ratio_bounds,
+                expected_return=expected_return,
+                return_coefficients=return_coefficients,
+                fee_rates=fee_rates,
+                liquidation_cost=liquidation_cost,
+                target=_ratio_normalization_target(return_distribution.mu),
+                return_distribution=return_distribution,
+                risk_limits=risk_limits,
+            )
 
         # Efficient frontier (only for fit, not partial_fit, already validated
         # in _validate_params)
@@ -1272,6 +1321,7 @@ class MeanRisk(ConvexOptimization):
                 factor=factor,
                 parameters_values=parameters_values,
                 expressions=expressions,  # ty: ignore[invalid-argument-type]
+                ratio_bounds=ratio_bounds,
             )
 
         return self
@@ -1640,23 +1690,8 @@ class MeanRisk(ConvexOptimization):
                     + custom_objective * self._scale_objective
                 )
             case ObjectiveFunction.MAXIMIZE_RATIO:
-                # Capture common obvious mistake before solver failure to help user
-                if (
-                    self.overwrite_expected_return is None
-                    and np.isscalar(self.min_weights)
-                    and self.min_weights >= 0  # ty: ignore[unsupported-operator]
-                    and np.max(return_distribution.mu) - self.risk_free_rate <= 0
-                ):
-                    raise ValueError(
-                        "Cannot optimize for Maximum Ratio with your current "
-                        "constraints and input. This is because your assets' "
-                        "expected returns are all under-performing your risk-free "
-                        f"rate {self.risk_free_rate:.4%}. The risk-free rate must be "
-                        "expressed in the same frequency as the returns."
-                    )
-
-                homogenization_factor = _optimal_homogenization_factor(
-                    mu=return_distribution.mu
+                normalization_target = _ratio_normalization_target(
+                    return_distribution.mu
                 )
 
                 if expected_return.is_affine():
@@ -1668,7 +1703,7 @@ class MeanRisk(ConvexOptimization):
                         - cp.Constant(self.risk_free_rate)
                         * factor
                         * self._scale_constraints
-                        == cp.Constant(homogenization_factor) * self._scale_constraints
+                        == cp.Constant(normalization_target) * self._scale_constraints
                     ]
                 else:
                     # Schaible's generalization of Charnes-Cooper's variable
@@ -1685,7 +1720,7 @@ class MeanRisk(ConvexOptimization):
                         - cp.Constant(self.risk_free_rate)
                         * factor
                         * self._scale_constraints
-                        >= cp.Constant(homogenization_factor) * self._scale_constraints
+                        >= cp.Constant(normalization_target) * self._scale_constraints
                     ]
                 objective = cp.Minimize(
                     risk * self._scale_objective
@@ -1698,6 +1733,162 @@ class MeanRisk(ConvexOptimization):
                 )
 
         return objective, constraints
+
+    def _factor_bound_values(
+        self,
+        ratio_bounds: _RatioBounds,
+        expected_return: cp.Expression,
+        return_coefficients: FloatArray | None,
+        fee_rates: float | FloatArray,
+        liquidation_cost: float,
+        target: float,
+        return_distribution: ReturnDistribution,
+        risk_limits: dict[RiskMeasure, FloatArray],
+    ) -> FloatArray:
+        """Return the upper bound on the homogenization factor for each optimization.
+
+        Affine excess return bounds the factor through a minimum-return target or the
+        weight limits and budget. A feasible portfolio can tighten the bound for
+        volatility or variance when it meets the return target and risk limits. An
+        infinite value means the solver uses the default upper bound.
+        """
+        # With affine returns, scaled excess return equals the normalization target.
+        # When trading costs make returns concave, the target is only a minimum.
+        # Dividing it by a return floor could then exclude a valid portfolio.
+        if not expected_return.is_affine():
+            return np.asarray(np.inf)
+
+        risk_free = Fraction(float(self.risk_free_rate))
+        floor = Fraction()
+        if return_coefficients is not None:
+            floor = _excess_return_floor(
+                returns=return_coefficients,
+                fees=fee_rates,
+                offset=-risk_free - Fraction(float(liquidation_cost)),
+                lower=ratio_bounds.min_weights,
+                upper=ratio_bounds.max_weights,
+                budget=self.budget,
+                min_budget=self.min_budget,
+                max_budget=self.max_budget,
+                cardinality=ratio_bounds.cardinality,
+                threshold_long=ratio_bounds.threshold_long,
+            )
+
+        # A minimum return above the risk-free rate bounds the factor even for a
+        # custom affine return, since the ratio normalization uses the same expression.
+        minimum = self.risk_free_rate if self.min_return is None else self.min_return
+        targets = np.asarray(minimum, dtype=float)
+        bounds = np.full(targets.shape, np.inf)
+        normalization_target = Fraction(float(target))
+        for index, value in np.ndenumerate(targets):
+            if not np.isfinite(value):
+                continue
+
+            excess = max(floor, Fraction(float(value)) - risk_free)
+            if excess > 0:
+                bounds[index] = _round_up_to_float(normalization_target / excess)
+
+        # A comparison portfolio can give a tighter bound when the return bound
+        # is missing or exceeds the default.
+        needs_comparison = np.isfinite(targets) & (bounds > _DEFAULT_FACTOR_BOUND)
+        if return_coefficients is None or not np.any(needs_comparison):
+            return bounds
+
+        # We compare the objective with a feasible portfolio using nominal volatility.
+        covariance_risks = {RiskMeasure.STANDARD_DEVIATION, RiskMeasure.VARIANCE}
+        if (
+            self.risk_measure not in covariance_risks
+            or risk_limits.keys() - covariance_risks
+            or self.covariance_uncertainty_set_estimator is not None
+            or self.target_weights is not None
+            or self.add_objective is not None
+        ):
+            return bounds
+
+        # We can use the comparison portfolio only if it is feasible.
+        # We skip the comparison when a constraint could rule it out.
+        if (
+            self.budget is None
+            or self.budget <= 0
+            or np.any(ratio_bounds.min_weights < 0)
+            or (self.max_long is not None and self.budget > self.max_long)
+            or self.max_tracking_error is not None
+            or self.max_turnover is not None
+            or self.linear_constraints is not None
+            or self.left_inequality is not None
+            or self.add_constraints is not None
+        ):
+            return bounds
+
+        # Filling the highest net returns first gives us a comparison portfolio without
+        # another solve, even when no single asset can take the whole budget.
+        budget = Fraction(float(self.budget))
+        weights = np.broadcast_to(
+            ratio_bounds.min_weights, return_coefficients.shape
+        ).astype(float)
+        upper = np.broadcast_to(ratio_bounds.max_weights, weights.shape)
+        remaining = budget - sum(Fraction(w) for w in weights[weights > 0])
+        net_rates = return_coefficients - fee_rates
+        for i in np.argsort(-net_rates, kind="stable"):
+            if remaining <= 0:
+                break
+            previous = Fraction(weights[i])
+            weights[i] = min(float(upper[i]), previous + remaining)
+            # The budget check uses the amount actually stored in the float array.
+            remaining -= Fraction(weights[i]) - previous
+
+        if remaining or not ratio_bounds.positions_are_valid(weights, tolerance=0):
+            return bounds
+
+        fees = np.broadcast_to(fee_rates, weights.shape)
+        net_return = -Fraction(float(liquidation_cost))
+        for i in np.flatnonzero(weights):
+            rate = Fraction(float(return_coefficients[i])) - Fraction(float(fees[i]))
+            net_return += Fraction(weights[i]) * rate
+
+        if net_return <= risk_free:
+            return bounds
+
+        eligible_indices = [
+            index
+            for index, value in np.ndenumerate(targets)
+            if needs_comparison[index] and net_return >= float(value)
+        ]
+        if not eligible_indices:
+            return bounds
+
+        factor = normalization_target / (net_return - risk_free)
+        result = _volatility_factor_bound(
+            distribution=return_distribution,
+            weights=weights,
+            factor=factor,
+            budget=budget,
+            l2_coef=self.l2_coef,
+        )
+
+        if result is None:
+            return bounds
+
+        objective_bound, volatility_upper = result
+        tightened_bounds = bounds.copy()
+        for index in eligible_indices:
+            if np.isinf(bounds[index]):
+                # When the default bound already covers the optimum, we keep it
+                # to avoid rescaling the position constraints.
+                tightened_bounds[index] = max(_DEFAULT_FACTOR_BOUND, objective_bound)
+            else:
+                tightened_bounds[index] = min(bounds[index], objective_bound)
+
+        # A tighter limit in a sweep can rule out the comparison portfolio.
+        # We use the same volatility limit as the ratio problem for each target.
+        for measure, limits in risk_limits.items():
+            if measure == RiskMeasure.VARIANCE:
+                limits = np.sqrt(limits)
+            tightened_bounds = np.where(
+                np.greater_equal(limits, volatility_upper), tightened_bounds, bounds
+            )
+
+        return tightened_bounds
 
     def _validate_params(self, method: str = "fit") -> None:
         """Validate the input parameters."""
@@ -1758,15 +1949,11 @@ class MeanRisk(ConvexOptimization):
             delattr(self, _FITTED_ATTR)
 
 
-def _optimal_homogenization_factor(mu: FloatArray) -> float:
-    """
-    Compute the optimal homogenization factor for ratio optimization based on expected
-    returns.
+def _ratio_normalization_target(mu: FloatArray) -> float:
+    """Return the target for scaled excess return in ratio optimization.
 
-    While a default value of 1 is commonly used in textbooks for simplicity,
-    fine-tuning this factor based on the underlying data can enhance convergence.
-    Additionally, using a data-driven approach to determine this factor can improve the
-    robustness of certain constraints, such as the calibration of big M methods.
+    We choose a target on the scale of the expected returns to improve numerical
+    conditioning.
 
     Parameters
     ----------
@@ -1776,6 +1963,191 @@ def _optimal_homogenization_factor(mu: FloatArray) -> float:
     Returns
     -------
     value : float
-        Homogenization factor.
+        Normalization target.
     """
     return min(1e3, max(1e-3, np.mean(np.abs(mu))))
+
+
+def _round_up_to_float(bound: Fraction) -> float:
+    """Return the smallest float at least as large as the non-negative bound."""
+    if bound > np.finfo(float).max:
+        return np.inf
+    rounded = float(bound)
+    return nextafter(rounded, np.inf) if rounded < bound else rounded
+
+
+def _volatility_factor_bound(
+    *,
+    distribution: ReturnDistribution,
+    weights: FloatArray,
+    factor: Fraction,
+    budget: Fraction,
+    l2_coef: float,
+) -> tuple[float, Fraction] | None:
+    """Use the portfolio given by `weights` to bound the homogenization factor.
+
+    We compare an upper bound on this portfolio's volatility with a lower bound on
+    volatility for all long-only portfolios with the same budget. If the comparison
+    portfolio meets the constraints, any portfolio with a factor above the resulting
+    bound cannot improve on its objective.
+
+    We return the factor bound and the volatility bound for `weights`, or `None` if we
+    cannot establish a finite factor bound.
+    """
+    root = distribution.covariance_sqrt
+    n_assets = len(distribution.mu)
+    asset_floors = (
+        np.zeros(n_assets) if root.diagonal is None else np.abs(root.diagonal)
+    )
+    # The weighted sum of asset volatilities bounds the portfolio's volatility.
+    volatility_upper = Fraction()
+    for i in np.flatnonzero(weights):
+        row = chain.from_iterable(component[i] for component in root.components)
+        volatility = nextafter(hypot(asset_floors[i], *row), np.inf)
+        volatility_upper += Fraction(weights[i]) * Fraction(volatility)
+    # If all exposures in a column have the same sign, buying more of one asset cannot
+    # offset the exposure from another. We use those columns to bound the volatility of
+    # a long-only portfolio from below.
+    for component in root.components:
+        one_sign = (component.min(axis=0) >= 0) | (component.max(axis=0) <= 0)
+        exposures = np.max(np.abs(component[:, one_sign]), axis=1, initial=0.0)
+        asset_floors = np.maximum(asset_floors, exposures)
+
+    # Cauchy-Schwarz gives volatility >= budget / norm(1 / asset_floors).
+    # We scale the reciprocals first to keep them in [0, 1], then round up.
+    smallest = float(np.min(asset_floors))
+    if smallest > 0:
+        direction = np.nextafter(smallest / asset_floors, np.inf)
+        projection_lower = smallest
+    else:
+        # For a dense Cholesky factor L, solving L y = 1 gives the budget direction.
+        # We check the actual projections before using the bound.
+        component = next(
+            (a for a in root.components if a.shape == (n_assets, n_assets)), None
+        )
+        if component is None or np.any(np.diag(component) == 0):
+            return None
+        direction = sla.solve_triangular(
+            component, np.ones(n_assets), lower=True, check_finite=False
+        )
+        scale = np.max(np.abs(direction))
+        if not np.isfinite(scale):
+            return None
+        direction /= scale
+        # Each direction entry is at most one in magnitude. Each row has n products of
+        # size at most max_entry and at most 2n rounding steps.
+        max_entry = float(np.max(np.abs(component)))
+        precision = np.finfo(float)
+        rounding_error = (
+            4 * n_assets**2 * max(precision.eps * max_entry, precision.tiny)
+        )
+        projection_lower = nextafter(
+            float(np.min(component @ direction)) - rounding_error, -np.inf
+        )
+        if projection_lower <= 0:
+            return None
+
+    # To improve on the comparison portfolio, the factor times the volatility floor must
+    # stay below that portfolio's scaled volatility. Squaring gives the same comparison
+    # for variance.
+    norm_upper = nextafter(hypot(*direction), np.inf)
+    bound = volatility_upper * Fraction(norm_upper) / Fraction(projection_lower)
+
+    # For long-only weights, the L1 norm equals the budget, so the L1 penalty already
+    # increases with the homogenization factor.
+    if l2_coef:
+        # Equal weights give the smallest L2 penalty at a fixed budget. Beyond
+        # the larger of the two bounds, neither risk nor the penalty can improve.
+        weight_norm = Fraction(nextafter(hypot(*weights), np.inf))
+        bound = max(bound, weight_norm * Fraction(nextafter(sqrt(n_assets), np.inf)))
+
+    rounded = _round_up_to_float(bound * factor / budget)
+    if not np.isfinite(rounded):
+        return None
+
+    return rounded, volatility_upper
+
+
+def _excess_return_floor(
+    *,
+    returns: FloatArray,
+    fees: float | FloatArray,
+    offset: Fraction,
+    lower: float | FloatArray,
+    upper: float | FloatArray,
+    budget: float | None,
+    min_budget: float | None,
+    max_budget: float | None,
+    cardinality: int | None = None,
+    threshold_long: float | FloatArray | None = None,
+) -> Fraction:
+    """Return a lower bound on excess return for ratio optimization.
+
+    With a fixed nonzero budget and at most one position, the asset's weight must equal
+    the budget. Only portfolios with positive excess return can satisfy ratio
+    normalization. A nonpositive result gives no factor bound.
+    """
+    returns, fees, lower, upper = np.broadcast_arrays(returns, fees, lower, upper)
+
+    # Near the risk-free rate, rounding away a small positive excess return
+    # would exclude the portfolio that needs the largest factor.
+    net = [
+        Fraction(float(r)) - Fraction(float(f))
+        for r, f in zip(returns, fees, strict=True)
+    ]
+    single_position = cardinality == 1 or returns.size == 1
+
+    if (
+        not single_position
+        and budget is not None
+        and threshold_long is not None
+        and np.all(lower >= 0)
+    ):
+        entries = np.broadcast_to(np.maximum(threshold_long, 0), returns.shape)
+        smallest_pair = np.partition(entries, 1)[:2].sum(dtype=float)
+        # If the two smallest entry weights nearly fit the budget, we allow
+        # for the possibility that the solver accepts both positions.
+        budget_tolerance = 1e-7 * max(1.0, abs(budget))
+        single_position = smallest_pair > budget + budget_tolerance
+
+    if single_position and budget:
+        fixed_budget = Fraction(float(budget))
+        single = (
+            fixed_budget * g + offset
+            for g, lo, hi in zip(net, lower, upper, strict=True)
+            if lo <= budget <= hi
+        )
+        return min((value for value in single if value > 0), default=Fraction())
+
+    low = budget if budget is not None else min_budget
+    high = budget if budget is not None else max_budget
+    coefficients = returns - fees
+    total = np.where(coefficients < 0, upper, lower).sum(dtype=float)
+
+    # The float sum tells us which budget limit to try. We use the configured
+    # limit itself when we evaluate the bound below.
+    if low is not None and total < low:
+        endpoint = low
+    elif high is not None and total > high:
+        endpoint = high
+    else:
+        endpoint = None
+
+    floor = offset
+    marginal = Fraction()
+    if endpoint is not None:
+        order = np.argsort(coefficients)
+        capacity = np.cumsum((upper - lower)[order])
+        i = min(np.searchsorted(capacity, endpoint - lower.sum()), len(order) - 1)
+        price = net[order[i]]
+        # We only use the float sort to choose a budget multiplier. Any multiplier
+        # with the correct sign gives a lower bound, which we evaluate exactly below.
+        marginal = max(0, price) if endpoint > total else min(0, price)
+        floor += marginal * Fraction(float(endpoint))
+
+    for net_return, min_weight, max_weight in zip(net, lower, upper, strict=True):
+        adjusted_return = net_return - marginal
+        weight = min_weight if adjusted_return >= 0 else max_weight
+        floor += adjusted_return * Fraction(float(weight))
+
+    return floor
