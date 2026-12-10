@@ -2,6 +2,19 @@
 
 <!-- version list -->
 
+## v1.15.10 (2026-12-02)
+
+### Bug Fixes
+
+- **optimization**: Correct downside targets, MAD and portfolio cost handling in MeanRisk and
+  RiskBudgeting ([#559](https://github.com/skfolio/skfolio/pull/559),
+  [`7d6b11f`](https://github.com/skfolio/skfolio/commit/7d6b11f99f96456a55b2171721d79a9ae4786acf))
+
+- **optimization**: Share drawdown constraints and adjust variance scaling in MeanRisk
+  ([#556](https://github.com/skfolio/skfolio/pull/556),
+  [`4064e0e`](https://github.com/skfolio/skfolio/commit/4064e0e209e4ae00340d2b9606e1fa9200abf324))
+
+
 ## v1.15.9 (2026-12-01)
 
 ### Bug Fixes
