@@ -21,7 +21,6 @@ def test_partial_fit_maximizes_diversification(first_method):
     prior = EmpiricalPrior(mu_estimator=EWMu(), covariance_estimator=EWCovariance())
     model = MaximumDiversification(prior_estimator=prior)
     original_params = model.get_params()
-    original_callback = model.overwrite_expected_return
 
     def weighted_volatilities(w, estimator):
         covariance = estimator.prior_estimator_.return_distribution_.covariance
@@ -40,8 +39,6 @@ def test_partial_fit_maximizes_diversification(first_method):
     reference.partial_fit(X[60:])
     assert model.prior_estimator_ is fitted_prior
     assert model.get_params() == original_params
-    assert model.overwrite_expected_return is original_callback
-    assert clone(model).overwrite_expected_return is original_callback
     np.testing.assert_array_equal(fitted_prior.return_distribution_.returns, X)
     np.testing.assert_allclose(model.weights_, reference.weights_, atol=1e-6)
     covariance = fitted_prior.return_distribution_.covariance
@@ -57,6 +54,17 @@ def test_maximum_diversification(X):
         model.problem_values_["expected_return"] / model.problem_values_["risk"]
     )
     np.testing.assert_almost_equal(ptf.diversification, diversification, 3)
+
+
+@pytest.mark.parametrize("budget, fee", [(2.0, 0.0), (1.0, -0.01)])
+def test_diversification_above_risk_free_rate(
+    fixed_return_distribution_prior, budget, fee
+):
+    prior = fixed_return_distribution_prior([0.0, 0.0], np.eye(2) * 0.01**2)
+    model = MaximumDiversification(
+        prior_estimator=prior, budget=budget, management_fees=fee, risk_free_rate=0.015
+    ).fit(np.eye(2))
+    np.testing.assert_allclose(model.weights_, [budget / 2] * 2, atol=1e-6)
 
 
 def test_maximum_diversification_factor(X, factors):

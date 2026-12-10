@@ -13,7 +13,7 @@ from skfolio.descriptor import Passthrough
 from skfolio.factor_exposure import FixedWeightedFactor
 from skfolio.moments import EWCovariance, EWMu, EWVariance
 from skfolio.optimization import MeanRisk, ObjectiveFunction
-from skfolio.optimization.convex._mean_risk import _optimal_homogenization_factor
+from skfolio.optimization.convex._mean_risk import _ratio_normalization_target
 from skfolio.prior import (
     CharacteristicsFactorModel,
     EmpiricalPrior,
@@ -738,7 +738,7 @@ class TestMeanRiskIntegration:
             target_weights=target,
             min_weights=weights,
             max_weights=weights,
-            risk_free_rate=mu @ weights - _optimal_homogenization_factor(mu) / factor,
+            risk_free_rate=mu @ weights - _ratio_normalization_target(mu) / factor,
             max_variance=[1.1 * variance, 0.9 * variance],
             raise_on_failure=False,
             save_problem=True,

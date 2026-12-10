@@ -13,7 +13,7 @@ import skfolio.typing as skt
 from skfolio.measures import RiskMeasure
 from skfolio.optimization.convex._base import ObjectiveFunction
 from skfolio.optimization.convex._mean_risk import MeanRisk
-from skfolio.prior import BasePrior
+from skfolio.prior import BasePrior, ReturnDistribution
 
 
 class MaximumDiversification(MeanRisk):
@@ -358,8 +358,9 @@ class MaximumDiversification(MeanRisk):
 
     solver_params : dict, optional
         Solver parameters. For example, `solver_params=dict(verbose=True)`.
-        The default (`None`) is use `{"tol_gap_abs": 1e-9, "tol_gap_rel": 1e-9}`
-        for the solver "CLARABEL" and the CVXPY default otherwise.
+        The default (`None`) uses `{"tol_gap_abs": 1e-9, "tol_gap_rel": 1e-9}`
+        for "CLARABEL", `{"numerics/feastol": 1e-8, "limits/gap": 1e-8}` for
+        "SCIP" and the solver default otherwise.
         For more details about solver arguments, check the CVXPY documentation:
         https://www.cvxpy.org/tutorial/advanced/index.html#setting-solver-options
 
@@ -370,8 +371,8 @@ class MaximumDiversification(MeanRisk):
 
     scale_constraints : float, optional
         Scale each constraint element by this value.
-        It can be used to increase the optimization accuracies in specific cases.
-        The default (`None`) is set depending on the problem.
+        For example, `scale_constraints=100` can improve accuracy when using "SCIP" with
+        a cardinality constraint. The default (`None`) is set depending on the problem.
 
     save_problem : bool, default=False
         If this is set to True, the CVXPY Problem is saved in `problem_`.
@@ -560,18 +561,14 @@ class MaximumDiversification(MeanRisk):
             save_problem=save_problem,
             add_objective=add_objective,
             add_constraints=add_constraints,
-            overwrite_expected_return=_weighted_volatilities,
             portfolio_params=portfolio_params,
             fallback=fallback,
             raise_on_failure=raise_on_failure,
         )
 
-
-def _weighted_volatilities(
-    w: cp.Variable, estimator: MaximumDiversification
-) -> cp.Expression:
-    """Return the portfolio's weighted asset volatilities."""
-    return_distribution = estimator.prior_estimator_.return_distribution_
-    if estimator.investable_mask_ is not None:
-        return_distribution = return_distribution.investable_subset(slim=True)
-    return np.sqrt(np.diag(return_distribution.covariance)) @ w
+    def _cvx_expected_return(
+        self, return_distribution: ReturnDistribution, w: cp.Variable
+    ) -> tuple[cp.Expression, skt.FloatArray]:
+        """Return the weighted sum of asset volatilities and its coefficients."""
+        volatilities = np.sqrt(np.diag(return_distribution.covariance))
+        return volatilities @ w, volatilities

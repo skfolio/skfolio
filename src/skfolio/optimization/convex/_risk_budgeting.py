@@ -657,21 +657,25 @@ class RiskBudgeting(ConvexOptimization):
         factor = cp.Variable()
 
         # Expected returns
-        expected_return = self._cvx_expected_return(
+        gross_return, _ = self._cvx_expected_return(
             return_distribution=return_distribution, w=w
-        ) - self._cvx_costs_and_fees(w, factor)
+        )
+        costs_and_fees, _, _ = self._cvx_costs_and_fees(w, factor)
+        expected_return = gross_return - costs_and_fees
 
         # risk budgeting constraint
         constraints = [risk_budget @ cp.log(w) * self._scale_constraints >= 0]
 
         # weight constraints
-        constraints += self._get_weight_constraints(
+        weight_constraints, _ = self._get_weight_constraints(
             n_assets=n_assets,
             w=w,
             factor=factor,
             allow_negative_weights=False,
             return_distribution=return_distribution,
         )
+
+        constraints += weight_constraints
 
         parameters_values = []
 

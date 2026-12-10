@@ -24,7 +24,7 @@ from skfolio.optimization import (
     ObjectiveFunction,
     RiskBudgeting,
 )
-from skfolio.optimization.convex._mean_risk import _optimal_homogenization_factor
+from skfolio.optimization.convex._mean_risk import _ratio_normalization_target
 from skfolio.prior import (
     BlackLitterman,
     EmpiricalPrior,
@@ -203,8 +203,9 @@ def test_cvx_cache(X):
     assert model._cvx_active_weights(w, factor) is active_weights
     active_returns = model._cvx_active_returns(return_distribution, w, factor)
     assert model._cvx_active_returns(return_distribution, w, factor) is active_returns
-    costs_and_fees = model._cvx_costs_and_fees(w, factor)
-    assert model._cvx_costs_and_fees(w, factor) is costs_and_fees
+    costs_and_fees, _, _ = model._cvx_costs_and_fees(w, factor)
+    cached_costs_and_fees, _, _ = model._cvx_costs_and_fees(w, factor)
+    assert cached_costs_and_fees is costs_and_fees
 
     drawdown, constraints = model._cvx_drawdown(return_distribution, w, factor)
     assert isinstance(constraints, tuple) and constraints
@@ -1752,8 +1753,8 @@ def test_mip_threshold_constraints_long_short(X, objective_function):
         [np.array([0, -2e-4, 3e-4]), 1e-3],
     ],
 )
-def test_optimal_homogenization_factor(mu, expected):
-    res = _optimal_homogenization_factor(mu)
+def test_ratio_normalization_target(mu, expected):
+    res = _ratio_normalization_target(mu)
     assert res == expected
 
 
@@ -2024,7 +2025,8 @@ def test_max_ratio_with_neg_f1(X):
     model.fit(X)
 
     with pytest.raises(
-        ValueError, match="Cannot optimize for Maximum Ratio with your current"
+        ValueError,
+        match=r"budget=1, no long-only portfolio can exceed risk_free_rate=0\.2500%",
     ):
         model = MeanRisk(
             objective_function=ObjectiveFunction.MAXIMIZE_RATIO, risk_free_rate=0.0025
