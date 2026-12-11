@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v1.15.14 (2026-12-11)
+
+### Bug Fixes
+
+- **measures**: Preserve upper-tail probabilities in expected max Sharpe
+  ([#570](https://github.com/skfolio/skfolio/pull/570),
+  [`2a13c72`](https://github.com/skfolio/skfolio/commit/2a13c728177eed4af41e90d7a9ef4aa768a5eb04))
+
+
 ## v1.15.13 (2026-12-11)
 
 ### Bug Fixes
