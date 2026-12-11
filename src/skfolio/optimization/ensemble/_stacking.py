@@ -53,8 +53,10 @@ class StackingOptimization(BaseOptimization, BaseComposition):
 
     Parameters
     ----------
-    estimators : sequence of (str, BaseOptimization) pairs
-        Named :ref:`optimization estimators <optimization>` to stack.
+    estimators : sequence of (str, BaseOptimization)
+        :ref:`Optimization estimators <optimization>` which will be stacked together.
+        Each element of the sequence is defined as a tuple of string (i.e. name) and an
+        :ref:`optimization estimator <optimization>`.
 
     final_estimator : BaseOptimization, optional
         A final :ref:`optimization estimator <optimization>` which will be used to

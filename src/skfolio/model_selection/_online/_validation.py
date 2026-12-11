@@ -1011,7 +1011,9 @@ def _validate_online_estimator(
         Public API function performing the validation. Used in error messages.
 
     require_portfolio : bool, default=False
-        Whether to require a portfolio optimization estimator.
+        If `True`, only portfolio optimization estimators are accepted. If `False`,
+        other estimators with `partial_fit`, such as covariance estimators, are also
+        accepted. Pipelines and frozen estimators are excluded in both cases.
 
     name : str, optional
         Name of the estimator in the input collection, used in error messages.

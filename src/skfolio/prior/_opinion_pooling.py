@@ -49,9 +49,11 @@ class OpinionPooling(BasePrior, BaseComposition):
 
     Parameters
     ----------
-    estimators : sequence of (str, BasePrior) pairs
-        Named :ref:`prior estimators <prior>` representing the opinions to pool.
-        Each must expose `sample_weight` such as in
+    estimators : sequence of (str, BasePrior)
+        A sequence of :ref:`prior estimators <prior>` representing opinions to be pooled
+        into a single consensus.
+        Each element of the sequence is defined as a tuple of string (i.e. name) and an
+        estimator instance. Each must expose `sample_weight` such as in
         :class:`~skfolio.prior.EntropyPooling`.
 
     opinion_probabilities : array-like of float, optional

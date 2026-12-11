@@ -63,7 +63,6 @@ class NestedClustersOptimization(BaseOptimization):
     inner_estimator : BaseOptimization, optional
         :ref:`Optimization estimator <optimization>` used to estimate the inner-weights
         (also called intra-weights) which are the assets weights inside each cluster.
-        Each cluster requires a separate fit, so this estimator cannot be frozen.
         The default `None` is to use :class:`~skfolio.optimization.MeanRisk`.
 
     outer_estimator : BaseOptimization, optional
