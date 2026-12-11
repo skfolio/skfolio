@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v1.15.13 (2026-12-11)
+
+### Bug Fixes
+
+- **optimization**: Apply asset-name linear constraints for array groups
+  ([#569](https://github.com/skfolio/skfolio/pull/569),
+  [`6dfde7b`](https://github.com/skfolio/skfolio/commit/6dfde7bbeb2642fe968b5db31980c974ec861d58))
+
+
 ## v1.15.12 (2026-12-11)
 
 ### Bug Fixes
