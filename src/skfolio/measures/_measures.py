@@ -566,7 +566,7 @@ def worst_realization(returns: ArrayLike) -> float | FloatArray:
     with warnings.catch_warnings():
         # all-NaN slice warning
         warnings.simplefilter("ignore", category=RuntimeWarning)
-        return -np.nanmin(returns, axis=0)
+        return _drop_negative_zero(-np.nanmin(returns, axis=0))
 
 
 def value_at_risk(
@@ -628,8 +628,8 @@ def value_at_risk(
     .. [2] "Quantitative Risk Management: Concepts, Techniques and Tools",
         Princeton University Press, McNeil, Frey & Embrechts (2015)
     """
-    return _tail_risk(
-        returns, beta=beta, sample_weight=sample_weight, conditional=False
+    return _drop_negative_zero(
+        _tail_risk(returns, beta=beta, sample_weight=sample_weight, conditional=False)
     )
 
 
@@ -669,7 +669,9 @@ def cvar(
     weights are rescaled to sum to one. The result is NaN if no observations
     or no positive weight remain.
     """
-    return _tail_risk(returns, beta=beta, sample_weight=sample_weight, conditional=True)
+    return _drop_negative_zero(
+        _tail_risk(returns, beta=beta, sample_weight=sample_weight, conditional=True)
+    )
 
 
 def entropic_risk_measure(
@@ -1025,7 +1027,7 @@ def average_drawdown(
         If `drawdowns` is a 1D-array, the result is a float.
         If `drawdowns` is a 2D-array, the result is a ndarray of shape (n_assets,).
     """
-    return -mean(drawdowns, sample_weight=sample_weight)
+    return _drop_negative_zero(-mean(drawdowns, sample_weight=sample_weight))
 
 
 def cdar(
@@ -1774,6 +1776,16 @@ def _weighted_variance(
     if biased:
         return result
     return result / np.where(correction == 0, np.nan, correction)
+
+
+def _drop_negative_zero(value: float | FloatArray) -> float | FloatArray:
+    """Map `-0.0` to `0.0`, leaving every other value unchanged.
+
+    Risk measures negate a return or drawdown statistic, which turns a zero
+    statistic into `-0.0`. Ratios divide by the risk, so `-0.0` would flip a
+    positive excess return into `-inf` instead of `inf`.
+    """
+    return value + 0.0
 
 
 def _tail_risk(
