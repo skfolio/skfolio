@@ -9,7 +9,7 @@ updates:
       - dependencies
       - python
     commit-message:
-      prefix: "deps(pip)"
+      prefix: "build"
       include: "scope"
     groups:
       runtime:
@@ -24,8 +24,7 @@ updates:
       - dependencies
       - ci
     commit-message:
-      prefix: "deps(actions)"
-      include: "scope"
+      prefix: "ci(actions)"
 
   # Keep the YAML and end-of-file hooks up to date.
   - package-ecosystem: "pre-commit"
@@ -37,5 +36,4 @@ updates:
       - dependencies
       - ci
     commit-message:
-      prefix: "deps(pre-commit)"
-      include: "scope"
+      prefix: "chore(pre-commit)"
