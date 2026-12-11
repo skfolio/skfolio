@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v1.15.15 (2026-12-11)
+
+### Bug Fixes
+
+- **moments**: Reject sample_weight in LedoitWolf.fit instead of ignoring it
+  ([#549](https://github.com/skfolio/skfolio/pull/549),
+  [`527c63b`](https://github.com/skfolio/skfolio/commit/527c63ba2dbeab5a8bc275d0510fec987ddf587b))
+
+
 ## v1.15.14 (2026-12-11)
 
 ### Bug Fixes
