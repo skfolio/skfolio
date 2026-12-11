@@ -1241,6 +1241,16 @@ class ConvexOptimization(BaseOptimization, ABC):
                     groups = np.asarray([assets_names])
                 else:
                     groups = np.asarray([assets_names[investable_mask]])
+            elif assets_names is not None and not isinstance(self.groups, dict):
+                names = (
+                    assets_names
+                    if investable_mask is None
+                    else assets_names[investable_mask]
+                )
+                # The caller may already have included the asset names as a group level.
+                has_asset_names = np.any(np.all(groups.astype(str) == names, axis=1))
+                if not has_asset_names:
+                    groups = np.vstack([names, groups])
 
             # Extract factor info from return_distribution for factor constraints
             loading_matrix = None
