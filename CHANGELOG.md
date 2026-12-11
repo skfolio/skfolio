@@ -2,6 +2,29 @@
 
 <!-- version list -->
 
+## v1.15.12 (2026-12-11)
+
+### Bug Fixes
+
+- **prior**: Route fit metadata to prior_estimator in OpinionPooling
+  ([#558](https://github.com/skfolio/skfolio/pull/558),
+  [`48fa4c2`](https://github.com/skfolio/skfolio/commit/48fa4c25128c9866abaa00351e22453c2c5f17b9))
+
+### Build System
+
+- **deps-dev**: Bump ty from 0.0.109 to 1.3.0 ([#574](https://github.com/skfolio/skfolio/pull/574),
+  [`002a6d6`](https://github.com/skfolio/skfolio/commit/002a6d60b2e132fc3913e283221343a7df8411f6))
+
+### Continuous Integration
+
+- Clean up Dependabot commit prefixes ([#575](https://github.com/skfolio/skfolio/pull/575),
+  [`64c94f9`](https://github.com/skfolio/skfolio/commit/64c94f9f952940190ce319cdb101ba81c0539029))
+
+- **actions**: Bump action-semantic-pull-request from 6.1.3 to 6.1.4
+  ([#561](https://github.com/skfolio/skfolio/pull/561),
+  [`13e4979`](https://github.com/skfolio/skfolio/commit/13e4979cb585564bfc33b25c853234ae64732387))
+
+
 ## v1.15.11 (2026-12-10)
 
 ### Bug Fixes
