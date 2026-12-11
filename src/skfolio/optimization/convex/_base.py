@@ -398,14 +398,6 @@ class ConvexOptimization(BaseOptimization, ABC):
         If a dictionary is provided, its (key/value) pair must be the
         (asset name/asset groups) and the input `X` of the `fit` method must be a
         DataFrame with the assets names in columns.
-        Asset names from the columns of a DataFrame `X` remain valid in
-        `linear_constraints` when `groups` is an array and none of those names
-        is already a group label, factor name, or factor family. If any name
-        overlaps one of those labels, the array is left unchanged: a shared
-        group label keeps its group meaning, a shared factor label keeps its
-        factor meaning, and constraints on asset names that are not those
-        labels warn and are skipped. An array that already contains the full
-        asset-name row is left unchanged.
 
         For example:
 
@@ -1148,29 +1140,49 @@ class ConvexOptimization(BaseOptimization, ABC):
         """Build equalities and inequalities from `linear_constraints`.
 
         Supplied groups must already be aligned with the investable assets.
-        Asset names from `X` are included while resolving equations when
-        `groups` is an array and none of those names is already a group label,
-        factor name, or factor family. An overlap leaves the supplied groups
-        unchanged. Factor constraints use the factor model from
-        `return_distribution`. Names absent from the current assets are skipped
-        with a warning.
+        Factor constraints use the factor model from `return_distribution`.
         """
         constraints = []
         if self.linear_constraints is not None:
-            loading_matrix, factor_groups = _factor_groups_from_return_distribution(
-                return_distribution
-            )
-            groups = _groups_for_linear_constraints(
-                groups=groups,
-                assets_names=assets_names,
-                investable_mask=investable_mask,
-                factor_groups=factor_groups,
-            )
             if groups is None:
-                raise ValueError(
-                    "If `linear_constraints` is provided you must provide either"
-                    " `groups` or `X` as a DataFrame with asset names in columns"
+                if assets_names is None:
+                    raise ValueError(
+                        "If `linear_constraints` is provided you must provide either"
+                        " `groups` or `X` as a DataFrame with asset names in columns"
+                    )
+                if investable_mask is None:
+                    groups = np.asarray([assets_names])
+                else:
+                    groups = np.asarray([assets_names[investable_mask]])
+            elif assets_names is not None and not isinstance(self.groups, dict):
+                names = (
+                    assets_names
+                    if investable_mask is None
+                    else assets_names[investable_mask]
                 )
+                # The equation parser also interprets numeric labels as strings.
+                groups = groups.astype(str)
+                # The caller may already have included the asset names as a group level.
+                has_asset_names = np.any(np.all(groups == names, axis=1))
+                if not has_asset_names:
+                    groups = np.vstack([names, groups])
+
+            # Extract factor info from return_distribution for factor constraints
+            loading_matrix = None
+            factor_groups = None
+            if return_distribution is not None:
+                factor_model = return_distribution.factor_model
+                if factor_model is not None:
+                    loading_matrix = factor_model.loading_matrix
+                    if factor_model.factor_families is not None:
+                        factor_groups = np.array(
+                            [
+                                factor_model.factor_names,
+                                factor_model.factor_families,
+                            ]
+                        )
+                    else:
+                        factor_groups = np.array([factor_model.factor_names])
 
             a_eq, b_eq, a_ineq, b_ineq = equations_to_matrix(
                 groups=groups,
@@ -2767,129 +2779,6 @@ class ConvexOptimization(BaseOptimization, ABC):
         ]
         risk = return_scale * (risk_coefficients @ z)
         return risk, constraints
-
-
-def _factor_groups_from_return_distribution(
-    return_distribution: ReturnDistribution | None,
-) -> tuple[FloatArray | None, AnyArray | None]:
-    """Return the loading matrix and factor labels used by linear constraints.
-
-    Factor names are the first row. Factor families are a second row when the
-    factor model provides them. Both results are None when there is no factor
-    model. These labels are the ones the equation parser registers, so they
-    must be known before an asset-name row is added to array groups.
-
-    Parameters
-    ----------
-    return_distribution : ReturnDistribution or None
-        Distribution for the current optimization. None when the caller has no
-        factor information.
-
-    Returns
-    -------
-    loading_matrix : ndarray of shape (n_assets, n_factors) or None
-        Factor loadings aligned with the investable assets.
-
-    factor_groups : ndarray of shape (n_factor_levels, n_factors) or None
-        Factor names and, when present, factor families.
-    """
-    if return_distribution is None or return_distribution.factor_model is None:
-        return None, None
-
-    factor_model = return_distribution.factor_model
-    if factor_model.factor_families is None:
-        factor_groups = np.array([factor_model.factor_names])
-    else:
-        factor_groups = np.array(
-            [factor_model.factor_names, factor_model.factor_families]
-        )
-    return factor_model.loading_matrix, factor_groups
-
-
-def _active_factor_labels(factor_groups: AnyArray | None) -> set[str]:
-    """Return factor names and families that the equation parser will register."""
-    if factor_groups is None:
-        return set()
-    return {str(label) for row in np.atleast_2d(factor_groups) for label in row}
-
-
-def _groups_for_linear_constraints(
-    groups: AnyArray | None,
-    assets_names: StrArray | None,
-    investable_mask: BoolArray | None,
-    factor_groups: AnyArray | None = None,
-) -> AnyArray | None:
-    """Return group labels for resolving linear constraints.
-
-    Dictionary groups already include one asset-name row. An array that already
-    contains that exact row is left unchanged. Otherwise the current asset
-    names are added as one row, and only for equation parsing, when none of
-    those names already appears as a group label or as an active factor name
-    or factor family. If any name overlaps either set, the whole array is left
-    unchanged: no partial name row is added, and the shared name keeps its
-    existing group or factor meaning. Asset-name constraints that are then
-    absent warn and are skipped. Group cardinality keeps the caller's groups.
-
-    `factor_groups` is ignored when `groups` is None and when the asset-name
-    row is already present. Those paths keep every asset name, and the equation
-    parser applies its own duplicate-label check.
-
-    Parameters
-    ----------
-    groups : ndarray of shape (n_groups, n_assets) or None
-        Group labels aligned with the investable assets. None when the user did
-        not provide groups.
-
-    assets_names : ndarray of shape (n_assets,) or None
-        Asset names from `X`, before `investable_mask` is applied.
-
-    investable_mask : ndarray of shape (n_assets,) or None
-        True for assets included in the optimization. None when every asset is
-        investable.
-
-    factor_groups : ndarray of shape (n_factor_levels, n_factors) or None
-        Active factor names and families. None when there is no factor model.
-
-    Returns
-    -------
-    groups : ndarray of shape (n_levels, n_investable_assets) or None
-        Labels for the equation parser. None when both groups and asset names
-        are missing.
-    """
-    if assets_names is None:
-        return groups
-
-    asset_names = np.asarray(assets_names)
-    if investable_mask is not None:
-        asset_names = asset_names[investable_mask]
-
-    if groups is None:
-        return np.asarray([asset_names])
-
-    groups = np.asarray(groups)
-    n_assets = asset_names.shape[0]
-    if groups.ndim != 2 or groups.shape[1] != n_assets:
-        raise ValueError(
-            "`groups` must have shape (n_groups, n_assets) with "
-            f"n_assets={n_assets} for the current assets, got {groups.shape}."
-        )
-
-    expected = [str(name) for name in asset_names]
-    label_rows = [[str(label) for label in row] for row in groups]
-    # A caller-supplied asset-name row is already the right level. Leave it,
-    # including when another row or a factor label repeats one of those names.
-    if any(row == expected for row in label_rows):
-        return groups
-
-    # One shared label, in the caller's groups or the active factor labels,
-    # keeps the caller's array. A partial asset-name row would give that label
-    # a second meaning or drop only some of the assets.
-    occupied = {label for row in label_rows for label in row}
-    occupied.update(_active_factor_labels(factor_groups))
-    if occupied.intersection(expected):
-        return groups
-
-    return np.vstack([asset_names, groups])
 
 
 def _mip_weight_constraints_no_short_threshold(
