@@ -2,6 +2,20 @@
 
 <!-- version list -->
 
+## v1.16.0 (2026-12-11)
+
+### Documentation
+
+- Show decimal precision in download badge ([#576](https://github.com/skfolio/skfolio/pull/576),
+  [`623e8e3`](https://github.com/skfolio/skfolio/commit/623e8e3204d7457612eddfd2ab0c465026345c60))
+
+### Features
+
+- Support reusing fitted estimators with FrozenEstimator
+  ([#577](https://github.com/skfolio/skfolio/pull/577),
+  [`d5e97d5`](https://github.com/skfolio/skfolio/commit/d5e97d5e0ec0c0444282ee92d5ce065ed0690a26))
+
+
 ## v1.15.15 (2026-12-11)
 
 ### Bug Fixes
