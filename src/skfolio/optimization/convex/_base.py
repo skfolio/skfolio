@@ -1160,10 +1160,8 @@ class ConvexOptimization(BaseOptimization, ABC):
                     if investable_mask is None
                     else assets_names[investable_mask]
                 )
-                # The equation parser also interprets numeric labels as strings.
-                groups = groups.astype(str)
                 # The caller may already have included the asset names as a group level.
-                has_asset_names = np.any(np.all(groups == names, axis=1))
+                has_asset_names = np.any(np.all(groups.astype(str) == names, axis=1))
                 if not has_asset_names:
                     groups = np.vstack([names, groups])
 

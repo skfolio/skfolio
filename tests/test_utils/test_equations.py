@@ -307,6 +307,20 @@ def test_equations_to_matrix_duplicate_groups_error():
         _ = equations_to_matrix(groups=groups, equations=equations)
 
 
+def test_equations_to_matrix_numeric_group_labels():
+    groups = np.array([["A", "B", "C"], [1, 1, 2]], dtype=object)
+    _, _, a_ineq, b_ineq = equations_to_matrix(groups, ["1 <= 0.25"])
+
+    np.testing.assert_array_equal(a_ineq, [[1.0, 1.0, 0.0]])
+    np.testing.assert_array_equal(b_ineq, [0.25])
+
+
+def test_equations_to_matrix_normalized_label_collision():
+    groups = np.array([["A", "B", "1"], [1, 1, 2]], dtype=object)
+    with pytest.raises(DuplicateGroupsError, match="'1' appear in two levels"):
+        equations_to_matrix(groups, ["1 <= 0.25"])
+
+
 def test_views():
     groups = np.array(
         [
@@ -385,6 +399,19 @@ def test_group_cardinalities_to_matrix(groups, group_cardinalities):
     )
 
     assert np.array_equal(b, np.array([2, 3, 4]))
+
+
+def test_group_cardinalities_to_matrix_numeric_group_labels():
+    a, b = group_cardinalities_to_matrix([[1, 1, 2]], {"1": 1})
+
+    np.testing.assert_array_equal(a, [[1.0, 1.0, 0.0]])
+    np.testing.assert_array_equal(b, [1])
+
+
+def test_group_cardinalities_to_matrix_normalized_label_collision():
+    groups = np.array([["A", "B", "1"], [1, 1, 2]], dtype=object)
+    with pytest.raises(DuplicateGroupsError, match="'1' appear in two levels"):
+        group_cardinalities_to_matrix(groups, {"1": 1})
 
 
 def test_group_cardinalities_to_matrix_error(groups, group_cardinalities):

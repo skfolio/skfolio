@@ -78,10 +78,12 @@ def test_overlapping_asset_and_group_labels_raise(returns, constraint, as_dict):
         MeanRisk(groups=groups, linear_constraints=[constraint]).fit(returns)
 
 
-def test_numeric_group_labels_reject_asset_name_collisions(returns):
+@pytest.mark.parametrize("as_dict", [False, True])
+def test_numeric_group_labels_reject_asset_name_collisions(returns, as_dict):
     X = returns.iloc[:, :3].set_axis(["A", "B", "1"], axis=1)
+    groups = {"A": 1, "B": 1, "1": 2} if as_dict else [[1, 1, 2]]
     with pytest.raises(DuplicateGroupsError, match="'1' appear in two levels"):
-        MeanRisk(groups=[[1, 1, 2]], linear_constraints=["1 <= 0.25"]).fit(X)
+        MeanRisk(groups=groups, linear_constraints=["1 <= 0.25"]).fit(X)
 
 
 def test_numeric_asset_name_row_is_not_duplicated(returns):
