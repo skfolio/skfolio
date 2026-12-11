@@ -354,10 +354,11 @@ class HierarchicalRiskParity(_PortfolioRiskMixin, _BaseSeriatedOptimization):
     def __init__(
         self,
         risk_measure: RiskMeasure | ExtraRiskMeasure = RiskMeasure.VARIANCE,
-        prior_estimator: BasePrior | None = None,
-        distance_estimator: BaseDistance | None = None,
+        prior_estimator: skt.Estimator[BasePrior] | None = None,
+        distance_estimator: skt.Estimator[BaseDistance] | None = None,
         # TODO remove deprecated hierarchical_clustering_estimator in v2.0
-        hierarchical_clustering_estimator: HierarchicalClustering | None = None,
+        hierarchical_clustering_estimator: skt.Estimator[HierarchicalClustering]
+        | None = None,
         min_weights: skt.MultiInput | None = 0.0,
         max_weights: skt.MultiInput | None = 1.0,
         transaction_costs: skt.MultiInput = 0.0,
@@ -367,7 +368,7 @@ class HierarchicalRiskParity(_PortfolioRiskMixin, _BaseSeriatedOptimization):
         fallback: skt.Fallback = None,
         raise_on_failure: bool = True,
         *,
-        seriation_estimator: BaseSeriation | None = None,
+        seriation_estimator: skt.Estimator[BaseSeriation] | None = None,
         distance_from_prior: bool = True,
     ) -> None:
         super().__init__(

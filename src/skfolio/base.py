@@ -172,11 +172,9 @@ class BaseComposition(skb.BaseEstimator, ABC):
             setattr(self, attr, params.pop(attr))
         # 2. Replace items with estimators in params
         items = getattr(self, attr)
-        if isinstance(items, list) and items:
-            # Get item names used to identify valid names in params
-            # `zip` raises a TypeError when `items` does not contains
-            # elements of length 2
-            with suppress(TypeError):
+        if isinstance(items, Sequence) and items:
+            # Malformed sequences may contain entries other than (name, estimator) pairs.
+            with suppress(TypeError, ValueError):
                 item_names, _ = zip(*items, strict=True)
                 # Iterate over a snapshot: `pop` mutates `params` inside the loop.
                 for name in list(params):

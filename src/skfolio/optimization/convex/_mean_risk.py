@@ -826,7 +826,7 @@ class MeanRisk(ConvexOptimization):
         risk_measure: RiskMeasure = RiskMeasure.VARIANCE,
         risk_aversion: float = 1.0,
         efficient_frontier_size: int | None = None,
-        prior_estimator: BasePrior | None = None,
+        prior_estimator: skt.Estimator[BasePrior] | None = None,
         min_weights: skt.MultiInput | None = 0.0,
         max_weights: skt.MultiInput | None = 1.0,
         budget: float | None = 1.0,
@@ -848,9 +848,9 @@ class MeanRisk(ConvexOptimization):
         right_inequality: skt.Inequality | None = None,
         l1_coef: float = 0.0,
         l2_coef: float = 0.0,
-        mu_uncertainty_set_estimator: BaseMuUncertaintySet | None = None,
+        mu_uncertainty_set_estimator: skt.Estimator[BaseMuUncertaintySet] | None = None,
         covariance_uncertainty_set_estimator: (
-            BaseCovarianceUncertaintySet | None
+            skt.Estimator[BaseCovarianceUncertaintySet] | None
         ) = None,
         risk_free_rate: float = 0.0,
         min_return: skt.Target | None = None,

@@ -253,15 +253,15 @@ class NestedClustersOptimization(BaseOptimization):
     """
 
     inner_estimators_: list[BaseOptimization]
-    outer_estimator_: BaseOptimization
-    distance_estimator_: BaseDistance
+    outer_estimator_: skt.Estimator[BaseOptimization]
+    distance_estimator_: skt.Estimator[BaseDistance]
     clustering_estimator_: skb.BaseEstimator
 
     def __init__(
         self,
         inner_estimator: BaseOptimization | None = None,
-        outer_estimator: BaseOptimization | None = None,
-        distance_estimator: BaseDistance | None = None,
+        outer_estimator: skt.Estimator[BaseOptimization] | None = None,
+        distance_estimator: skt.Estimator[BaseDistance] | None = None,
         clustering_estimator: skb.BaseEstimator | None = None,
         cv: sks.BaseCrossValidator | BaseCombinatorialCV | str | int | None = None,
         quantile: float = 0.5,
@@ -364,6 +364,7 @@ class NestedClustersOptimization(BaseOptimization):
             self.inner_estimator,
             default=MeanRisk(),
             check_type=BaseOptimization,
+            allow_frozen=False,
         )
 
         self.distance_estimator_.fit(X, y, **routed_params.distance_estimator.fit)

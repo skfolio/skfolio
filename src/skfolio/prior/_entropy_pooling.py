@@ -421,7 +421,7 @@ class EntropyPooling(BasePrior):
 
     relative_entropy_: float
     effective_number_of_scenarios_: float
-    prior_estimator_: BasePrior
+    prior_estimator_: skt.Estimator[BasePrior]
     n_features_in_: int
     feature_names_in_: StrArray
 
@@ -435,7 +435,7 @@ class EntropyPooling(BasePrior):
 
     def __init__(
         self,
-        prior_estimator: BasePrior | None = None,
+        prior_estimator: skt.Estimator[BasePrior] | None = None,
         mean_views: list[str] | None = None,
         variance_views: list[str] | None = None,
         correlation_views: list[str] | None = None,

@@ -490,7 +490,7 @@ class MaximumDiversification(MeanRisk):
 
     def __init__(
         self,
-        prior_estimator: BasePrior | None = None,
+        prior_estimator: skt.Estimator[BasePrior] | None = None,
         min_weights: skt.MultiInput | None = 0.0,
         max_weights: skt.MultiInput | None = 1.0,
         budget: float | None = 1.0,

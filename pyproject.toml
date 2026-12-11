@@ -216,7 +216,7 @@ exclude = ['\.__\w+__$']
 # that is already correct, add a line-level `# ty: ignore[<rule>]` rather than adding
 # checks or restructuring the code only to satisfy the checker.
 [tool.ty.src]
-include = ["src"]
+include = ["src", "tests/typecheck"]
 
 [tool.ty.terminal]
 # Rules that ty reports as warnings by default also fail the check.

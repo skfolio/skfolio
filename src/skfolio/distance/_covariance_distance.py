@@ -13,6 +13,7 @@ import sklearn.utils as sku
 import sklearn.utils.metadata_routing as skm
 import sklearn.utils.validation as skv
 
+import skfolio.typing as skt
 from skfolio.distance._base import BaseDistance
 from skfolio.distance._utils import _corr_to_distance
 from skfolio.moments import BaseCovariance, GerberCovariance
@@ -98,11 +99,13 @@ class CovarianceDistance(BaseDistance):
         López de Prado, Journal of Portfolio Management (2016)
     """
 
-    covariance_estimator_: BaseCovariance | None
+    covariance_estimator_: skt.Estimator[BaseCovariance] | None
 
     def __init__(
         self,
-        covariance_estimator: BaseCovariance | Literal["precomputed"] | None = None,
+        covariance_estimator: skt.Estimator[BaseCovariance]
+        | Literal["precomputed"]
+        | None = None,
         absolute: bool = False,
         power: float = 1,
     ) -> None:

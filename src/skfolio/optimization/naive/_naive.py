@@ -96,11 +96,11 @@ class InverseVolatility(BaseOptimization):
     `__init__` (no `*args` or `**kwargs`), following scikit-learn conventions.
     """
 
-    prior_estimator_: BasePrior
+    prior_estimator_: skt.Estimator[BasePrior]
 
     def __init__(
         self,
-        prior_estimator: BasePrior | None = None,
+        prior_estimator: skt.Estimator[BasePrior] | None = None,
         portfolio_params: dict | None = None,
         fallback: skt.Fallback = None,
         previous_weights: skt.MultiInput | None = None,

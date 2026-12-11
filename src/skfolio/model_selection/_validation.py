@@ -24,8 +24,10 @@ import sklearn.model_selection as sks
 import sklearn.utils as sku
 import sklearn.utils.metadata_routing as skm
 import sklearn.utils.parallel as skp
+from sklearn.frozen import FrozenEstimator
 from sklearn.pipeline import Pipeline
 
+import skfolio.typing as skt
 from skfolio._constants import _RISK_FREE_RATE
 from skfolio.model_selection._combinatorial import BaseCombinatorialCV
 from skfolio.model_selection._multiple_randomized_cv import MultipleRandomizedCV
@@ -37,7 +39,7 @@ from skfolio.portfolio._base import (
     _normalize_annualization_factor_alias,
 )
 from skfolio.typing import ArrayLike, FloatArray, IntArray
-from skfolio.utils.tools import fit_and_predict, safe_split
+from skfolio.utils.tools import _unwrap_frozen_estimator, fit_and_predict, safe_split
 
 if TYPE_CHECKING:
     from skfolio.optimization._base import BaseOptimization
@@ -46,9 +48,8 @@ _EstimatorT = TypeVar("_EstimatorT", bound=skb.BaseEstimator)
 
 
 def cross_val_predict(
-    estimator: BaseOptimization
-    | Pipeline
-    | Sequence[tuple[str, BaseOptimization | Pipeline]],
+    estimator: skt.Estimator[BaseOptimization | Pipeline]
+    | Sequence[tuple[str, skt.Estimator[BaseOptimization | Pipeline]]],
     X: ArrayLike,
     y: ArrayLike = None,
     cv: sks.BaseCrossValidator
@@ -313,14 +314,18 @@ def cross_val_predict(
             "`entry_rebalancing_params` is only supported with sequential CV "
             "strategies: `WalkForward`, `TimeSeriesSplit` and `MultipleRandomizedCV`."
         )
-    use_sequential_paths = [
-        is_sequential_cv
-        and (
-            getattr(_get_last_step(est), "needs_previous_weights", False)
+    use_sequential_paths = []
+    for est, _, _ in evaluations:
+        last_step = _get_last_step(est)
+        sequential = is_sequential_cv and (
+            getattr(last_step, "needs_previous_weights", False)
             or entry_rebalancing_params is not None
         )
-        for est, _, _ in evaluations
-    ]
+        if sequential and isinstance(last_step, FrozenEstimator):
+            raise ValueError(
+                "`previous_weights` cannot be updated between folds on a frozen optimizer."
+            )
+        use_sequential_paths.append(sequential)
     paths = [splits]
     if isinstance(cv, MultipleRandomizedCV) and any(use_sequential_paths):
         grouped_splits = defaultdict(list)
@@ -667,21 +672,24 @@ def _propagate_previous_weights(portfolios: list[Portfolio]) -> list[Portfolio]:
 
 
 def _get_last_step(estimator: skb.BaseEstimator | Pipeline) -> skb.BaseEstimator:
-    """Return the final estimator to be fitted/predicted.
-
-    If `estimator` is a `Pipeline`, returns its last step; otherwise returns
-    `estimator` itself.
+    """Return the final estimator used for evaluation.
 
     Parameters
     ----------
     estimator : BaseEstimator | Pipeline
-        Estimator or pipeline passed to cross-validation.
+        Estimator or pipeline to inspect. Either can be wrapped in a `FrozenEstimator`.
 
     Returns
     -------
     BaseEstimator
-        The final estimator (last step when a pipeline).
+        The pipeline's last step, or `estimator` itself for a standalone estimator.
+        For a frozen pipeline, the last step is returned in a `FrozenEstimator` wrapper.
     """
+    if isinstance(estimator, FrozenEstimator):
+        inner = _unwrap_frozen_estimator(estimator)
+        if isinstance(inner, Pipeline):
+            # Evaluation can read the optimizer's settings, but cannot change them.
+            return FrozenEstimator(inner[-1])
     if isinstance(estimator, Pipeline):
         return estimator[-1]
     return estimator
@@ -828,7 +836,7 @@ def _is_portfolio_optimization_estimator(
     from skfolio.optimization._base import BaseOptimization
 
     return isinstance(estimator, skb.BaseEstimator) and isinstance(
-        _get_last_step(estimator), BaseOptimization
+        _unwrap_frozen_estimator(_get_last_step(estimator)), BaseOptimization
     )
 
 
@@ -873,6 +881,8 @@ def _validate_entry_rebalancing_params(
         return
 
     last_step = _get_last_step(estimator)
+    if isinstance(last_step, FrozenEstimator):
+        raise ValueError("`entry_rebalancing_params` cannot change a frozen optimizer.")
     valid_params = last_step.get_params(deep=True)
     unknown_params = sorted(set(entry_rebalancing_params) - set(valid_params))
     if unknown_params:

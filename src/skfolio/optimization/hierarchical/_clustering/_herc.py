@@ -350,16 +350,17 @@ class HierarchicalEqualRiskContribution(_PortfolioRiskMixin, BaseOptimization):
         Gautier Marti, Frank Nielsen, Mikołaj Bińkowski, Philippe Donnat (2020).
     """
 
-    prior_estimator_: BasePrior
-    distance_estimator_: BaseDistance | None
-    hierarchical_clustering_estimator_: HierarchicalClustering | None
+    prior_estimator_: skt.Estimator[BasePrior]
+    distance_estimator_: skt.Estimator[BaseDistance] | None
+    hierarchical_clustering_estimator_: skt.Estimator[HierarchicalClustering] | None
 
     def __init__(
         self,
         risk_measure: RiskMeasure | ExtraRiskMeasure = RiskMeasure.VARIANCE,
-        prior_estimator: BasePrior | None = None,
-        distance_estimator: BaseDistance | None = None,
-        hierarchical_clustering_estimator: HierarchicalClustering | None = None,
+        prior_estimator: skt.Estimator[BasePrior] | None = None,
+        distance_estimator: skt.Estimator[BaseDistance] | None = None,
+        hierarchical_clustering_estimator: skt.Estimator[HierarchicalClustering]
+        | None = None,
         min_weights: skt.MultiInput | None = 0.0,
         max_weights: skt.MultiInput | None = 1.0,
         solver: str = "CLARABEL",

@@ -127,12 +127,14 @@ class BaseAlphaDescriptorComposition(BaseDescriptorComposition, ABC):
             self.outlier_transformer,
             default=CSWinsorizer(),
             check_type=BaseCSTransformer,
+            allow_frozen=False,
         )
 
         self.scoring_transformer_ = check_estimator(
             self.scoring_transformer,
             default=CSStandardScaler(),
             check_type=BaseCSTransformer,
+            allow_frozen=False,
         )
 
     def _compute_scores(
