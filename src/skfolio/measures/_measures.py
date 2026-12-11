@@ -1326,9 +1326,10 @@ def expected_max_sharpe_ratio(
     _validate_non_negative_real(trial_sharpe_ratio_std, "trial_sharpe_ratio_std")
     if n_trials == 1 or trial_sharpe_ratio_std == 0:
         return trial_sharpe_ratio_mean
+    tail_probability = 1 / n_trials
     return trial_sharpe_ratio_mean + trial_sharpe_ratio_std * (
-        (1 - np.euler_gamma) * st.norm.ppf(1 - 1 / n_trials)
-        + np.euler_gamma * st.norm.ppf(1 - 1 / (n_trials * np.e))
+        (1 - np.euler_gamma) * st.norm.isf(tail_probability)
+        + np.euler_gamma * st.norm.isf(tail_probability / np.e)
     )
 
 

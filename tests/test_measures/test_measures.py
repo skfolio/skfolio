@@ -1535,6 +1535,24 @@ def test_expected_max_sharpe_ratio():
 
 
 @pytest.mark.parametrize(
+    "n_trials, expected",
+    [
+        (1e20, 4.786806441180937),
+        (np.finfo(float).max, 18.910818416858202),
+    ],
+)
+def test_expected_max_sharpe_ratio_preserves_small_tail_probabilities(
+    n_trials, expected
+):
+    # Reference values computed using the inverse normal CDF in log-tail space.
+    result = skm.expected_max_sharpe_ratio(
+        n_trials, trial_sharpe_ratio_std=0.5, trial_sharpe_ratio_mean=0.125
+    )
+
+    np.testing.assert_allclose(result, expected, rtol=1e-13)
+
+
+@pytest.mark.parametrize(
     "n_trials", [0, -1, 0.5, np.nan, np.inf, -np.inf, True, np.bool_(True)]
 )
 def test_expected_max_sharpe_ratio_invalid_n_trials(n_trials):
