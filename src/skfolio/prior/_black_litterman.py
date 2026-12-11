@@ -15,6 +15,7 @@ import numpy as np
 import sklearn.utils.metadata_routing as skm
 import sklearn.utils.validation as skv
 
+import skfolio.typing as skt
 from skfolio.moments import EquilibriumMu
 from skfolio.prior._base import BasePrior
 from skfolio.prior._empirical import EmpiricalPrior
@@ -137,7 +138,7 @@ class BlackLitterman(BasePrior):
     groups_: StrArray
     views_: FloatArray
     picking_matrix_: FloatArray
-    prior_estimator_: BasePrior
+    prior_estimator_: skt.Estimator[BasePrior]
     n_features_in_: int
     feature_names_in_: StrArray
 
@@ -145,7 +146,7 @@ class BlackLitterman(BasePrior):
         self,
         views: ArrayLike,
         groups: dict[str, list[str]] | ArrayLike | None = None,
-        prior_estimator: BasePrior | None = None,
+        prior_estimator: skt.Estimator[BasePrior] | None = None,
         tau: float = 0.05,
         view_confidences: ArrayLike | None = None,
         risk_free_rate: float = 0,

@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
@@ -19,6 +20,7 @@ import sklearn.utils.parallel as skp
 import sklearn.utils.validation as skv
 
 import skfolio.measures as sm
+import skfolio.typing as skt
 from skfolio.base import BaseComposition
 from skfolio.prior._base import BasePrior
 from skfolio.prior._model import ReturnDistribution
@@ -47,11 +49,9 @@ class OpinionPooling(BasePrior, BaseComposition):
 
     Parameters
     ----------
-    estimators : list of (str, BasePrior)
-        A list of :ref:`prior estimators <prior>` representing opinions to be pooled
-        into a single consensus.
-        Each element of the list is defined as a tuple of string (i.e. name) and an
-        estimator instance. Each must expose `sample_weight` such as in
+    estimators : sequence of (str, BasePrior) pairs
+        Named :ref:`prior estimators <prior>` representing the opinions to pool.
+        Each must expose `sample_weight` such as in
         :class:`~skfolio.prior.EntropyPooling`.
 
     opinion_probabilities : array-like of float, optional
@@ -235,18 +235,18 @@ class OpinionPooling(BasePrior, BaseComposition):
     >>> stressed_ptf = model.predict(stressed_dist)
     """
 
-    estimators_: list[BasePrior]
-    named_estimators_: dict[str, BasePrior]
+    estimators_: list[skt.Estimator[BasePrior]]
+    named_estimators_: dict[str, skt.Estimator[BasePrior]]
     opinion_probabilities_: FloatArray
-    prior_estimator_: BasePrior
+    prior_estimator_: skt.Estimator[BasePrior]
     n_features_in_: int
     feature_names_in_: StrArray
 
     def __init__(
         self,
-        estimators: list[tuple[str, BasePrior]],
+        estimators: Sequence[tuple[str, skt.Estimator[BasePrior]]],
         opinion_probabilities: list[float] | None = None,
-        prior_estimator: BasePrior | None = None,
+        prior_estimator: skt.Estimator[BasePrior] | None = None,
         is_linear_pooling: bool = True,
         divergence_penalty: float = 0.0,
         n_jobs: int | None = None,
@@ -270,7 +270,7 @@ class OpinionPooling(BasePrior, BaseComposition):
 
     def _validate_estimators(
         self,
-    ) -> tuple[tuple[str, ...], tuple[BasePrior, ...]]:
+    ) -> tuple[tuple[str, ...], tuple[skt.Estimator[BasePrior], ...]]:
         """Validate the `estimators` parameter.
 
         Returns
@@ -282,7 +282,7 @@ class OpinionPooling(BasePrior, BaseComposition):
         """
         if self.estimators is None or len(self.estimators) == 0:
             raise ValueError(
-                "Invalid 'estimators' attribute, 'estimators' should be a list"
+                "Invalid 'estimators' attribute, 'estimators' should be a nonempty sequence"
                 " of (string, estimator) tuples."
             )
         names, estimators = zip(*self.estimators, strict=True)

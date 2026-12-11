@@ -373,7 +373,7 @@ class DistributionallyRobustCVaR(ConvexOptimization):
         risk_aversion: float = 1.0,
         cvar_beta: float = 0.95,
         wasserstein_ball_radius: float = 0.02,
-        prior_estimator: BasePrior | None = None,
+        prior_estimator: skt.Estimator[BasePrior] | None = None,
         min_weights: skt.MultiInput | None = 0.0,
         max_weights: skt.MultiInput | None = 1.0,
         budget: float | None = 1,

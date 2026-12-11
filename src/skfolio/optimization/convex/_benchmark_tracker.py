@@ -234,7 +234,7 @@ class BenchmarkTracker(MeanRisk):
     def __init__(
         self,
         risk_measure: RiskMeasure = RiskMeasure.STANDARD_DEVIATION,
-        prior_estimator: BasePrior | None = None,
+        prior_estimator: skt.Estimator[BasePrior] | None = None,
         min_weights: skt.MultiInput | None = 0.0,
         max_weights: skt.MultiInput | None = 1.0,
         max_short: float | None = None,

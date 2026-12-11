@@ -805,12 +805,14 @@ class PredictorAlpha(BaseAlphaDescriptorComposition, BaseAlpha):
             self.target_outlier_transformer,
             default=CSWinsorizer(),
             check_type=BaseCSTransformer,
+            allow_frozen=False,
         )
 
         self.target_scoring_transformer_ = check_estimator(
             self.target_scoring_transformer,
             default=_PASSTHROUGH,  # Default: predict winsorized returns
             check_type=BaseCSTransformer,
+            allow_frozen=False,
         )
 
         self._initialize_buffers()

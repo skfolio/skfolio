@@ -17,6 +17,7 @@ import numpy as np
 import sklearn.utils.metadata_routing as skm
 import sklearn.utils.validation as skv
 
+import skfolio.typing as skt
 from skfolio.moments.covariance import BaseCovariance, EmpiricalCovariance
 from skfolio.moments.expected_returns._base import BaseMu
 from skfolio.typing import ArrayLike, FloatArray
@@ -129,14 +130,14 @@ class ShrunkMu(BaseMu):
         Bodnar, Okhrin and Parolya (2019)
     """
 
-    covariance_estimator_: BaseCovariance
+    covariance_estimator_: skt.Estimator[BaseCovariance]
     mu_target_: FloatArray
     alpha_: float
     beta_: float
 
     def __init__(
         self,
-        covariance_estimator: BaseCovariance | None = None,
+        covariance_estimator: skt.Estimator[BaseCovariance] | None = None,
         vol_weighted_target: bool = False,
         method: ShrunkMuMethods = ShrunkMuMethods.JAMES_STEIN,
     ) -> None:

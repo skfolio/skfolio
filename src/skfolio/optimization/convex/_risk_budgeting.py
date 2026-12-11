@@ -525,7 +525,7 @@ class RiskBudgeting(ConvexOptimization):
         self,
         risk_measure: RiskMeasure = RiskMeasure.VARIANCE,
         risk_budget: dict[str, float] | ArrayLike | None = None,
-        prior_estimator: BasePrior | None = None,
+        prior_estimator: skt.Estimator[BasePrior] | None = None,
         min_weights: skt.MultiInput | None = 0.0,
         max_weights: skt.MultiInput | None = 1.0,
         transaction_costs: skt.MultiInput = 0.0,

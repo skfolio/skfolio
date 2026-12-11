@@ -217,19 +217,20 @@ class _BaseSeriatedOptimization(BaseOptimization):
     seriation updates complete before optimization failure handling begins.
     """
 
-    prior_estimator_: BasePrior
-    seriation_estimator_: BaseSeriation
-    distance_estimator_: BaseDistance | None
+    prior_estimator_: skt.Estimator[BasePrior]
+    seriation_estimator_: skt.Estimator[BaseSeriation]
+    distance_estimator_: skt.Estimator[BaseDistance] | None
 
     def __init__(
         self,
         *,
-        prior_estimator: BasePrior | None = None,
-        distance_estimator: BaseDistance | None = None,
-        seriation_estimator: BaseSeriation | None = None,
+        prior_estimator: skt.Estimator[BasePrior] | None = None,
+        distance_estimator: skt.Estimator[BaseDistance] | None = None,
+        seriation_estimator: skt.Estimator[BaseSeriation] | None = None,
         distance_from_prior: bool = True,
         # TODO remove deprecated hierarchical_clustering_estimator in v2.0
-        hierarchical_clustering_estimator: HierarchicalClustering | None = None,
+        hierarchical_clustering_estimator: skt.Estimator[HierarchicalClustering]
+        | None = None,
         min_weights: skt.MultiInput | None = 0.0,
         max_weights: skt.MultiInput | None = 1.0,
         transaction_costs: skt.MultiInput = 0.0,
@@ -257,7 +258,9 @@ class _BaseSeriatedOptimization(BaseOptimization):
 
     # TODO remove deprecated hierarchical_clustering_estimator_ in v2.0
     @property
-    def hierarchical_clustering_estimator_(self) -> HierarchicalClustering | None:
+    def hierarchical_clustering_estimator_(
+        self,
+    ) -> skt.Estimator[HierarchicalClustering] | None:
         """Deprecated alias for `seriation_estimator_.hierarchical_clustering_estimator_`."""
         clustering = cast(
             HierarchicalSeriation, self.seriation_estimator_
@@ -303,7 +306,7 @@ class _BaseSeriatedOptimization(BaseOptimization):
         return router
 
     # TODO remove deprecated hierarchical_clustering_estimator handling in v2.0
-    def _resolve_seriation(self) -> BaseSeriation:
+    def _resolve_seriation(self) -> skt.Estimator[BaseSeriation]:
         """Select the seriation estimator from the constructor parameters.
 
         Returns the supplied `seriation_estimator`, or creates a
@@ -405,7 +408,9 @@ class _BaseSeriatedOptimization(BaseOptimization):
                 check_type=BaseDistance,
             )
         else:
-            distance_estimator = cast(BaseDistance, self.distance_estimator_)
+            distance_estimator = cast(
+                skt.Estimator[BaseDistance], self.distance_estimator_
+            )
 
         requires_covariance_input = distance_estimator.requires_covariance_input
         if first_call:
@@ -562,7 +567,7 @@ class _BaseSeriatedOptimization(BaseOptimization):
 
         return self
 
-    def _initialize(self, distance_estimator: BaseDistance) -> None:
+    def _initialize(self, distance_estimator: skt.Estimator[BaseDistance]) -> None:
         """Initialize the prior, distance and seriation estimators.
 
         Creates unfitted prior and seriation estimators from the configured
@@ -621,7 +626,7 @@ class _BaseSeriatedOptimization(BaseOptimization):
         *,
         return_distribution: ReturnDistribution,
         investable_mask: BoolArray,
-        distance_estimator: BaseDistance,
+        distance_estimator: skt.Estimator[BaseDistance],
         asset_names: pd.Index | None,
         fit_params: dict[str, Any],
     ) -> FloatArray | pd.DataFrame:

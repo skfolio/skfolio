@@ -25,6 +25,7 @@ import pandas as pd
 import scipy.sparse as sp
 import sklearn as sk
 import sklearn.base as skb
+from sklearn.frozen import FrozenEstimator
 from sklearn.utils import Bunch
 
 from skfolio._constants import _PASSTHROUGH
@@ -690,36 +691,76 @@ def _weighted_variance_correction(sample_weight: FloatArray) -> float | FloatArr
     return correction
 
 
+def _unwrap_frozen_estimator(estimator: object) -> object:
+    """Return the underlying estimator for inspection.
+
+    Parameters
+    ----------
+    estimator : object
+        Estimator to inspect. `FrozenEstimator` wrappers can be nested.
+
+    Returns
+    -------
+    object
+        The object inside the innermost frozen wrapper, or `estimator` itself
+        for an unwrapped input. For a frozen pipeline, this is the pipeline itself.
+    """
+    while isinstance(estimator, FrozenEstimator):
+        estimator = estimator.estimator
+    return estimator
+
+
 def check_estimator(
     estimator: skb.BaseEstimator | Literal["passthrough"] | None,
     default: skb.BaseEstimator | Literal["passthrough"] | None,
     check_type: type | tuple[type, ...],
+    *,
+    allow_frozen: bool = True,
 ) -> Any:  # noqa: ANN401  # instance of check_type
     """Check the estimator type and return its cloned version if provided, otherwise
     return the default estimator.
 
     Parameters
     ----------
-    estimator : BaseEstimator | "passthrough", optional
-        Estimator.
+    estimator : BaseEstimator, "passthrough" or None
+        Estimator to validate.
 
-    default : BaseEstimator | "passthrough", optional
+    default : BaseEstimator, "passthrough" or None
         Default estimator to return when `estimator` is `None`.
 
     check_type : type or tuple of type
-        Expected type of the estimator to check against.
+        Accepted estimator types. For a `FrozenEstimator`, we check the type
+        of the wrapped estimator.
+
+    allow_frozen : bool, default=True
+        Whether to accept a `FrozenEstimator`.
 
     Returns
     -------
-    estimator : Estimator | "passthrough"
-        The checked estimator or the default.
+    estimator : BaseEstimator, "passthrough" or None
+        A clone of the estimator, the string `"passthrough"`, or `default`. Cloning a
+        `FrozenEstimator` returns the same wrapper.
+
+    Raises
+    ------
+    TypeError
+        If the estimator has an unexpected type or a frozen estimator is supplied when
+        `allow_frozen=False`.
     """
     if estimator is None:
         return default
+
     if estimator == _PASSTHROUGH:
         return _PASSTHROUGH
-    if not isinstance(estimator, check_type):
-        raise TypeError(f"Expected type {check_type}, got {type(estimator)}")
+
+    inner = _unwrap_frozen_estimator(estimator)
+    if not isinstance(inner, check_type):
+        raise TypeError(f"Expected type {check_type}, got {type(inner)}")
+
+    if not allow_frozen and isinstance(estimator, FrozenEstimator):
+        raise TypeError(
+            f"This parameter does not accept a frozen {type(inner).__name__}."
+        )
     return sk.clone(estimator)
 
 
@@ -1194,7 +1235,7 @@ def fit_and_predict(
 
     X, y = safe_split(X, y, indices=column_indices, axis=1)
     X_train, y_train = safe_split(X, y, indices=train, axis=0)
-    if y_train is None:
+    if y_train is None and not isinstance(estimator, FrozenEstimator):
         estimator.fit(X_train, **fit_params)
     else:
         estimator.fit(X_train, y_train, **fit_params)

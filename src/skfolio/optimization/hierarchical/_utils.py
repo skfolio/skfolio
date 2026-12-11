@@ -13,6 +13,7 @@ import pandas as pd
 import sklearn.utils.metadata_routing as skm
 from sklearn import get_config
 
+import skfolio.typing as skt
 from skfolio._constants import _MANAGEMENT_FEES, _PREVIOUS_WEIGHTS, _TRANSACTION_COSTS
 from skfolio.distance import BaseDistance
 from skfolio.exceptions import OptimizationError
@@ -323,7 +324,7 @@ def _check_investable_distances(
 
 def _fit_distance_from_prior(
     *,
-    estimator: BaseDistance,
+    estimator: skt.Estimator[BaseDistance],
     return_distribution: ReturnDistribution,
     asset_names: AnyArray | None,
     fit_params: dict[str, Any],

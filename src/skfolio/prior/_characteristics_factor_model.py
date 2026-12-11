@@ -16,7 +16,9 @@ import sklearn.utils as sku
 import sklearn.utils.metadata_routing as skm
 import sklearn.utils.parallel as skp
 import sklearn.utils.validation as skv
+from sklearn.frozen import FrozenEstimator
 
+import skfolio.typing as skt
 from skfolio._constants import (
     _BENCHMARK_WEIGHTS,
     _CURRENCY,
@@ -800,7 +802,7 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
 
     factor_model_: FactorModel
     return_distribution_: ReturnDistribution
-    factor_estimators_: dict[str, BaseFactorExposure]
+    named_factor_estimators_: dict[str, BaseFactorExposure]
     currency_factor_estimator_: BaseFactorExposure
 
     # Coverage universe from `characteristics`
@@ -824,12 +826,12 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
         regression_mcap_power: float = 0.5,
         inv_idio_variance_weight_shrinkage: float = 0.0,
         inv_idio_variance_max_weight_ratio: float = 20.0,
-        factor_prior_estimator: BasePrior | None = None,
-        alpha_estimator: BaseAlpha | None = None,
+        factor_prior_estimator: skt.Estimator[BasePrior] | None = None,
+        alpha_estimator: skt.Estimator[BaseAlpha] | None = None,
         spanned_alpha_shrinkage: float = 1.0,
         orthogonal_alpha_confidence: float = 1.0,
         idio_variance_estimator: BaseVariance | None = None,
-        idio_corr_estimator: BaseCovariance | None = None,
+        idio_corr_estimator: skt.Estimator[BaseCovariance] | None = None,
         idio_corr_threshold: float = 0.0,
         max_history: int | None = None,
         min_regression_assets: int | None = None,
@@ -1783,6 +1785,14 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
                 " of (string, factor) tuples."
             )
         names, factors = zip(*self.factors, strict=True)
+        if any(
+            isinstance(factor, FrozenEstimator)
+            for factor in (*factors, self.currency_factor)
+        ):
+            raise TypeError(
+                "A frozen factor exposure cannot be used in `factors` or "
+                "`currency_factor`. Factor exposures must support `fit_transform`."
+            )
 
         self._validate_names(names)
 
@@ -1983,6 +1993,7 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
             self.cs_regressor,
             default=CSLinearRegression(),
             check_type=BaseCSLinearModel,
+            allow_frozen=False,
         )
         if getattr(self.cs_regressor_, "fit_intercept", False):
             raise ValueError("`cs_regressor.fit_intercept` must be set to `False`.")
@@ -2004,6 +2015,7 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
             self.idio_variance_estimator,
             default=RegimeAdjustedEWVariance(),
             check_type=BaseVariance,
+            allow_frozen=False,
         )
         if not hasattr(self.idio_variance_estimator_, "partial_fit"):
             raise TypeError(
@@ -2493,7 +2505,7 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
 
         if first_call:
             self.factor_prior_estimator_.fit(
-                factor_returns_df, **routed_params.factor_prior_estimator.fit
+                factor_returns_df, None, **routed_params.factor_prior_estimator.fit
             )
         else:
             if not hasattr(self.factor_prior_estimator_, "partial_fit"):
@@ -2636,6 +2648,7 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
         if first_call:
             self.idio_corr_estimator_.fit(
                 idio_returns_standardized,
+                None,
                 **corr_kwargs,
                 **routed_params.idio_corr_estimator.fit,
             )
@@ -2787,7 +2800,7 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
 
         if first_call:
             self.alpha_estimator_.fit(
-                characteristics, **routed_params.alpha_estimator.fit
+                characteristics, None, **routed_params.alpha_estimator.fit
             )
         else:
             if not hasattr(self.alpha_estimator_, "partial_fit"):

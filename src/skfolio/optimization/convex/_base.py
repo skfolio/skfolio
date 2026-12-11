@@ -613,15 +613,15 @@ class ConvexOptimization(BaseOptimization, ABC):
 
     problem_: cp.Problem
     problem_values_: dict[str, float] | list[dict[str, float] | None] | None
-    prior_estimator_: BasePrior
-    mu_uncertainty_set_estimator_: BaseMuUncertaintySet
-    covariance_uncertainty_set_estimator_: BaseCovarianceUncertaintySet
+    prior_estimator_: skt.Estimator[BasePrior]
+    mu_uncertainty_set_estimator_: skt.Estimator[BaseMuUncertaintySet]
+    covariance_uncertainty_set_estimator_: skt.Estimator[BaseCovarianceUncertaintySet]
 
     @abstractmethod
     def __init__(
         self,
         risk_measure: RiskMeasure = RiskMeasure.VARIANCE,
-        prior_estimator: BasePrior | None = None,
+        prior_estimator: skt.Estimator[BasePrior] | None = None,
         min_weights: skt.MultiInput | None = 0.0,
         max_weights: skt.MultiInput | None = 1.0,
         budget: float | None = 1.0,
@@ -643,9 +643,9 @@ class ConvexOptimization(BaseOptimization, ABC):
         right_inequality: skt.Inequality | None = None,
         l1_coef: float = 0.0,
         l2_coef: float = 0.0,
-        mu_uncertainty_set_estimator: BaseMuUncertaintySet | None = None,
+        mu_uncertainty_set_estimator: skt.Estimator[BaseMuUncertaintySet] | None = None,
         covariance_uncertainty_set_estimator: (
-            BaseCovarianceUncertaintySet | None
+            skt.Estimator[BaseCovarianceUncertaintySet] | None
         ) = None,
         risk_free_rate: float = 0.0,
         min_acceptable_return: float | None = None,
