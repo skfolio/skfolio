@@ -23,8 +23,9 @@ from skfolio.typing import ArrayLike
 from skfolio.uncertainty_set._base import (
     BaseCovarianceUncertaintySet,
     BaseMuUncertaintySet,
+    _compute_mu_uncertainty_radius_and_norm,
 )
-from skfolio.uncertainty_set._model import UncertaintySet
+from skfolio.uncertainty_set._model import UncertaintySet, UncertaintySetShape
 from skfolio.utils.stats import commutation_matrix
 from skfolio.utils.tools import check_estimator
 
@@ -85,6 +86,20 @@ class EmpiricalMuUncertaintySet(BaseMuUncertaintySet):
         (e.g. EWMA), in which case `n_eff` should be set to the corresponding effective
         sample size.
 
+    shape : UncertaintySetShape, default=UncertaintySetShape.ELLIPSOIDAL
+        Canonical shape of the uncertainty ball:
+
+        * `UncertaintySetShape.ELLIPSOIDAL`: :math:`L_2` ball
+          (:math:`\kappa = \sqrt{\chi^2_{n_{\text{assets}}}(\beta)}`, dual norm 2).
+        * `UncertaintySetShape.BOX`: :math:`L_\infty` ball calibrated with the joint
+          Šidák quantile
+          (:math:`\kappa = \Phi^{-1}((1 + \beta^{1 / n_{\text{assets}}}) / 2)`,
+          dual norm 1) [2]_.
+        * `UncertaintySetShape.DIAMOND`: :math:`L_1` ball calibrated to the
+          distribution of :math:`\sum_i |Z_i|` (exact half-normal quantile for one
+          asset and moment-matched Gamma approximation for multiple assets, dual norm
+          :math:`\infty`) [3]_.
+
     Attributes
     ----------
     uncertainty_set_ : UncertaintySet
@@ -104,6 +119,10 @@ class EmpiricalMuUncertaintySet(BaseMuUncertaintySet):
 
     .. [2] "Portfolio Optimization: Theory and Application", Chapter 14,
         Daniel P. Palomar (2025)
+
+    .. [3] "Solving High-Order Portfolios via Successive Convex Approximation
+        Algorithms", IEEE Transactions on Signal Processing,
+        Zhou & Palomar (2020).
     """
 
     n_eff_: float
@@ -114,11 +133,13 @@ class EmpiricalMuUncertaintySet(BaseMuUncertaintySet):
         confidence_level: float = 0.95,
         diagonal: bool = True,
         n_eff: float | None = None,
+        shape: UncertaintySetShape = UncertaintySetShape.ELLIPSOIDAL,
     ) -> None:
         super().__init__(prior_estimator=prior_estimator)
         self.confidence_level = confidence_level
         self.diagonal = diagonal
         self.n_eff = n_eff
+        self.shape = shape
 
     def fit(
         self, X: ArrayLike, y: ArrayLike | None = None, **fit_params: Any
@@ -160,7 +181,11 @@ class EmpiricalMuUncertaintySet(BaseMuUncertaintySet):
         n_observations, n_assets = return_distribution.returns.shape
         self.n_eff_ = n_observations if self.n_eff is None else self.n_eff
 
-        radius = np.sqrt(st.chi2.ppf(q=self.confidence_level, df=n_assets))
+        radius, norm = _compute_mu_uncertainty_radius_and_norm(
+            shape=self.shape,
+            confidence_level=self.confidence_level,
+            n_assets=n_assets,
+        )
         covariance = return_distribution.covariance
 
         if self.diagonal:
@@ -168,7 +193,9 @@ class EmpiricalMuUncertaintySet(BaseMuUncertaintySet):
         else:
             geometry = sla.sqrtm(covariance / self.n_eff_).real
 
-        self.uncertainty_set_ = UncertaintySet(radius=radius, geometry=geometry, norm=2)
+        self.uncertainty_set_ = UncertaintySet(
+            radius=radius, geometry=geometry, norm=norm
+        )
         return self
 
 

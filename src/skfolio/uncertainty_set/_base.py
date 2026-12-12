@@ -6,9 +6,12 @@
 
 from __future__ import annotations
 
+import numbers
 from abc import ABC, abstractmethod
 from typing import Any
 
+import numpy as np
+import scipy.stats as st
 import sklearn.base as skb
 import sklearn.utils.metadata_routing as skm
 import sklearn.utils.validation as skv
@@ -19,7 +22,70 @@ from skfolio.typing import ArrayLike, FloatArray
 from skfolio.uncertainty_set._model import (
     CompactCovarianceUncertaintySet,
     UncertaintySet,
+    UncertaintySetShape,
 )
+
+
+def _compute_mu_uncertainty_radius_and_norm(
+    shape: UncertaintySetShape,
+    confidence_level: float,
+    n_assets: int,
+) -> tuple[float, float]:
+    r"""Compute the confidence-calibrated radius and norm for a mu uncertainty set.
+
+    Parameters
+    ----------
+    shape : UncertaintySetShape
+        Canonical shape of the uncertainty ball (`ELLIPSOIDAL`, `BOX`, or `DIAMOND`).
+
+    confidence_level : float
+        Confidence level :math:`\beta \in (0, 1)`.
+
+    n_assets : int
+        Number of assets :math:`N \ge 1`.
+
+    Returns
+    -------
+    radius : float
+        Radius :math:`\kappa` of the normalized uncertainty ball
+        :math:`\lVert u \rVert_p \le \kappa`.
+
+    norm : float
+        Norm :math:`p` defining the uncertainty ball (`2.0`, `np.inf`, or `1.0`).
+    """
+    if not isinstance(shape, UncertaintySetShape):
+        raise TypeError("`shape` must be an `UncertaintySetShape`.")
+
+    if (
+        isinstance(confidence_level, bool)
+        or not isinstance(confidence_level, numbers.Real)
+        or not 0 < confidence_level < 1
+    ):
+        raise ValueError("`confidence_level` must be a float in (0, 1).")
+
+    beta = float(confidence_level)
+    if shape is UncertaintySetShape.ELLIPSOIDAL:
+        radius = float(np.sqrt(st.chi2.ppf(q=beta, df=n_assets)))
+    elif shape is UncertaintySetShape.BOX:
+        # Exact joint Šidák quantile for max_i |Z_i| with Z ~ N(0, I_N).
+        radius = float(st.norm.ppf((1.0 + beta ** (1.0 / n_assets)) / 2.0))
+    else:
+        # Diamond (L1 ball): exact half-normal quantile for N=1; moment-matched
+        # Gamma approximation to sum_i |Z_i| for N >= 2.
+        if n_assets == 1:
+            radius = float(st.norm.ppf((1.0 + beta) / 2.0))
+        else:
+            mean_l1 = n_assets * np.sqrt(2.0 / np.pi)
+            var_l1 = n_assets * (1.0 - 2.0 / np.pi)
+            radius = float(
+                st.gamma.ppf(
+                    q=beta,
+                    a=(mean_l1**2) / var_l1,
+                    scale=var_l1 / mean_l1,
+                )
+            )
+
+    return radius, shape.norm
 
 
 class BaseMuUncertaintySet(skb.BaseEstimator, ABC):
