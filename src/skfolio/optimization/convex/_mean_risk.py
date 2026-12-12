@@ -24,6 +24,7 @@ import sklearn as sk
 import sklearn.utils as sku
 import sklearn.utils.metadata_routing as skm
 import sklearn.utils.validation as skv
+from sklearn.frozen import FrozenEstimator
 
 import skfolio.typing as skt
 from skfolio.measures import RiskMeasure
@@ -189,7 +190,8 @@ class MeanRisk(ConvexOptimization):
     efficient_frontier_size : int, optional
         If provided, it represents the number of Pareto-optimal portfolios along the
         efficient frontier to be computed. This parameter can only be used with
-        `objective_function = ObjectiveFunction.MINIMIZE_RISK`.
+        `objective_function = ObjectiveFunction.MINIMIZE_RISK` and scalar values
+        for `min_return` and the risk limits.
 
     min_weights : float | dict[str, float] | array-like of shape (n_assets, ) | None, default=0.0
         Minimum assets weights (weights lower bounds).
@@ -1245,30 +1247,6 @@ class MeanRisk(ConvexOptimization):
                 risk_limits=risk_limits,
             )
 
-        # Efficient frontier (only for fit, not partial_fit, already validated
-        # in _validate_params)
-        if self.efficient_frontier_size is not None:
-            frontier_constraints, frontier_parameter = (
-                self._efficient_frontier_constraint(
-                    X=X,
-                    y=y,
-                    expected_return=expected_return,
-                    factor=factor,
-                    fit_params=fit_params,
-                )
-            )
-            constraints += frontier_constraints
-            parameters_values.append(frontier_parameter)
-
-        # min_return constraint
-        if self.min_return is not None:
-            parameter = cp.Parameter(nonneg=False)
-            constraints += [
-                expected_return * self._scale_constraints
-                >= parameter * factor * self._scale_constraints
-            ]
-            parameters_values.append((parameter, self.min_return))
-
         # risk and risk constraints
         risk, risk_constraints, risk_parameters_values, reported_risk = (
             self._build_risk(
@@ -1282,6 +1260,20 @@ class MeanRisk(ConvexOptimization):
                 factor=factor,
             )
         )
+        frontier_returns = None
+        if self.efficient_frontier_size is not None:
+            frontier_returns = self._efficient_frontier_returns(X, y)
+
+        # min_return constraint
+        for min_return in (frontier_returns, self.min_return):
+            if min_return is not None:
+                parameter = cp.Parameter()
+                constraints += [
+                    expected_return * self._scale_constraints
+                    >= parameter * factor * self._scale_constraints
+                ]
+                parameters_values.append((parameter, min_return))
+
         constraints += risk_constraints
         parameters_values += risk_parameters_values
 
@@ -1380,42 +1372,45 @@ class MeanRisk(ConvexOptimization):
                     self._set_scale_objective(default=1)
                     self._set_scale_constraints(default=1)
 
-    def _efficient_frontier_constraint(
-        self,
-        X: ArrayLike,
-        y: ArrayLike | None,
-        expected_return: cp.Expression,
-        factor: skt.Factor,
-        fit_params: dict,
-    ) -> tuple[list[cpc.Constraint], tuple[cp.Parameter, FloatArray]]:
-        """Build the minimum-return constraint used to trace the efficient frontier.
-
-        Fit a cloned model for minimum risk and maximum return to determine the
-        target returns. Return the constraint list and a `(parameter, targets)` pair.
-        """
+    def _efficient_frontier_returns(
+        self, X: ArrayLike, y: ArrayLike | None
+    ) -> FloatArray:
+        """Compute target returns from the minimum-risk and maximum-return portfolios."""
         model: MeanRisk = sk.clone(self)
         model.set_params(
             objective_function=ObjectiveFunction.MINIMIZE_RISK,
             efficient_frontier_size=None,
-            portfolio_params=dict(annualization_factor=1),
+            # The outer fit handles endpoint failures with the original metadata.
+            fallback=None,
+            raise_on_failure=True,
         )
-        model.fit(X, y, **fit_params)
+        for name in (
+            "prior_estimator",
+            "mu_uncertainty_set_estimator",
+            "covariance_uncertainty_set_estimator",
+        ):
+            estimator = getattr(self, f"{name}_")
+            if estimator is not None and not isinstance(estimator, FrozenEstimator):
+                model.set_params(**{name: FrozenEstimator(estimator)})
+
+        model.fit(X, y)
         min_return = model.problem_values_["expected_return"]  # ty: ignore[invalid-argument-type, not-subscriptable]
         model.set_params(objective_function=ObjectiveFunction.MAXIMIZE_RETURN)
-        model.fit(X, y, **fit_params)
+        model.fit(X, y)
         max_return = model.problem_values_["expected_return"]  # ty: ignore[invalid-argument-type, not-subscriptable]
         if max_return <= 0:
             raise ValueError(
                 "Unable to compute the Efficient Frontier with only negative"
                 " expected returns"
             )
-        targets = np.linspace(  # ty: ignore[no-matching-overload]
-            max(min_return, 1e-10) * 1.01,
+        lower_return = np.clip(min_return, 0.0, max_return)
+        # Some solvers can fail when the first target equals the minimum-risk
+        # portfolio's return. We start 1% into the range to avoid that endpoint.
+        return np.linspace(  # ty: ignore[no-matching-overload]
+            lower_return + 0.01 * (max_return - lower_return),
             max_return,
             num=self.efficient_frontier_size,
         )
-        parameter = cp.Parameter(nonneg=False)
-        return [expected_return >= parameter * factor], (parameter, targets)
 
     def _get_risk_limits(self) -> dict[RiskMeasure, FloatArray]:
         """Return the risk limits set by the user.
@@ -1473,6 +1468,13 @@ class MeanRisk(ConvexOptimization):
         if self.min_return is not None:
             parameter_values.append(np.asarray(self.min_return))
 
+        if self.efficient_frontier_size is not None and any(
+            values.ndim > 0 for values in parameter_values
+        ):
+            raise ValueError(
+                "`efficient_frontier_size` requires scalar values for `min_return` "
+                "and all risk limits."
+            )
         _get_n_optimizations(parameter_values)
 
         return limits

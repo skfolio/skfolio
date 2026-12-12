@@ -3156,6 +3156,86 @@ def test_efficient_frontier_with_negative_expected_returns(X_tiny):
         model.fit(X_tiny - 0.05)
 
 
+def test_efficient_frontier_reuses_fitted_estimators(X_tiny):
+    fitted = []
+
+    def constraint(w, optimizer):
+        fitted.append(
+            (
+                optimizer.prior_estimator_.return_distribution_,
+                optimizer.mu_uncertainty_set_estimator_.uncertainty_set_,
+                optimizer.covariance_uncertainty_set_estimator_.uncertainty_set_,
+            )
+        )
+        return w[0] <= 0.1
+
+    model = MeanRisk(
+        efficient_frontier_size=3,
+        mu_uncertainty_set_estimator=EmpiricalMuUncertaintySet(),
+        covariance_uncertainty_set_estimator=EmpiricalCovarianceUncertaintySet(),
+        add_constraints=constraint,
+    ).fit(X_tiny + 0.02)
+
+    assert len(fitted) == 3
+    for prior, mu_set, covariance_set in fitted:
+        assert prior is model.prior_estimator_.return_distribution_
+        assert mu_set is model.mu_uncertainty_set_estimator_.uncertainty_set_
+        assert (
+            covariance_set
+            is model.covariance_uncertainty_set_estimator_.uncertainty_set_
+        )
+
+
+@pytest.mark.parametrize(
+    "means, first_target",
+    [((0.1, 0.1), 0.1), ((0.1, 0.1005), 0.1002525), ((-0.02, 0.005), 0.00005)],
+    ids=["equal", "narrow", "mixed-sign"],
+)
+def test_efficient_frontier_matches_explicit_returns(means, first_target):
+    # Equal variances and zero covariance give the minimum-risk portfolio equal weights.
+    X = np.array([[0.01, 0], [-0.01, 0], [0, 0.01], [0, -0.01]]) + means
+    model = MeanRisk(scale_constraints=100, save_problem=True)
+    targets = np.linspace(first_target, max(means), 5)
+    explicit = clone(model).set_params(min_return=targets).fit(X)
+    frontier = model.set_params(efficient_frontier_size=len(targets)).fit(X)
+    np.testing.assert_allclose(frontier.weights_, explicit.weights_, atol=1e-7)
+    # Changing the target by one changes the scaled return constraint by 100.
+    (target,) = frontier.problem_.parameters()
+    (constraint,) = [c for c in frontier.problem_.constraints if c.parameters()]
+    residual = constraint.expr.value
+    target.value += 1
+    assert constraint.expr.value - residual == pytest.approx(100)
+
+
+def test_efficient_frontier_endpoint_failure_uses_fallback(X_tiny):
+    def constraint(w, model):
+        if model.objective_function == ObjectiveFunction.MAXIMIZE_RETURN:
+            return cp.sum(w) <= 0
+        return []
+
+    model = MeanRisk(
+        efficient_frontier_size=3, add_constraints=constraint, fallback=EqualWeighted()
+    ).fit(X_tiny)
+    assert isinstance(model.fallback_, EqualWeighted)
+    assert "infeasible" in model.fallback_chain_[0][1]
+
+    model.set_params(fallback=None, raise_on_failure=False)
+    with pytest.warns(UserWarning, match="infeasible"):
+        model.fit(X_tiny)
+    assert model.weights_ is None
+    assert "infeasible" in model.error_
+
+
+@pytest.mark.parametrize(
+    "limits", [{"min_return": [0.001]}, {"max_variance": [0.01, 0.02]}]
+)
+def test_efficient_frontier_requires_scalar_limits(X_tiny, limits):
+    model = MeanRisk(efficient_frontier_size=3, **limits)
+    with pytest.raises(ValueError, match="scalar"):
+        model.fit(X_tiny)
+    assert not hasattr(model, "prior_estimator_")
+
+
 @pytest.mark.parametrize(
     "params,error,match",
     [
