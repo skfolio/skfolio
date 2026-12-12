@@ -55,8 +55,8 @@ class BlackLitterman(BasePrior):
             * "SPX = 0.00015" --> the SPX will have a daily expected return of 0.015%
             * "SX5E - TLT = 0.00039" --> the SX5E will outperform the TLT by a daily expected return of 0.039%
             * "SX5E - SPX = -0.0002" --> the SX5E will underperform the SPX by a daily expected return of 0.02%
-            * "Equity = 0.00010" --> the sum of Equity assets will have a daily expected return of 0.01%
-            * "Europe - US = 0.0004" --> the sum of European assets will outperform the sum of US assets by a daily expected return of 0.04%
+            * "Equity = 0.00010" --> the equally weighted average of the Equity assets will have a daily expected return of 0.01%
+            * "Europe - US = 0.0004" --> the equally weighted average of the European assets will outperform that of the US assets by a daily expected return of 0.04%
 
     groups : dict[str, list[str]] or array-like of strings of shape (n_groups, n_assets), optional
         The assets groups to be referenced in `views`.
