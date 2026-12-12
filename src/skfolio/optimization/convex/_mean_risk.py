@@ -714,10 +714,10 @@ class MeanRisk(ConvexOptimization):
         Weights of the assets.
 
     problem_values_ : dict[str, float] | list[dict[str, float]] of size n_optimizations
-        Expression values reported after solving the CVXPY problem. For scenario-based
-        risk measures, `"risk"` is evaluated on the solved weights; for variance and
-        standard deviation, it reports the solver expression, which can be an upper
-        bound when risk is not minimized.
+        Expression values reported after solving the CVXPY problem, including
+        `"expected_return"`, `"risk"` and `"objective"`. `"risk"` is computed from the
+        fitted model and the final weights. For worst-case variance modeled as a
+        semidefinite program, `"risk"` is the solver's upper bound.
 
     prior_estimator_ : BasePrior
         Fitted `prior_estimator`.
@@ -1295,7 +1295,7 @@ class MeanRisk(ConvexOptimization):
         problem = cp.Problem(objective, constraints)
 
         # results
-        expressions = {
+        reporting_expressions = {
             "expected_return": expected_return / factor,
             "risk": reported_risk,
             "mu_uncertainty_set": mu_uncertainty_set / factor,
@@ -1312,7 +1312,7 @@ class MeanRisk(ConvexOptimization):
                 w=w,
                 factor=factor,
                 parameters_values=parameters_values,
-                expressions=expressions,  # ty: ignore[invalid-argument-type]
+                reporting_expressions=reporting_expressions,  # ty: ignore[invalid-argument-type]
                 ratio_bounds=ratio_bounds,
             )
 
@@ -1649,8 +1649,12 @@ class MeanRisk(ConvexOptimization):
                         )
                     constraints += risk_constraints
                 risk = objective_risk
-                reported_risk = self._reported_risk_expression(
-                    risk, return_distribution, w, factor
+                reported_risk = self._cvx_reported_risk(
+                    risk,
+                    return_distribution,
+                    w,
+                    factor,
+                    covariance_uncertainty_set=uncertainty_set,
                 )
 
         # Drawdown measures share constraint objects. We add each one only once.

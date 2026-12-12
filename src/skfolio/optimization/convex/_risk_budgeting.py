@@ -431,10 +431,9 @@ class RiskBudgeting(ConvexOptimization):
         Weights of the assets.
 
     problem_values_ : dict[str, float] | list[dict[str, float]] of size n_optimizations
-        Expression values reported after solving the CVXPY problem. For scenario-based
-        risk measures, `"risk"` is evaluated on the solved weights; for variance and
-        standard deviation, it reports the solver expression, which can be an upper
-        bound when risk is not minimized.
+        Expression values reported after solving the CVXPY problem, including
+        `"expected_return"`, `"risk"` and `"objective"`. `"risk"` is computed from the
+        fitted model and the final weights.
 
     prior_estimator_ : BasePrior
         Fitted `prior_estimator`.
@@ -692,9 +691,7 @@ class RiskBudgeting(ConvexOptimization):
         risk_func = getattr(self, f"_{self.risk_measure.value}_risk")
         risk, constraints_i = risk_func(return_distribution, w, factor)
         constraints += constraints_i
-        reported_risk = self._reported_risk_expression(
-            risk, return_distribution, w, factor
-        )
+        reported_risk = self._cvx_reported_risk(risk, return_distribution, w, factor)
 
         # custom objectives and constraints
         custom_objective = self._get_custom_objective(w=w)
@@ -713,7 +710,7 @@ class RiskBudgeting(ConvexOptimization):
             w=w,
             factor=factor,
             parameters_values=parameters_values,
-            expressions={
+            reporting_expressions={
                 "expected_return": expected_return / factor,
                 "risk": reported_risk,
                 "factor": factor,
