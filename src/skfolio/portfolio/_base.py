@@ -46,6 +46,7 @@ from types import FunctionType
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import numpy as np
+import numpy.typing as npt
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
@@ -650,8 +651,41 @@ class BasePortfolio:
                     f"`{type(self).__name__}` object has no attribute '{name}'"
                 ) from None
 
-    def __array__(self) -> FloatArray:
-        return self.returns
+    def __array__(
+        self, dtype: npt.DTypeLike | None = None, copy: bool | None = None
+    ) -> skt.AnyArray:
+        """Return the portfolio returns as a NumPy array.
+
+        Parameters
+        ----------
+        dtype : dtype, optional
+            Requested output dtype. The default keeps the returns' dtype.
+
+        copy : bool, optional
+            If True, always copy. If False, raise when a dtype conversion would
+            require copying. The default (None) copies only when necessary.
+
+        Returns
+        -------
+        returns : ndarray of shape (n_observations,)
+            Portfolio returns in the requested dtype.
+
+        Raises
+        ------
+        ValueError
+            If copy is False and the requested dtype requires copying.
+        """
+        if copy is True:
+            return np.array(self.returns, dtype=dtype, copy=True)
+        if (
+            copy is False
+            and dtype is not None
+            and np.dtype(dtype) != self.returns.dtype
+        ):
+            raise ValueError(
+                "Cannot convert portfolio returns to the requested dtype without copying."
+            )
+        return np.asarray(self.returns, dtype=dtype)
 
     # Private methods
     def _slots(self) -> set[str]:
