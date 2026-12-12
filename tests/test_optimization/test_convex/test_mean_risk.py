@@ -24,6 +24,7 @@ from skfolio.optimization import (
     ObjectiveFunction,
     RiskBudgeting,
 )
+from skfolio.optimization.convex._base import _scaled
 from skfolio.optimization.convex._mean_risk import _ratio_normalization_target
 from skfolio.prior import (
     BlackLitterman,
@@ -183,6 +184,14 @@ def mean_risk_params_inequalities(request, groups, linear_constraints):
 )
 def mean_risk_params_coef(request):
     return request.param
+
+
+def test_scale_expression():
+    parameter = cp.Parameter(value=1.0)
+    assert _scaled(parameter, cp.Constant(1)) is parameter
+    scaled = _scaled(parameter, cp.Constant(2))
+    parameter.value = 3.0
+    assert scaled.value == 6.0
 
 
 def test_cvx_cache(X):
@@ -679,6 +688,47 @@ def test_mean_risk_ratio_squared_risk_limit(X, squared_measure, root_measure):
         assert getattr(p_i, squared_measure.value) <= limit_i * (1 + 1e-6)
 
 
+@pytest.mark.parametrize("risk_aversion", [-1, np.nan, np.inf])
+def test_invalid_risk_aversion(X_tiny, risk_aversion):
+    model = MeanRisk(
+        objective_function=ObjectiveFunction.MAXIMIZE_UTILITY,
+        risk_measure=RiskMeasure.STANDARD_DEVIATION,
+        risk_aversion=risk_aversion,
+        max_variance=0.02**2,
+    )
+    with pytest.raises(ValueError, match="risk_aversion"):
+        model.fit(X_tiny)
+
+
+def test_zero_risk_aversion_maximizes_return(X_tiny):
+    model = MeanRisk(
+        objective_function=ObjectiveFunction.MAXIMIZE_UTILITY,
+        risk_measure=RiskMeasure.STANDARD_DEVIATION,
+        risk_aversion=0,
+        max_variance=0.02**2,
+    ).fit(X_tiny)
+    assert model.problem_values_["objective"] == pytest.approx(
+        X_tiny.mean().max(), abs=1e-8
+    )
+
+
+def test_mean_risk_shares_volatility_cone(X_tiny, fixed_return_distribution_prior):
+    prior = fixed_return_distribution_prior(
+        mu=np.array([0.01, 0.02]), covariance=0.01 * np.eye(2)
+    )
+    model = MeanRisk(
+        objective_function=ObjectiveFunction.MAXIMIZE_RETURN,
+        prior_estimator=prior,
+        max_variance=[0.0052, 0.0068],
+        max_standard_deviation=[0.09, np.sqrt(0.0058)],
+        save_problem=True,
+    ).fit(X_tiny.iloc[:, :2])
+
+    # The variance constraint binds first, then the standard deviation constraint.
+    np.testing.assert_allclose(model.weights_, [[0.4, 0.6], [0.3, 0.7]], atol=1e-6)
+    assert sum(isinstance(c, cp.SOC) for c in model.problem_.constraints) == 1
+
+
 def test_mean_risk_ratio_shares_nominal_variance_cone(
     X_tiny, fixed_return_distribution_prior
 ):
@@ -689,6 +739,7 @@ def test_mean_risk_ratio_shares_nominal_variance_cone(
         objective_function=ObjectiveFunction.MAXIMIZE_RATIO,
         risk_measure=RiskMeasure.VARIANCE,
         max_variance=[0.0052, 0.006],
+        max_standard_deviation=0.1,
         prior_estimator=prior,
         save_problem=True,
     ).fit(X_tiny.iloc[:, :2])

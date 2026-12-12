@@ -266,6 +266,17 @@ def reporting_returns():
 
 
 @pytest.mark.parametrize(
+    "optimizer", [MeanRisk, RiskBudgeting, DistributionallyRobustCVaR]
+)
+@pytest.mark.parametrize("name", ["scale_objective", "scale_constraints"])
+@pytest.mark.parametrize("value", [0, -1, np.inf, np.nan])
+def test_invalid_scale(reporting_returns, optimizer, name, value):
+    model = optimizer(**{name: value})
+    with pytest.raises(ValueError, match=name):
+        model.fit(reporting_returns)
+
+
+@pytest.mark.parametrize(
     "risk_measure, limits",
     [
         (RiskMeasure.VARIANCE, [0.03**2, 0.01**2]),
