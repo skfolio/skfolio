@@ -30,6 +30,7 @@ def test_frozen_factor_model_frontier_and_risk_budgeting():
     prior = FrozenEstimator(model)
 
     def constraint(w, optimizer):
+        assert optimizer.prior_estimator_ is prior
         assert optimizer.prior_estimator_.return_distribution_ is distribution
         return []
 
