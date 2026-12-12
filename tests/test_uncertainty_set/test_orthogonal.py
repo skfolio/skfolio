@@ -611,10 +611,20 @@ class TestMeanRiskIntegration:
 
         assert not np.allclose(baseline.weights_, robust.weights_, atol=1e-4)
 
-    def test_covariance_uncertainty_with_factor_model(self, factor_data_small):
+    @pytest.mark.parametrize(
+        "objective",
+        [
+            ObjectiveFunction.MINIMIZE_RISK,
+            ObjectiveFunction.MAXIMIZE_RETURN,
+            ObjectiveFunction.MAXIMIZE_RATIO,
+        ],
+    )
+    def test_covariance_uncertainty_with_factor_model(
+        self, factor_data_small, objective
+    ):
         X, factors = factor_data_small
         model = MeanRisk(
-            objective_function=ObjectiveFunction.MINIMIZE_RISK,
+            objective_function=objective,
             risk_measure=RiskMeasure.VARIANCE,
             prior_estimator=TimeSeriesFactorModel(),
             covariance_uncertainty_set_estimator=OrthogonalCovarianceUncertaintySet(
@@ -627,6 +637,13 @@ class TestMeanRiskIntegration:
         assert model.weights_.shape == (X.shape[1],)
         assert np.isfinite(model.weights_).all()
         np.testing.assert_almost_equal(np.sum(model.weights_), 1.0)
+
+        covariance = model.prior_estimator_.return_distribution_.covariance
+        compact = model.covariance_uncertainty_set_estimator_.uncertainty_set_
+        residual = _compact_inflation_residual(compact, model.weights_)
+        variance = model.weights_ @ covariance @ model.weights_
+        variance += compact.radius * (residual @ residual)
+        assert model.problem_values_["risk"] == pytest.approx(variance, rel=1e-10)
 
     def test_covariance_uncertainty_rejects_standard_deviation(self, factor_data_small):
         X, factors = factor_data_small
@@ -638,27 +655,6 @@ class TestMeanRiskIntegration:
 
         with pytest.raises(ValueError, match=r"risk_measure=RiskMeasure\.VARIANCE"):
             model.fit(X, factors=factors)
-
-    def test_maximize_ratio_with_compact_covariance_uncertainty(
-        self, factor_data_small
-    ):
-        X, factors = factor_data_small
-        model = MeanRisk(
-            objective_function=ObjectiveFunction.MAXIMIZE_RATIO,
-            risk_measure=RiskMeasure.VARIANCE,
-            prior_estimator=TimeSeriesFactorModel(),
-            covariance_uncertainty_set_estimator=OrthogonalCovarianceUncertaintySet(
-                radius=0.5
-            ),
-        )
-
-        model.fit(X, factors=factors)
-
-        assert model.weights_.shape == (X.shape[1],)
-        assert np.isfinite(model.weights_).all()
-        assert np.isfinite(model.problem_values_["risk"])
-        assert model.problem_values_["risk"] > 0
-        np.testing.assert_almost_equal(np.sum(model.weights_), 1.0)
 
     def test_zero_radius_matches_nominal_variance(self, factor_data_small):
         X, factors = factor_data_small
@@ -693,6 +689,9 @@ class TestMeanRiskIntegration:
         [
             pytest.param(
                 2.0, 0.5, False, RiskMeasure.VARIANCE, id="shared-variance-cone"
+            ),
+            pytest.param(
+                2.0, 0.5, True, RiskMeasure.VARIANCE, id="empty-basis-variance"
             ),
             pytest.param(
                 0.5,

@@ -564,10 +564,10 @@ class ConvexOptimization(BaseOptimization, ABC):
         Weights of the assets.
 
     problem_values_ : dict[str, float] | list[dict[str, float]] of size n_optimizations
-        Expression values reported after solving the CVXPY problem. For scenario-based
-        risk measures, `"risk"` is evaluated on the solved weights. For variance and
-        standard deviation, it reports the solver expression, which can be an upper
-        bound when risk is not minimized.
+        Expression values reported after solving the CVXPY problem.
+        `"risk"` is computed from the fitted model and the final weights.
+        For worst-case variance modeled as a semidefinite program, `"risk"`
+        is the solver's upper bound.
 
     prior_estimator_ : BasePrior
         Fitted `prior_estimator`.
@@ -1437,7 +1437,7 @@ class ConvexOptimization(BaseOptimization, ABC):
         w: cp.Variable,
         factor: skt.Factor,
         parameters_values: skt.ParametersValues | None = None,
-        expressions: dict[str, cp.Expression] | None = None,
+        reporting_expressions: dict[str, cp.Expression] | None = None,
         ratio_bounds: _RatioBounds | None = None,
     ) -> None:
         """Solve the CVXPY problem and store `weights_` and `problem_values_`.
@@ -1461,7 +1461,7 @@ class ConvexOptimization(BaseOptimization, ABC):
             index and must be nonempty with the same length. Scalar values are reused
             for every solve. None gives a single solve with the current parameters.
 
-        expressions : dict[str, cvxpy Expression] | None, optional
+        reporting_expressions : dict[str, cvxpy Expression] | None, optional
             CVXPY expressions in reporting units, evaluated after each solve and saved
             in `problem_values_`. The `"objective"` entry contains the solver objective
             divided by `_scale_objective`.
@@ -1495,8 +1495,8 @@ class ConvexOptimization(BaseOptimization, ABC):
         if parameters_values is None:
             parameters_values = []
 
-        expressions = {
-            **(expressions or {}),
+        reporting_expressions = {
+            **(reporting_expressions or {}),
             "objective": problem.objective.expr / self._scale_objective,
         }
 
@@ -1526,7 +1526,7 @@ class ConvexOptimization(BaseOptimization, ABC):
                 weights, self.problem_values_ = _solve(
                     w=w,
                     factor=factor,
-                    expressions=expressions,
+                    reporting_expressions=reporting_expressions,
                     problem=problem,
                     solver=self.solver,
                     solver_params=self._solver_params,
@@ -1547,7 +1547,7 @@ class ConvexOptimization(BaseOptimization, ABC):
                             weights, problem_values = _solve(
                                 w=w,
                                 factor=factor,
-                                expressions=expressions,
+                                reporting_expressions=reporting_expressions,
                                 problem=problem,
                                 solver=self.solver,
                                 solver_params=self._solver_params,
@@ -1641,14 +1641,17 @@ class ConvexOptimization(BaseOptimization, ABC):
         )
         return tracking_error
 
-    def _reported_risk_expression(
+    def _cvx_reported_risk(
         self,
         risk: cp.Expression,
         return_distribution: ReturnDistribution,
         w: cp.Expression,
         factor: skt.Factor,
+        covariance_uncertainty_set: (
+            UncertaintySet | CompactCovarianceUncertaintySet | None
+        ) = None,
     ) -> cp.Expression:
-        """Expression used to report risk after each solve.
+        """Risk of the final portfolio under the fitted model.
 
         Parameters
         ----------
@@ -1664,23 +1667,45 @@ class ConvexOptimization(BaseOptimization, ABC):
         factor : cvxpy Variable | cvxpy Constant
             Homogenization factor used to recover the final weights.
 
+        covariance_uncertainty_set : UncertaintySet | CompactCovarianceUncertaintySet, optional
+            Fitted uncertainty set for worst-case variance.
+
         Returns
         -------
         reported_risk : cvxpy Expression
-            Risk in portfolio units. Scenario measures use the final weights.
-            Variance and standard deviation use the solver expression, which can
-            be a slack upper bound when the objective only maximizes return.
+            Risk in portfolio units.
         """
         measure = self.risk_measure
 
-        if measure == RiskMeasure.VARIANCE:
+        if isinstance(covariance_uncertainty_set, UncertaintySet):
+            # Computing worst-case variance from the weights would require another SDP.
             return risk / factor / factor
 
-        if measure == RiskMeasure.STANDARD_DEVIATION:
-            return risk / factor
+        active_weights = self._cvx_active_weights(w, factor)
+        if measure in (RiskMeasure.VARIANCE, RiskMeasure.STANDARD_DEVIATION):
+            # When maximizing return, the solver can leave the volatility variable
+            # above the standard deviation of the portfolio.
+            terms = self._cvx_volatility_terms(return_distribution, active_weights)
+            if (
+                covariance_uncertainty_set is not None
+                and covariance_uncertainty_set.radius > 0
+            ):
+                # The solver can leave the projection coefficients unset. We compute
+                # the projection directly using the orthonormal factor basis.
+                basis = covariance_uncertainty_set.basis
+                residual = cp.multiply(
+                    covariance_uncertainty_set.metric_sqrt, active_weights
+                )
+                if basis.shape[1] > 0:
+                    residual -= basis @ (basis.T @ residual)
+                terms = (*terms, np.sqrt(covariance_uncertainty_set.radius) * residual)
 
-        weights = self._cvx_active_weights(w, factor) / factor
+            exposures = cp.hstack(terms) / factor
+            if measure == RiskMeasure.STANDARD_DEVIATION:
+                return cp.norm(exposures, 2)
+            return cp.sum_squares(exposures)
 
+        weights = active_weights / factor
         if measure == RiskMeasure.GINI_MEAN_DIFFERENCE:
             return _gmd_reported_risk(return_distribution.returns, weights)
 
@@ -1880,6 +1905,34 @@ class ConvexOptimization(BaseOptimization, ABC):
         )
         # We multiply the target weights by factor because w is already scaled.
         return w - target_weights * factor
+
+    @cache_method("_cvx_cache")
+    def _cvx_volatility_terms(
+        self, return_distribution: ReturnDistribution, w: cp.Expression, /
+    ) -> tuple[cp.Expression, ...]:
+        """Terms used to compute portfolio standard deviation.
+
+        Parameters
+        ----------
+        return_distribution : ReturnDistribution
+            Asset return distribution.
+
+        w : cvxpy Expression of shape (n_assets,)
+            Scaled asset weights, relative to `target_weights` when set.
+
+        Returns
+        -------
+        terms : tuple of cvxpy Expression
+            One vector `component.T @ w` for each matrix in the covariance square
+            root, followed by the elementwise product of `diagonal` and `w` if
+            present. The Euclidean norm of the concatenated vectors gives the
+            standard deviation for `w`.
+        """
+        covariance_sqrt = return_distribution.covariance_sqrt
+        terms = [component.T @ w for component in covariance_sqrt.components]
+        if covariance_sqrt.diagonal is not None:
+            terms.append(cp.multiply(covariance_sqrt.diagonal, w))
+        return tuple(terms)
 
     @cache_method("_cvx_cache")
     def _cvx_returns(
@@ -2170,14 +2223,7 @@ class ConvexOptimization(BaseOptimization, ABC):
         risk = cp.Variable(nonneg=True)
         # We use the configured scale for this shared cone.
         scale = self._scale_constraints
-        covariance_sqrt = return_distribution.covariance_sqrt
-
-        terms = [
-            component.T @ active_weights for component in covariance_sqrt.components
-        ]
-
-        if covariance_sqrt.diagonal is not None:
-            terms.append(cp.multiply(covariance_sqrt.diagonal, active_weights))
+        terms = self._cvx_volatility_terms(return_distribution, active_weights)
 
         if (
             covariance_uncertainty_set is not None
@@ -2186,7 +2232,7 @@ class ConvexOptimization(BaseOptimization, ABC):
             residual = _covariance_uncertainty_residual(
                 covariance_uncertainty_set, active_weights
             )
-            terms.append(np.sqrt(covariance_uncertainty_set.radius) * residual)
+            terms = (*terms, np.sqrt(covariance_uncertainty_set.radius) * residual)
 
         constraints = [cp.SOC(risk * scale, cp.hstack(terms) * scale)]
         return risk, constraints
@@ -2997,7 +3043,7 @@ def _solve_error_message(solver: str, status: str | None, params_string: str) ->
 def _solve(
     w: cp.Variable,
     factor: skt.Factor,
-    expressions: dict[str, cp.Expression],
+    reporting_expressions: dict[str, cp.Expression],
     problem: cp.Problem,
     solver: str,
     solver_params: dict,
@@ -3015,7 +3061,7 @@ def _solve(
         Scalar homogenization factor. Its solved value must be finite and greater
         than 1e-12.
 
-    expressions : dict[str, cvxpy Expression]
+    reporting_expressions : dict[str, cvxpy Expression]
         Named scalar expressions in reporting units, evaluated after solving.
 
     problem : cvxpy Problem
@@ -3124,16 +3170,15 @@ def _solve(
             f"upper bound {factor_bound:g}). "
             "Check the problem scaling or try another solver."
         )
+    problem_values = {}
     with np.errstate(over="ignore", invalid="ignore"):
-        problem_values = {
-            name: expression.value for name, expression in expressions.items()
-        }
-
-    for name, value in problem_values.items():
-        if not np.isfinite(value).all():
-            raise ConvexOptimizationError(
-                f"Optimization produced a non-finite '{name}' value."
-            )
+        for name, expression in reporting_expressions.items():
+            value = np.asarray(expression.value, dtype=float).item()
+            if not np.isfinite(value):
+                raise ConvexOptimizationError(
+                    f"Optimization produced a non-finite '{name}' value."
+                )
+            problem_values[name] = value
 
     weights = np.array(weights, dtype=float)
     if not problem.status == cp.OPTIMAL:
@@ -3154,7 +3199,7 @@ def _solve(
             "Try tighter solver tolerances or another mixed-integer solver.",
             stacklevel=2,
         )
-    return weights, problem_values  # ty: ignore[invalid-explicit-return]
+    return weights, problem_values
 
 
 def _covariance_uncertainty_residual(
