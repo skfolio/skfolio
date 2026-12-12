@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v1.16.1 (2026-12-12)
+
+### Bug Fixes
+
+- Reuse fitted estimators when computing the efficient frontier
+  ([#580](https://github.com/skfolio/skfolio/pull/580),
+  [`75d2a67`](https://github.com/skfolio/skfolio/commit/75d2a67a9fdd5dec277871ef23067f846e50e314))
+
+
 ## v1.16.0 (2026-12-11)
 
 ### Documentation
