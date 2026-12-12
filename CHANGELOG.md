@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v1.16.2 (2026-12-12)
+
+### Bug Fixes
+
+- **optimization**: Compute reported variance and standard deviation from portfolio weights
+  ([#581](https://github.com/skfolio/skfolio/pull/581),
+  [`4909f50`](https://github.com/skfolio/skfolio/commit/4909f50eb3ad4542730f57410a395ad990268e27))
+
+
 ## v1.16.1 (2026-12-12)
 
 ### Bug Fixes
