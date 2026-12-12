@@ -437,6 +437,10 @@ def _to_long_dataframe(
             values = field.decode()[:, asset_selector]
         columns[name] = values.ravel()
 
+    if "estimation_mask" in columns:
+        raise ValueError(
+            "Field 'estimation_mask' conflicts with the generated mask column."
+        )
     active_mask = panel.active_mask[:, asset_selector]
     estimation_mask = panel.estimation_mask[:, asset_selector]
     columns["estimation_mask"] = estimation_mask.ravel()
@@ -454,6 +458,7 @@ def _to_wide_dataframe(
 ) -> pd.DataFrame:
     """Convert fields and masks to wide format with `(field, asset)` columns."""
     frames = []
+    mask_names = ("active_mask", "estimation_mask")
     for name in field_names:
         field = panel.get_field(name)
         if isinstance(field, Field3D):
@@ -463,6 +468,10 @@ def _to_wide_dataframe(
                 stacklevel=3,
             )
             continue
+        if len(selected_assets) and name in mask_names:
+            raise ValueError(
+                f"Field '{name}' conflicts with the generated mask columns."
+            )
         values = field.values[:, asset_selector]
         if decode_categoricals and isinstance(field, FieldCategorical):
             values = field.decode()[:, asset_selector]
@@ -470,7 +479,7 @@ def _to_wide_dataframe(
         frame.columns = pd.MultiIndex.from_product([[name], selected_assets])
         frames.append(frame)
 
-    for mask_name in ("active_mask", "estimation_mask"):
+    for mask_name in mask_names:
         values = getattr(panel, mask_name)[:, asset_selector]
         frame = pd.DataFrame(values, columns=selected_assets)
         frame.columns = pd.MultiIndex.from_product([[mask_name], selected_assets])
