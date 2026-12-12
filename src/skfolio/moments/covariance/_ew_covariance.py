@@ -122,8 +122,10 @@ class EWCovariance(BaseCovariance):
     assume_centered : bool, default=True
         If True (default), the EWMA update uses raw returns without demeaning. This
         is the standard convention for EWMA covariance estimation in finance.
-        If False, returns are demeaned using an EWMA mean estimate before computing
-        the covariance update, and `location_` tracks the EWMA mean.
+        If False, the covariance update uses the one-step prediction error
+        :math:`r_t - \mu_{t-1}`, where :math:`\mu_{t-1}` is the EWMA mean before
+        observing :math:`r_t`. The first valid return uses a prior mean of zero.
+        After the update, `location_` holds the mean including the new return.
 
     min_observations : int, optional
         Minimum number of valid observations per asset before its covariance entries
