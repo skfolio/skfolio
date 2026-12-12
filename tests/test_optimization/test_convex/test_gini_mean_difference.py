@@ -475,3 +475,46 @@ def test_constant_scenarios_have_zero_gmd():
     ).fit(_make_returns())
     np.testing.assert_allclose(model.weights_.sum(), 1.0, atol=1e-8)
     assert model.problem_values_["risk"] == pytest.approx(0.0, abs=1e-12)
+
+
+class _WeightedScenarioPrior(EmpiricalPrior):
+    """Prior returning the empirical scenarios with given sample weights."""
+
+    def __init__(self, sample_weight=None):
+        super().__init__()
+        self.sample_weight = sample_weight
+
+    def fit(self, X, y=None, **fit_params):
+        super().fit(X, y, **fit_params)
+        distribution = self.return_distribution_
+        self.return_distribution_ = ReturnDistribution(
+            mu=distribution.mu,
+            covariance=distribution.covariance,
+            returns=distribution.returns,
+            sample_weight=self.sample_weight,
+        )
+        return self
+
+
+@pytest.mark.parametrize("estimator", [MeanRisk, RiskBudgeting])
+def test_gmd_rejects_non_uniform_sample_weights(estimator):
+    returns = _make_returns()
+    sample_weight = np.linspace(1, 2, len(returns))
+    sample_weight /= sample_weight.sum()
+    model = estimator(
+        risk_measure=RiskMeasure.GINI_MEAN_DIFFERENCE,
+        prior_estimator=_WeightedScenarioPrior(sample_weight),
+    )
+    with pytest.raises(ValueError, match="non-uniform sample weights"):
+        model.fit(returns)
+
+
+def test_gmd_accepts_uniform_sample_weights():
+    returns = _make_returns()
+    sample_weight = np.full(len(returns), 1 / len(returns))
+    weighted = MeanRisk(
+        risk_measure=RiskMeasure.GINI_MEAN_DIFFERENCE,
+        prior_estimator=_WeightedScenarioPrior(sample_weight),
+    ).fit(returns)
+    unweighted = MeanRisk(risk_measure=RiskMeasure.GINI_MEAN_DIFFERENCE).fit(returns)
+    np.testing.assert_allclose(weighted.weights_, unweighted.weights_, atol=1e-6)

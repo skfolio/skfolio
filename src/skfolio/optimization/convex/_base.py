@@ -2856,15 +2856,30 @@ class ConvexOptimization(BaseOptimization, ABC):
         Raises
         ------
         ValueError
-            If the return distribution contains fewer than two observations.
+            If the return distribution contains fewer than two observations, or has
+            non-uniform sample weights.
 
         Notes
         -----
+        The sorting network assumes equally weighted observations. Non-uniform sample
+        weights, such as the posterior probabilities of
+        :class:`~skfolio.prior.EntropyPooling`, are rejected rather than ignored.
+
         Asset returns are centered and scaled to improve numerical conditioning.
         The risk expression restores the original return units. When GMD is only
         upper bounded, the expression can exceed the empirical GMD of the final
         weights. Use `_gmd_reported_risk` to report that empirical value.
         """
+        sample_weight = return_distribution.sample_weight
+        if sample_weight is not None and not np.allclose(
+            sample_weight, sample_weight[0], rtol=1e-9, atol=0
+        ):
+            raise ValueError(
+                "The Gini mean difference risk measure does not support non-uniform "
+                "sample weights in convex optimization. The prior returned sample "
+                "weights (for example from EntropyPooling or OpinionPooling) that "
+                "would otherwise be ignored."
+            )
         active_weights = self._cvx_active_weights(w, factor)
         returns = return_distribution.returns
         n_observations = returns.shape[0]

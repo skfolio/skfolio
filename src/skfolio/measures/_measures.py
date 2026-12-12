@@ -1139,8 +1139,10 @@ def owa_gmd_weights(n_observations: int) -> FloatArray:
     )
 
 
-def gini_mean_difference(returns: ArrayLike) -> float | FloatArray:
-    """Compute the Gini mean difference (GMD).
+def gini_mean_difference(
+    returns: ArrayLike, sample_weight: FloatArray | None = None
+) -> float | FloatArray:
+    r"""Compute the Gini mean difference (GMD).
 
     The GMD is the expected absolute difference between two realisations.
     The GMD is a superior measure of variability  for non-normal distribution than the
@@ -1153,14 +1155,32 @@ def gini_mean_difference(returns: ArrayLike) -> float | FloatArray:
     returns : ndarray of shape (n_observations,) or (n_observations, n_assets)
         Array of return values.
 
+    sample_weight : ndarray of shape (n_observations,), optional
+        Sample weights for each observation. If None, equal weights are assumed.
+
     Returns
     -------
     value : float or ndarray of shape (n_assets,)
         Gini mean difference.
         If `returns` is a 1D-array, the result is a float.
         If `returns` is a 2D-array, the result is a ndarray of shape (n_assets,).
+
+    Notes
+    -----
+    With weights :math:`w_i` summing to one, the GMD is
+
+    .. math::
+
+        \frac{\sum_i \sum_j w_i w_j |r_i - r_j|}{1 - \sum_i w_i^2},
+
+    which reduces to the mean absolute difference over distinct pairs for equal
+    weights. Zero-weight and NaN observations are excluded, and the remaining
+    weights are rescaled to sum to one. The result is NaN when fewer than two
+    observations have a positive weight.
     """
     returns = np.asarray(returns, dtype=float)
+    if sample_weight is not None:
+        return _weighted_gini_mean_difference(returns, sample_weight=sample_weight)
 
     # No NaNs
     if not np.isnan(returns).any():
@@ -1187,6 +1207,49 @@ def gini_mean_difference(returns: ArrayLike) -> float | FloatArray:
         w = owa_gmd_weights(v.size)
         out[j] = w @ np.sort(v)
     return out
+
+
+def _weighted_gini_mean_difference(
+    returns: FloatArray, *, sample_weight: FloatArray
+) -> float | FloatArray:
+    """Compute the weighted Gini mean difference, excluding NaN returns.
+
+    Parameters
+    ----------
+    returns : ndarray of shape (n_observations,) or (n_observations, n_assets)
+        Return values, possibly containing NaNs.
+
+    sample_weight : ndarray of shape (n_observations,)
+        Non-negative observation weights.
+
+    Returns
+    -------
+    value : float or ndarray of shape (n_assets,)
+        Weighted Gini mean difference. Empty inputs and columns with fewer than two
+        positive weights produce NaN.
+    """
+    sample_weight = _validate_sample_weight(
+        sample_weight, n_observations=returns.shape[0]
+    )
+    returns, sample_weight = _prepare_weighted_returns(
+        returns, sample_weight=sample_weight
+    )
+    if len(returns) == 0:
+        return np.full(returns.shape[1:], np.nan)[()]
+    order = np.argsort(returns, axis=0)
+    sorted_returns = np.take_along_axis(returns, order, axis=0)
+    if sample_weight.ndim == 1 and returns.ndim == 2:
+        sample_weight = np.broadcast_to(sample_weight[:, None], returns.shape)
+    sorted_weights = np.take_along_axis(sample_weight, order, axis=0)
+    # sum_ij w_i w_j |r_i - r_j| = 2 sum_k w_(k) r_(k) (C_(k-1) + C_(k) - 1), with
+    # C the cumulative weights in ascending order of returns.
+    cumulative = np.cumsum(sorted_weights, axis=0)
+    pair_sum = 2 * np.sum(
+        sorted_weights * sorted_returns * (2 * cumulative - sorted_weights - 1), axis=0
+    )
+    correction = 1 - np.sum(sorted_weights**2, axis=0)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.where(correction > 0, pair_sum / correction, np.nan)[()]
 
 
 def effective_number_assets(weights: FloatArray) -> float:

@@ -33,6 +33,7 @@ WEIGHTED_RETURN_MEASURES = [
     skm.cvar,
     skm.entropic_risk_measure,
     skm.evar,
+    skm.gini_mean_difference,
 ]
 
 
@@ -1447,6 +1448,48 @@ def test_gini_mean_difference_2d_handles_nan_columns_independently():
         ],
     )
     assert np.isnan(result[1])
+
+
+def _pairwise_weighted_gmd(values, weights):
+    weights = weights / weights.sum()
+    differences = np.abs(values[:, None] - values[None, :])
+    return weights @ differences @ weights / (1 - weights @ weights)
+
+
+def test_gini_mean_difference_sample_weight_matches_pairwise_definition():
+    rng = np.random.default_rng(0)
+    returns = np.round(rng.normal(size=(30, 3)), 1)  # rounding creates ties
+    sample_weight = rng.random(30)
+    sample_weight /= sample_weight.sum()
+
+    np.testing.assert_allclose(
+        skm.gini_mean_difference(returns, sample_weight=sample_weight),
+        [_pairwise_weighted_gmd(col, sample_weight) for col in returns.T],
+        rtol=1e-12,
+    )
+
+
+def test_gini_mean_difference_uniform_sample_weight_matches_unweighted():
+    returns = prices_to_returns(load_sp500_dataset()).to_numpy()
+    sample_weight = np.full(len(returns), 1 / len(returns))
+    np.testing.assert_allclose(
+        skm.gini_mean_difference(returns, sample_weight=sample_weight),
+        skm.gini_mean_difference(returns),
+        rtol=1e-10,
+    )
+
+
+def test_gini_mean_difference_sample_weight_excludes_zero_weights_and_nans():
+    returns = np.array([0.01, -0.02, np.nan, 0.03, -0.5])
+    sample_weight = np.array([0.2, 0.3, 0.1, 0.4, 0.0])
+    kept = np.array([0, 1, 3])
+    assert skm.gini_mean_difference(
+        returns, sample_weight=sample_weight
+    ) == pytest.approx(_pairwise_weighted_gmd(returns[kept], sample_weight[kept]))
+    # A single observation with a positive weight has no pair.
+    assert np.isnan(
+        skm.gini_mean_difference(returns, sample_weight=np.array([0, 0, 0, 1.0, 0]))
+    )
 
 
 @pytest.mark.parametrize(
