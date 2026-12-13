@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v1.17.0 (2026-12-13)
+
+### Features
+
+- **optimization**: Speed up DistributionallyRobustCVaR and add costs, fees and regularization
+  ([#587](https://github.com/skfolio/skfolio/pull/587),
+  [`9ff8a6a`](https://github.com/skfolio/skfolio/commit/9ff8a6ad820c84e7ef37a0abb7a0715916099eaa))
+
+
 ## v1.16.3 (2026-12-13)
 
 ### Performance Improvements
