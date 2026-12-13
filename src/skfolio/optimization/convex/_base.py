@@ -828,6 +828,16 @@ class ConvexOptimization(BaseOptimization, ABC):
         if self.scale_constraints is not None:
             _validate_positive_real(self.scale_constraints, "scale_constraints")
 
+        # We check rates before filtering out liquidated assets and before the L1
+        # norm turns negative rates on investable assets into positive costs.
+        transaction_costs = self.transaction_costs
+        if isinstance(transaction_costs, dict):
+            transaction_costs = list(transaction_costs.values())
+        if transaction_costs is not None:
+            transaction_costs = np.asarray(transaction_costs)
+            if not np.all(np.isfinite(transaction_costs) & (transaction_costs >= 0)):
+                raise ValueError("transaction_costs must be finite and non-negative.")
+
         if self.min_acceptable_return is not None:
             min_acceptable_return = self.min_acceptable_return
             if (
@@ -1847,9 +1857,6 @@ class ConvexOptimization(BaseOptimization, ABC):
         if np.all(transaction_costs == 0):
             cost = cp.Constant(0)
         else:
-            # The L1 norm would turn negative rates into positive costs.
-            if np.any(transaction_costs < 0):
-                raise ValueError("transaction_costs must be non-negative.")
             previous_weights = self._clean_previous_weights(n_assets=n_assets)
             if np.isscalar(transaction_costs):
                 cost = transaction_costs * cp.norm(previous_weights * factor - w, 1)

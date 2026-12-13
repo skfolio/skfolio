@@ -45,7 +45,8 @@ class DistributionallyRobustCVaR(ConvexOptimization):
 
     wasserstein_ball_radius : float, default=0.02
         Maximum Wasserstein distance from the fitted distribution of asset returns.
-        A larger radius allows for more uncertainty about this distribution.
+        The radius must be non-negative. A larger radius allows for more uncertainty
+        about this distribution.
 
     prior_estimator : BasePrior, optional
         :ref:`Prior estimator <prior>`.
@@ -213,27 +214,6 @@ class DistributionallyRobustCVaR(ConvexOptimization):
         ...     vols = np.sqrt(np.diag(covariance))
         ...     return cp.multiply(vols, w) <= 0.002
         >>> model = DistributionallyRobustCVaR(add_constraints=position_risk_cap)
-
-    overwrite_expected_return : Callable[[cp.Variable], cp.Expression], optional
-        Overwrite the expected return :math:`\mu \cdot w` with a custom CVXPY
-        expression. It must be a function taking the CVXPY weight variable `w` as
-        its first positional argument and, optionally, the estimator instance as
-        its second. It must return a concave CVXPY expression, evaluated when
-        `fit` is called. The custom expression replaces the expected return in the
-        objective function and in the constraints where the expected return is
-        used.
-
-        For example, to adjust the expected return for volatility drag,
-        approximating the portfolio geometric mean return:
-
-        >>> import cvxpy as cp
-        >>> from skfolio.optimization import DistributionallyRobustCVaR
-        >>> def geometric_expected_return(w, model):
-        ...     dist = model.prior_estimator_.return_distribution_
-        ...     return dist.mu @ w - 0.5 * cp.quad_form(w, dist.covariance)
-        >>> model = DistributionallyRobustCVaR(
-        ...     overwrite_expected_return=geometric_expected_return
-        ... )
 
     solver : str, default="CLARABEL"
         The solver to use. The default is "CLARABEL" which is written in Rust and has
@@ -487,7 +467,6 @@ class DistributionallyRobustCVaR(ConvexOptimization):
         save_problem: bool = False,
         add_objective: skt.ExpressionFunction | None = None,
         add_constraints: skt.ConstraintFunction | None = None,
-        overwrite_expected_return: skt.ExpressionFunction | None = None,
         portfolio_params: dict | None = None,
         fallback: skt.Fallback = None,
         previous_weights: skt.MultiInput | None = None,
@@ -520,7 +499,6 @@ class DistributionallyRobustCVaR(ConvexOptimization):
             save_problem=save_problem,
             add_objective=add_objective,
             add_constraints=add_constraints,
-            overwrite_expected_return=overwrite_expected_return,
             portfolio_params=portfolio_params,
             fallback=fallback,
             previous_weights=previous_weights,
@@ -567,9 +545,6 @@ class DistributionallyRobustCVaR(ConvexOptimization):
         )
 
         self._validate_params()
-        _validate_non_negative_real(self.risk_aversion, "risk_aversion")
-        if not 0 <= self.cvar_beta < 1:
-            raise ValueError("cvar_beta must be in [0, 1).")
 
         self.prior_estimator_ = check_estimator(
             self.prior_estimator,
@@ -627,7 +602,10 @@ class DistributionallyRobustCVaR(ConvexOptimization):
         excess = cp.Variable(n_observations)
 
         constraints, _ = self._get_weight_constraints(
-            n_assets=n_assets, w=w, factor=factor
+            n_assets=n_assets,
+            w=w,
+            factor=factor,
+            return_distribution=return_distribution,
         )
 
         # For a loss slope a and multiplier lambda, the infinity norm constraint in
@@ -704,3 +682,16 @@ class DistributionallyRobustCVaR(ConvexOptimization):
         self._solve_problem(problem=problem, w=w, factor=factor)
 
         return self
+
+    def _validate_params(self) -> None:
+        """Validate the input parameters."""
+        super()._validate_params()
+        _validate_non_negative_real(self.risk_aversion, "risk_aversion")
+        _validate_non_negative_real(self.cvar_beta, "cvar_beta")
+        if self.cvar_beta >= 1:
+            raise ValueError("cvar_beta must be less than 1.")
+
+        radius = self.wasserstein_ball_radius
+        if isinstance(radius, np.ndarray) and radius.ndim == 0:
+            radius = radius.item()
+        _validate_non_negative_real(radius, "wasserstein_ball_radius")

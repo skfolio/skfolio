@@ -12,10 +12,7 @@ from skfolio.optimization.convex import (
     MeanRisk,
     ObjectiveFunction,
 )
-from skfolio.prior import (
-    EmpiricalPrior,
-    EntropyPooling,
-)
+from skfolio.prior import EmpiricalPrior, EntropyPooling, TimeSeriesFactorModel
 
 
 def test_distributionally_robust_cvar(X_small):
@@ -52,13 +49,53 @@ def test_distributionally_robust_cvar(X_small):
         ("cvar_beta", -0.1),
         ("cvar_beta", 1),
         ("cvar_beta", np.nan),
+        ("cvar_beta", False),
+        ("cvar_beta", "0.95"),
+        ("wasserstein_ball_radius", -0.01),
+        ("wasserstein_ball_radius", np.nan),
+        ("wasserstein_ball_radius", np.inf),
         ("transaction_costs", -0.01),
+        ("transaction_costs", np.nan),
         ("transaction_costs", {"PG": -0.01}),
     ],
 )
 def test_invalid_parameters(X_small, name, value):
     with pytest.raises(ValueError, match=name):
         DistributionallyRobustCVaR(**{name: value}).fit(X_small)
+
+
+@pytest.mark.parametrize(
+    "previous_weights, costs",
+    [({"EXIT": 1.0}, {"EXIT": -0.01}), ({"C": 1.0}, [0, 0, np.inf, 0])],
+)
+def test_invalid_liquidation_costs(
+    previous_weights, costs, nan_investable_test_data, fixed_return_distribution_prior
+):
+    X, mu, covariance, _ = nan_investable_test_data
+    model = DistributionallyRobustCVaR(
+        prior_estimator=fixed_return_distribution_prior(mu, covariance),
+        previous_weights=previous_weights,
+        transaction_costs=costs,
+    )
+    with pytest.raises(ValueError, match="transaction_costs"):
+        model.fit(X)
+
+
+def test_factor_and_factor_family_constraints(X_small, factors):
+    model = DistributionallyRobustCVaR(
+        prior_estimator=TimeSeriesFactorModel(
+            factor_families=["style", "quality", "style", "defensive", "style"]
+        ),
+        linear_constraints=["MTUM == 0", "style == 0"],
+    )
+    model.fit(X_small, factors=factors.loc[X_small.index])
+
+    factor_model = model.prior_estimator_.return_distribution_.factor_model
+    exposures = model.weights_ @ factor_model.loading_matrix
+    np.testing.assert_almost_equal(exposures[factor_model.factor_names == "MTUM"], [0])
+    np.testing.assert_almost_equal(
+        exposures[factor_model.factor_families == "style"].sum(), 0
+    )
 
 
 def test_zero_radius_with_costs_and_regularization(X_small):

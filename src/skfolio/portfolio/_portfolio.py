@@ -603,6 +603,8 @@ class Portfolio(BasePortfolio):
         if previous_weights is None:
             previous_weights = np.zeros(n_assets)
         elif np.isscalar(previous_weights):
+            if not np.isfinite(previous_weights):
+                raise ValueError("previous_weights must be finite.")
             previous_weights = np.full(n_assets, previous_weights, dtype=float)
         else:
             previous_weights = input_to_array(

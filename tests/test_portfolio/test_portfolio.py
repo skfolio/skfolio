@@ -1961,6 +1961,18 @@ class TestPortfolioValidation:
         ):
             Portfolio(X=X, weights=weights, foo=1)
 
+    def test_scalar_previous_weights(self, X, weights):
+        portfolio = Portfolio(X=X, weights=weights, previous_weights=0.05)
+        np.testing.assert_array_equal(
+            portfolio.previous_weights, np.full(len(weights), 0.05)
+        )
+        assert portfolio.turnover == pytest.approx(np.abs(weights - 0.05).sum())
+
+    @pytest.mark.parametrize("value", [np.nan, np.inf])
+    def test_non_finite_scalar_previous_weights(self, X, weights, value):
+        with pytest.raises(ValueError, match="previous_weights must be finite"):
+            Portfolio(X=X, weights=weights, previous_weights=value)
+
     def test_management_fees_from_dict(self, X, weights):
         portfolio = Portfolio(X=X, weights=weights, management_fees={"AAPL": 0.001})
         expected = np.zeros(X.shape[1])
