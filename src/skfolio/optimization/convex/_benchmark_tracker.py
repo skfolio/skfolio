@@ -150,11 +150,11 @@ class BenchmarkTracker(MeanRisk):
         See :class:`~skfolio.optimization.MeanRisk` for details.
 
     scale_objective : float, optional
-        Scale each objective element by this value.
+        Positive scaling factor for the objective.
         See :class:`~skfolio.optimization.MeanRisk` for details.
 
     scale_constraints : float, optional
-        Scale each constraint element by this value.
+        Positive scaling factor for the constraints.
         See :class:`~skfolio.optimization.MeanRisk` for details.
 
     save_problem : bool, default=False

@@ -519,13 +519,13 @@ class ConvexOptimization(BaseOptimization, ABC):
         https://www.cvxpy.org/tutorial/solvers
 
     scale_objective : float, optional
-        Scale each objective element by this value.
-        It can be used to increase the optimization accuracies in specific cases.
+        Positive scaling factor for the objective.
+        It can be used to improve optimization accuracy in specific cases.
         The default (`None`) is set depending on the problem.
 
     scale_constraints : float, optional
-        Scale each constraint element by this value.
-        It can be used to increase the optimization accuracies in specific cases.
+        Positive scaling factor for the constraints.
+        It can be used to improve optimization accuracy in specific cases.
         The default (`None`) is set depending on the problem.
 
     save_problem : bool, default=False
@@ -822,6 +822,12 @@ class ConvexOptimization(BaseOptimization, ABC):
         if not isinstance(self.risk_measure, RiskMeasure):
             raise TypeError("risk_measure must be of type `RiskMeasure`")
 
+        if self.scale_objective is not None:
+            _validate_positive_real(self.scale_objective, "scale_objective")
+
+        if self.scale_constraints is not None:
+            _validate_positive_real(self.scale_constraints, "scale_constraints")
+
         if self.min_acceptable_return is not None:
             min_acceptable_return = self.min_acceptable_return
             if (
@@ -996,6 +1002,7 @@ class ConvexOptimization(BaseOptimization, ABC):
 
         Weight bounds must already be aligned with the investable assets.
         """
+        scale = self._scale_constraints
         constraints = []
         if min_weights is not None:
             if not allow_negative_weights and np.any(min_weights < 0):
@@ -1004,14 +1011,12 @@ class ConvexOptimization(BaseOptimization, ABC):
                     f"constraint otherwise the problem becomes non-convex."
                 )
             constraints.append(
-                w * self._scale_constraints
-                >= min_weights * factor * self._scale_constraints
+                _scaled(w, scale) >= _scaled(min_weights * factor, scale)
             )
 
         if max_weights is not None:
             constraints.append(
-                w * self._scale_constraints
-                <= max_weights * factor * self._scale_constraints
+                _scaled(w, scale) <= _scaled(max_weights * factor, scale)
             )
 
         if self.max_long is not None:
@@ -1019,8 +1024,7 @@ class ConvexOptimization(BaseOptimization, ABC):
             if max_long <= 0:
                 raise ValueError("`max_long` must be strictly positive")
             constraints.append(
-                cp.sum(cp.pos(w)) * self._scale_constraints
-                <= max_long * factor * self._scale_constraints
+                _scaled(cp.sum(cp.pos(w)), scale) <= _scaled(max_long * factor, scale)
             )
 
         if self.max_short is not None:
@@ -1028,8 +1032,7 @@ class ConvexOptimization(BaseOptimization, ABC):
             if max_short <= 0:
                 raise ValueError("`max_short` must be strictly positive")
             constraints.append(
-                cp.sum(cp.neg(w)) * self._scale_constraints
-                <= max_short * factor * self._scale_constraints
+                _scaled(cp.sum(cp.neg(w)), scale) <= _scaled(max_short * factor, scale)
             )
 
         return constraints
@@ -1038,17 +1041,18 @@ class ConvexOptimization(BaseOptimization, ABC):
         self, w: cp.Variable, factor: skt.Factor
     ) -> list[cpc.Constraint]:
         """Constrain the sum of weights using the configured budget or limits."""
+        scale = self._scale_constraints
         constraints = []
         if self.min_budget is not None:
             constraints.append(
-                cp.sum(w) * self._scale_constraints
-                >= float(self.min_budget) * factor * self._scale_constraints
+                _scaled(cp.sum(w), scale)
+                >= _scaled(float(self.min_budget) * factor, scale)
             )
 
         if self.max_budget is not None:
             constraints.append(
-                cp.sum(w) * self._scale_constraints
-                <= float(self.max_budget) * factor * self._scale_constraints
+                _scaled(cp.sum(w), scale)
+                <= _scaled(float(self.max_budget) * factor, scale)
             )
 
         if self.budget is not None:
@@ -1061,8 +1065,7 @@ class ConvexOptimization(BaseOptimization, ABC):
                     "`min_budget`and `budget` cannot be provided at the same time"
                 )
             constraints.append(
-                cp.sum(w) * self._scale_constraints
-                == float(self.budget) * factor * self._scale_constraints
+                _scaled(cp.sum(w), scale) == _scaled(float(self.budget) * factor, scale)
             )
 
         return constraints
@@ -1935,6 +1938,31 @@ class ConvexOptimization(BaseOptimization, ABC):
         return tuple(terms)
 
     @cache_method("_cvx_cache")
+    def _cvx_volatility_cone(
+        self, terms: tuple[cp.Expression, ...], /
+    ) -> tuple[cp.Variable, cp.SOC]:
+        """Second-order cone shared by variance and standard deviation.
+
+        Parameters
+        ----------
+        terms : tuple of cvxpy Expression
+            Volatility terms, including the covariance uncertainty penalty if used.
+
+        Returns
+        -------
+        risk : cvxpy Variable
+            Upper bound on standard deviation.
+
+        constraint : cvxpy SOC
+            Second-order cone enforcing the bound.
+        """
+        # Declaring the variable nonnegative simplifies CVXPY's DCP analysis.
+        risk = cp.Variable(nonneg=True)
+        scale = self._scale_constraints
+        constraint = cp.SOC(_scaled(risk, scale), _scaled(cp.hstack(terms), scale))
+        return risk, constraint
+
+    @cache_method("_cvx_cache")
     def _cvx_returns(
         self, return_distribution: ReturnDistribution, w: cp.Expression, /
     ) -> cp.Expression:
@@ -2051,6 +2079,30 @@ class ConvexOptimization(BaseOptimization, ABC):
         return deviations
 
     @cache_method("_cvx_cache")
+    def _cvx_shortfalls(
+        self, deviations: cp.Expression, /
+    ) -> tuple[cp.Variable, cpc.Constraint]:
+        """Portfolio return shortfalls by observation.
+
+        Parameters
+        ----------
+        deviations : cvxpy Expression of shape (n_observations,)
+            Portfolio returns minus the minimum acceptable return.
+
+        Returns
+        -------
+        shortfalls : cvxpy Variable of shape (n_observations,)
+            Nonnegative upper bounds on the shortfalls.
+
+        constraint : cvxpy Constraint
+            Each shortfall must be at least the negative of the deviation.
+        """
+        shortfalls = cp.Variable(deviations.shape, nonneg=True)
+        scale = self._scale_constraints
+        constraint = _scaled(deviations, scale) >= _scaled(-shortfalls, scale)
+        return shortfalls, constraint
+
+    @cache_method("_cvx_cache")
     def _cvx_drawdown(
         self,
         return_distribution: ReturnDistribution,
@@ -2128,18 +2180,16 @@ class ConvexOptimization(BaseOptimization, ABC):
         """
         n_observations = return_distribution.returns.shape[0]
         deviations = self._cvx_return_deviations(return_distribution, w, factor)
-        v = cp.Variable(n_observations, nonneg=True)
+        shortfalls, constraint = self._cvx_shortfalls(deviations)
 
         # For each deviation d, abs(d) = 2 * max(-d, 0) + d.
-        absolute_deviations = 2 * v + deviations
+        absolute_deviations = 2 * shortfalls + deviations
         if return_distribution.sample_weight is None:
             risk = cp.sum(absolute_deviations) / n_observations
         else:
             risk = return_distribution.sample_weight @ absolute_deviations
 
-        constraints = [
-            deviations * self._scale_constraints >= -v * self._scale_constraints
-        ]
+        constraints = [constraint]
         return risk, constraints
 
     def _first_lower_partial_moment_risk(
@@ -2172,16 +2222,14 @@ class ConvexOptimization(BaseOptimization, ABC):
         """
         n_observations = return_distribution.returns.shape[0]
         deviations = self._cvx_return_deviations(return_distribution, w, factor)
-        v = cp.Variable(n_observations, nonneg=True)
+        shortfalls, constraint = self._cvx_shortfalls(deviations)
 
         if return_distribution.sample_weight is None:
-            risk = cp.sum(v) / n_observations
+            risk = cp.sum(shortfalls) / n_observations
         else:
-            risk = return_distribution.sample_weight @ v
+            risk = return_distribution.sample_weight @ shortfalls
 
-        constraints = [
-            deviations * self._scale_constraints >= -v * self._scale_constraints
-        ]
+        constraints = [constraint]
         return risk, constraints
 
     def _standard_deviation_risk(
@@ -2218,11 +2266,6 @@ class ConvexOptimization(BaseOptimization, ABC):
             Second-order cone enforcing the bound.
         """
         active_weights = self._cvx_active_weights(w, factor)
-        # Setting nonneg=True instead of adding a separate constraint simplifies
-        # DCP analysis.
-        risk = cp.Variable(nonneg=True)
-        # We use the configured scale for this shared cone.
-        scale = self._scale_constraints
         terms = self._cvx_volatility_terms(return_distribution, active_weights)
 
         if (
@@ -2234,7 +2277,8 @@ class ConvexOptimization(BaseOptimization, ABC):
             )
             terms = (*terms, np.sqrt(covariance_uncertainty_set.radius) * residual)
 
-        constraints = [cp.SOC(risk * scale, cp.hstack(terms) * scale)]
+        risk, constraint = self._cvx_volatility_cone(terms)
+        constraints = [constraint]
         return risk, constraints
 
     def _variance_risk(
@@ -2409,6 +2453,8 @@ class ConvexOptimization(BaseOptimization, ABC):
 
         n_observations = return_distribution.returns.shape[0]
         deviations = self._cvx_return_deviations(return_distribution, w, factor)
+        # We keep a separate variable for the quadratic form because sharing it
+        # with semi-deviation can slow down SCIP when sample weights are used.
         v = cp.Variable(n_observations, nonneg=True)
 
         if sample_weight is None:
@@ -2451,10 +2497,10 @@ class ConvexOptimization(BaseOptimization, ABC):
         """
         n_observations = return_distribution.returns.shape[0]
         deviations = self._cvx_return_deviations(return_distribution, w, factor)
-        v = cp.Variable(n_observations, nonneg=True)
+        shortfalls, constraint = self._cvx_shortfalls(deviations)
 
         if return_distribution.sample_weight is None:
-            risk = cp.norm(v, 2) / np.sqrt(n_observations - 1)
+            risk = cp.norm(shortfalls, 2) / np.sqrt(n_observations - 1)
         else:
             sample_weight = return_distribution.sample_weight
             correction = _weighted_variance_correction(sample_weight)
@@ -2463,11 +2509,9 @@ class ConvexOptimization(BaseOptimization, ABC):
             )
             # Scaling the weights keeps a small correction out of the solver objective.
             weights = np.sqrt(sample_weight) / np.sqrt(correction)
-            risk = cp.norm(cp.multiply(weights, v), 2)
+            risk = cp.norm(cp.multiply(weights, shortfalls), 2)
 
-        constraints = [
-            deviations * self._scale_constraints >= -v * self._scale_constraints
-        ]
+        constraints = [constraint]
         return risk, constraints
 
     def _worst_realization_risk(
@@ -3200,6 +3244,25 @@ def _solve(
             stacklevel=2,
         )
     return weights, problem_values
+
+
+def _scaled(expression: cp.Expression, scale: cp.Constant) -> cp.Expression:
+    """Scale a CVXPY expression.
+
+    Parameters
+    ----------
+    expression : cvxpy Expression
+        Expression used in the objective or a constraint.
+
+    scale : cvxpy Constant
+        Positive scaling factor for the objective or constraints.
+
+    Returns
+    -------
+    scaled_expression : cvxpy Expression
+        The original expression if the scale is one, otherwise `expression * scale`.
+    """
+    return expression if scale.value == 1 else expression * scale
 
 
 def _covariance_uncertainty_residual(

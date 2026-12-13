@@ -34,6 +34,7 @@ from skfolio.optimization.convex._base import (
     ObjectiveFunction,
     _RatioBounds,
     _get_n_optimizations,
+    _scaled,
 )
 from skfolio.prior import BasePrior, EmpiricalPrior, ReturnDistribution
 from skfolio.typing import ArrayLike, FloatArray
@@ -45,6 +46,7 @@ from skfolio.uncertainty_set import (
 from skfolio.utils.tools import (
     _call_estimator,
     _filter_supported_params,
+    _validate_non_negative_real,
     check_estimator,
 )
 
@@ -176,9 +178,8 @@ class MeanRisk(ConvexOptimization):
         The default is `RiskMeasure.VARIANCE`.
 
     risk_aversion : float, default=1.0
-        Risk aversion factor :math:`\lambda` of the utility function. Only used for
-        `objective_function=ObjectiveFunction.MAXIMIZE_UTILITY`.
-        The default value is `1.0`.
+        Non-negative risk aversion factor :math:`\lambda` of the utility function.
+        Only used for `objective_function=ObjectiveFunction.MAXIMIZE_UTILITY`.
 
     prior_estimator : BasePrior, optional
         :ref:`Prior estimator <prior>`.
@@ -662,13 +663,13 @@ class MeanRisk(ConvexOptimization):
         https://www.cvxpy.org/tutorial/solvers
 
     scale_objective : float, optional
-        Scale each objective element by this value.
-        It can be used to increase the optimization accuracies in specific cases.
+        Positive scaling factor for the objective.
+        It can be used to improve optimization accuracy in specific cases.
         The default (`None`) is set depending on the problem.
 
     scale_constraints : float, optional
-        Scale each constraint element by this value.
-        It can be used to increase the optimization accuracies in specific cases.
+        Positive scaling factor for the constraints.
+        It can be used to improve optimization accuracy in specific cases.
         The default (`None`) is set depending on the problem.
 
     save_problem : bool, default=False
@@ -1133,6 +1134,7 @@ class MeanRisk(ConvexOptimization):
 
         # set scales and check measure
         self._set_scales()
+        scale = self._scale_constraints
 
         # Init weight variable and constraints
         w = cp.Variable(n_assets)
@@ -1213,16 +1215,15 @@ class MeanRisk(ConvexOptimization):
                 return_distribution=return_distribution, w=w, y=y, factor=factor
             )
             constraints += [
-                tracking_error * self._scale_constraints
-                <= self.max_tracking_error * factor * self._scale_constraints
+                _scaled(tracking_error, scale)
+                <= _scaled(self.max_tracking_error * factor, scale)
             ]
 
         # Turnover
         if self.max_turnover is not None:
             turnover = self._turnover(w, factor)
             constraints += [
-                turnover * self._scale_constraints
-                <= self.max_turnover * factor * self._scale_constraints
+                _scaled(turnover, scale) <= _scaled(self.max_turnover * factor, scale)
             ]
 
         # weight constraints
@@ -1269,8 +1270,8 @@ class MeanRisk(ConvexOptimization):
             if min_return is not None:
                 parameter = cp.Parameter()
                 constraints += [
-                    expected_return * self._scale_constraints
-                    >= parameter * factor * self._scale_constraints
+                    _scaled(expected_return, scale)
+                    >= _scaled(parameter * factor, scale)
                 ]
                 parameters_values.append((parameter, min_return))
 
@@ -1545,6 +1546,7 @@ class MeanRisk(ConvexOptimization):
         constraints = []
         parameters_values = []
 
+        scale = self._scale_constraints
         is_ratio = self.objective_function == ObjectiveFunction.MAXIMIZE_RATIO
 
         for measure in _NON_ANNUALIZED_RISK_MEASURES:
@@ -1627,8 +1629,7 @@ class MeanRisk(ConvexOptimization):
                 constraints += risk_constraints
                 parameter = cp.Parameter(nonneg=True)
                 constraints += [
-                    limit_risk * self._scale_constraints
-                    <= parameter * factor * self._scale_constraints
+                    _scaled(limit_risk, scale) <= _scaled(parameter * factor, scale)
                 ]
                 parameters_values.append((parameter, risk_limit))
 
@@ -1657,7 +1658,7 @@ class MeanRisk(ConvexOptimization):
                     covariance_uncertainty_set=uncertainty_set,
                 )
 
-        # Drawdown measures share constraint objects. We add each one only once.
+        # We add each constraint only once, even when several risk measures share it.
         constraints = list(dict.fromkeys(constraints))
         return risk, constraints, parameters_values, reported_risk
 
@@ -1674,64 +1675,54 @@ class MeanRisk(ConvexOptimization):
 
         The constraint list is empty unless maximizing a ratio.
         """
+        scale = self._scale_objective
+        regularization = _scaled(regularization, scale)
+        custom_objective = _scaled(custom_objective, scale)
         constraints = []
         match self.objective_function:
             case ObjectiveFunction.MAXIMIZE_RETURN:
                 objective = cp.Maximize(
-                    expected_return * self._scale_objective
-                    - regularization * self._scale_objective
-                    + custom_objective * self._scale_objective
+                    _scaled(expected_return, scale) - regularization + custom_objective
                 )
             case ObjectiveFunction.MINIMIZE_RISK:
                 objective = cp.Minimize(
-                    risk * self._scale_objective
-                    + regularization * self._scale_objective
-                    + custom_objective * self._scale_objective
+                    _scaled(risk, scale) + regularization + custom_objective
                 )
             case ObjectiveFunction.MAXIMIZE_UTILITY:
                 objective = cp.Maximize(
-                    expected_return * self._scale_objective
-                    - self.risk_aversion * risk * self._scale_objective
-                    - regularization * self._scale_objective
-                    + custom_objective * self._scale_objective
+                    _scaled(expected_return, scale)
+                    - _scaled(self.risk_aversion * risk, scale)
+                    - regularization
+                    + custom_objective
                 )
             case ObjectiveFunction.MAXIMIZE_RATIO:
-                normalization_target = _ratio_normalization_target(
-                    return_distribution.mu
+                constraint_scale = self._scale_constraints
+                excess_return = _scaled(expected_return, constraint_scale) - _scaled(
+                    cp.Constant(self.risk_free_rate) * factor, constraint_scale
+                )
+                normalization_target = _scaled(
+                    cp.Constant(_ratio_normalization_target(return_distribution.mu)),
+                    constraint_scale,
                 )
 
                 if expected_return.is_affine():
                     # Charnes-Cooper's variable transformation for Fractional
-                    # Programming problem Max(f1/f2) with f2 linear and with
-                    # 1-homogeneous function (homogeneous technique)
-                    constraints += [
-                        expected_return * self._scale_constraints
-                        - cp.Constant(self.risk_free_rate)
-                        * factor
-                        * self._scale_constraints
-                        == cp.Constant(normalization_target) * self._scale_constraints
-                    ]
+                    # Programming problem Max(f1/f2) with f1 affine and f2
+                    # 1-homogeneous (homogeneous technique)
+                    constraints.append(excess_return == normalization_target)
                 else:
                     # Schaible's generalization of Charnes-Cooper's variable
-                    # transformation for Fractional Programming problem :Max(f1/f2)
-                    # with f1 concave instead of linear and with 1-homogeneous function.
+                    # transformation for Fractional Programming problem Max(f1/f2)
+                    # with f1 concave instead of affine and f2 1-homogeneous.
                     # (homogeneous technique)
-                    # Schaible,"Parameter-free Convex Equivalent and Dual Programs of
+                    # Schaible, "Parameter-free Convex Equivalent and Dual Programs of
                     # Fractional Programming Problems".
-                    # The condition to work is f1 >= 0, so we need to raise a user
-                    # warning when it's not the case.
-
-                    constraints += [
-                        expected_return * self._scale_constraints
-                        - cp.Constant(self.risk_free_rate)
-                        * factor
-                        * self._scale_constraints
-                        >= cp.Constant(normalization_target) * self._scale_constraints
-                    ]
+                    # The normalization requires a feasible portfolio with f1 > 0.
+                    # In _fit, we raise a ValueError when the long-only return bound
+                    # rules out positive excess return.
+                    constraints.append(excess_return >= normalization_target)
                 objective = cp.Minimize(
-                    risk * self._scale_objective
-                    + regularization * self._scale_objective
-                    + custom_objective * self._scale_objective
+                    _scaled(risk, scale) + regularization + custom_objective
                 )
             case _:
                 raise ValueError(
@@ -1901,6 +1892,10 @@ class MeanRisk(ConvexOptimization):
         super()._validate_params()
         if not isinstance(self.objective_function, ObjectiveFunction):
             raise TypeError("objective_function must be of type `ObjectiveFunction`")
+
+        if self.objective_function == ObjectiveFunction.MAXIMIZE_UTILITY:
+            _validate_non_negative_real(self.risk_aversion, "risk_aversion")
+
         if self.covariance_uncertainty_set_estimator is not None:
             covariance_risk_requested = (
                 self.risk_measure == RiskMeasure.VARIANCE
@@ -1912,6 +1907,7 @@ class MeanRisk(ConvexOptimization):
                     "`risk_measure=RiskMeasure.VARIANCE` or a `max_variance` "
                     "constraint."
                 )
+
         if self.efficient_frontier_size is not None:
             if self.efficient_frontier_size <= 1:
                 raise ValueError(

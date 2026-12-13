@@ -386,13 +386,13 @@ class RiskBudgeting(ConvexOptimization):
         https://www.cvxpy.org/tutorial/advanced/index.html#setting-solver-options
 
     scale_objective : float, optional
-        Scale each objective element by this value.
-        It can be used to increase the optimization accuracies in specific cases.
+        Positive scaling factor for the objective.
+        It can be used to improve optimization accuracy in specific cases.
         The default (`None`) is set depending on the problem.
 
     scale_constraints : float, optional
-        Scale each constraint element by this value.
-        It can be used to increase the optimization accuracies in specific cases.
+        Positive scaling factor for the constraints.
+        It can be used to improve optimization accuracy in specific cases.
         The default (`None`) is set depending on the problem.
 
     save_problem : bool, default=False

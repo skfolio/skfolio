@@ -753,6 +753,8 @@ class TestMeanRiskIntegration:
             assert model.problem_values_[0]["risk"] == pytest.approx(
                 np.sqrt(nominal_variance), abs=1e-9
             )
+            # Only the variance limit includes the covariance uncertainty penalty.
+            assert sum(isinstance(c, cp.SOC) for c in model.problem_.constraints) == 2
         assert model.problem_values_[1] is None
 
     def test_mu_and_covariance_uncertainty_together(self, factor_data_small):

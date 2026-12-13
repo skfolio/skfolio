@@ -160,6 +160,55 @@ def test_invalid_min_acceptable_return(optimizer, target):
         model.fit(returns)
 
 
+def test_shared_shortfalls(weighted_returns, fixed_return_distribution_prior):
+    returns, weights = weighted_returns
+    model = MeanRisk(
+        risk_measure=RiskMeasure.SEMI_DEVIATION,
+        prior_estimator=fixed_return_distribution_prior(
+            weights @ returns, np.cov(returns.T), sample_weight=weights
+        ),
+        min_acceptable_return=0.001,
+        max_mean_absolute_deviation=0.01,
+        max_first_lower_partial_moment=0.005,
+        save_problem=True,
+    ).fit(returns)
+
+    expected = mt.semi_deviation(
+        returns @ model.weights_,
+        sample_weight=weights,
+        min_acceptable_return=model.min_acceptable_return,
+    )
+    assert model.problem_values_["objective"] == pytest.approx(expected, abs=1e-8)
+
+    # A different risk constraint binds in each optimization.
+    model.set_params(
+        objective_function=ObjectiveFunction.MAXIMIZE_RETURN,
+        max_mean_absolute_deviation=[0.008, 0.016, 0.016],
+        max_first_lower_partial_moment=[0.008, 0.005, 0.008],
+        max_semi_deviation=[0.02, 0.02, 0.008],
+    ).fit(returns)
+
+    portfolio_returns = returns @ model.weights_.T
+    measures = (
+        (mt.mean_absolute_deviation, model.max_mean_absolute_deviation),
+        (mt.first_lower_partial_moment, model.max_first_lower_partial_moment),
+        (mt.semi_deviation, model.max_semi_deviation),
+    )
+    for i, (measure, limits) in enumerate(measures):
+        realized = measure(
+            portfolio_returns,
+            sample_weight=weights,
+            min_acceptable_return=model.min_acceptable_return,
+        )
+        assert np.all(realized <= np.asarray(limits) + 1e-8)
+        assert realized[i] == pytest.approx(limits[i], abs=1e-8)
+
+    # All three measures use the same shortfall variable and constraint.
+    n = len(returns)
+    assert sum(v.shape == (n,) for v in model.problem_.variables()) == 1
+    assert sum(c.shape == (n,) for c in model.problem_.constraints) == 1
+
+
 def test_fractional_return_target():
     returns = np.random.default_rng(42).normal(0, 0.01, (30, 2))
     model = MeanRisk(
