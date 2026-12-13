@@ -1847,6 +1847,9 @@ class ConvexOptimization(BaseOptimization, ABC):
         if np.all(transaction_costs == 0):
             cost = cp.Constant(0)
         else:
+            # The L1 norm would turn negative rates into positive costs.
+            if np.any(transaction_costs < 0):
+                raise ValueError("transaction_costs must be non-negative.")
             previous_weights = self._clean_previous_weights(n_assets=n_assets)
             if np.isscalar(transaction_costs):
                 cost = transaction_costs * cp.norm(previous_weights * factor - w, 1)

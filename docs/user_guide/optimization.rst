@@ -492,15 +492,28 @@ ratio of the weighted volatilities over the total volatility.
 Distributionally Robust CVaR
 ****************************
 
-The :class:`DistributionallyRobustCVaR` constructs a Wasserstein ball in the space of
-multivariate and non-discrete probability distributions centered at the uniform
-distribution on the training samples and finds the allocation that minimizes the CVaR
-of the worst-case distribution within this Wasserstein ball.
-Esfahani and Kuhn proved that for piecewise linear objective functions,
-which is the case of CVaR, the distributionally robust optimization problem
-over a Wasserstein ball can be reformulated as finite convex programs.
+:class:`DistributionallyRobustCVaR` maximizes the worst-case value of expected return
+minus `risk_aversion` times CVaR. Both quantities are evaluated under the same
+distribution.
 
-A solver like `Mosek` that can handle a high number of constraints is preferred.
+The model considers a Wasserstein ball centered on the joint distribution of asset
+returns from the fitted prior. Each scenario has the same probability unless the prior
+provides `sample_weight`. The worst-case distribution can include returns that were
+never observed in the sample.
+
+The radius of the Wasserstein ball is controlled by `wasserstein_ball_radius`. A radius
+of zero means that only the fitted distribution is considered. Increasing the radius
+allows for more uncertainty about the distribution of returns. In the
+:ref:`S&P 500 example <distributionally_robust_examples>`, this brings the weights
+closer to those of the equally weighted portfolio.
+
+Mohajerin Esfahani and Kuhn (2018) showed how to reformulate this optimization over
+distributions as a finite convex program. With the piecewise linear representation of
+CVaR by Rockafellar and Uryasev (2000), the problem is a linear program.
+
+As in :class:`MeanRisk`, transaction costs and management fees reduce expected return
+and increase CVaR by the same amount. The L1 and L2 penalties apply only to the
+optimization objective. Adding L2 regularization makes the objective quadratic.
 
 **Example:**
 
