@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v1.16.3 (2026-12-13)
+
+### Performance Improvements
+
+- **optimization**: Avoid duplicate risk calculations in MeanRisk
+  ([#586](https://github.com/skfolio/skfolio/pull/586),
+  [`f14d7c1`](https://github.com/skfolio/skfolio/commit/f14d7c1476ff3c02a82a42f5235aec8a79eaa511))
+
+
 ## v1.16.2 (2026-12-12)
 
 ### Bug Fixes
