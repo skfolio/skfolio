@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v1.17.1 (2026-12-14)
+
+### Bug Fixes
+
+- **optimization**: Improve ratio optimization with transaction costs and turnover constraints
+  ([#588](https://github.com/skfolio/skfolio/pull/588),
+  [`2d36656`](https://github.com/skfolio/skfolio/commit/2d36656ad903f2b5395276d865de68713a098744))
+
+
 ## v1.17.0 (2026-12-13)
 
 ### Features
