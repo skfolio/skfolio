@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 import scipy.optimize as sco
 import sklearn.utils.metadata_routing as skm
+from sklearn.base import clone
 
 import skfolio.measures as sm
 import skfolio.prior._entropy_pooling as ep_module
@@ -228,6 +229,60 @@ def test_cvar_prior_views(X, solver):
     assert np.all(sw >= 0)
     np.testing.assert_almost_equal(np.sum(sw), 1, 8)
     np.testing.assert_almost_equal(cvar[0], cvar_prior[0] * 1.3, 5)
+
+
+@pytest.mark.parametrize("beta", [0.9, 0.99])
+def test_value_at_risk_views_prior_beta(X, solver, beta):
+    """`prior(...)` is the prior VaR at `value_at_risk_beta`."""
+    model = EntropyPooling(
+        solver=solver,
+        value_at_risk_views=["AAPL == prior(AAPL) * 1.2"],
+        value_at_risk_beta=beta,
+    )
+    model.fit(X)
+
+    sw = model.return_distribution_.sample_weight
+    x = np.array(X)
+    # The view holds when the probability of a loss beyond the new VaR is `1 - beta`.
+    value_at_risk = sm.value_at_risk(x, beta=beta)[0] * 1.2
+    np.testing.assert_almost_equal(sw[x[:, 0] <= -value_at_risk].sum(), 1 - beta, 5)
+
+
+@pytest.mark.parametrize("beta", [0.9, 0.99])
+def test_cvar_prior_views_beta(X, solver, beta):
+    """`prior(...)` is the prior CVaR at `cvar_beta`."""
+    model = EntropyPooling(
+        solver=solver, cvar_views=["AAPL == prior(AAPL) * 1.2"], cvar_beta=beta
+    )
+    model.fit(X)
+
+    sw = model.return_distribution_.sample_weight
+    x = np.array(X)
+    cvar_prior = sm.cvar(x, beta=beta)
+    cvar = sm.cvar(x, beta=beta, sample_weight=sw)
+    np.testing.assert_almost_equal(cvar[0], cvar_prior[0] * 1.2, 4)
+
+
+@pytest.mark.parametrize("measure", ["value_at_risk", "cvar", "skew", "kurtosis"])
+def test_prior_views_weighted_prior(X, measure):
+    """`prior(...)` uses the sample weights of the prior distribution."""
+    prior_estimator = EntropyPooling(variance_views=["AAPL == 2 * prior(AAPL)"])
+    prior_sw = clone(prior_estimator).fit(X).return_distribution_.sample_weight
+
+    model = EntropyPooling(
+        prior_estimator=prior_estimator,
+        **{f"{measure}_views": ["AAPL == prior(AAPL)"]},
+    )
+    model.fit(X)
+
+    sw = model.return_distribution_.sample_weight
+    x = np.array(X["AAPL"])
+    measure_func = getattr(sm, measure)
+    np.testing.assert_allclose(
+        measure_func(x, sample_weight=sw),
+        measure_func(x, sample_weight=prior_sw),
+        rtol=1e-2,
+    )
 
 
 def test_cvar_multiple_views(X, solver):
