@@ -25,7 +25,7 @@ from skfolio.optimization import (
     RiskBudgeting,
 )
 from skfolio.optimization.convex._base import _scaled
-from skfolio.optimization.convex._mean_risk import _ratio_normalization_target
+from skfolio.optimization.convex._utils import _ratio_normalization_target
 from skfolio.prior import (
     BlackLitterman,
     EmpiricalPrior,
