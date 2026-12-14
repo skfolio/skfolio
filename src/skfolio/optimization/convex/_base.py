@@ -12,7 +12,6 @@ import functools
 import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
 from enum import auto
 from typing import Any, TypeVar
 
@@ -33,6 +32,10 @@ from skfolio._constants import (
 from skfolio.exceptions import ConvexOptimizationError, OptimizationError
 from skfolio.measures import RiskMeasure, owa_gmd_weights
 from skfolio.optimization._base import BaseOptimization
+from skfolio.optimization.convex._utils import (
+    _DEFAULT_HOMOGENIZATION_FACTOR_BOUND,
+    _RatioBounds,
+)
 from skfolio.prior import BasePrior, ReturnDistribution
 from skfolio.typing import AnyArray, ArrayLike, BoolArray, FloatArray, StrArray
 from skfolio.uncertainty_set import (
@@ -63,9 +66,11 @@ _MIN_HOMOGENIZATION_FACTOR = 1e-12
 # This matches the cutoff Portfolio uses to count invested assets.
 _POSITION_WEIGHT_TOLERANCE = 1e-5
 
-# Mixed-integer ratio optimization needs a finite upper bound on the homogenization
-# factor. We use this default when we cannot derive a bound from the model.
-_DEFAULT_FACTOR_BOUND = 1_000.0
+# Some portfolios require a homogenization factor above 100 million.
+# For big-M bounds of 1 billion or more, we use 1,000 to reduce the risk
+# of violating cardinality or threshold constraints.
+_EXTREME_HOMOGENIZATION_FACTOR_BOUND = 1e9
+
 _BOUND_TO_FACTOR_WARNING_RATIO = 100_000
 
 _ResultT = TypeVar("_ResultT")
@@ -851,6 +856,26 @@ class ConvexOptimization(BaseOptimization, ABC):
                 raise ValueError(
                     "`min_acceptable_return` must be a finite real scalar."
                 )
+
+    def _clean_transaction_costs(self, n_assets: int) -> float | FloatArray:
+        """Return cleaned transaction costs for investable assets.
+
+        Parameters
+        ----------
+        n_assets : int
+            Number of investable assets.
+
+        Returns
+        -------
+        transaction_costs : float or ndarray of shape (n_assets,)
+            Cost per unit traded, common to all assets or specified per asset.
+        """
+        return self._clean_input(
+            self.transaction_costs,
+            n_assets=n_assets,
+            fill_value=0,
+            name=_TRANSACTION_COSTS,
+        )
 
     def _get_weight_constraints(
         self,
@@ -1847,13 +1872,7 @@ class ConvexOptimization(BaseOptimization, ABC):
         """
         n_assets = w.shape[0]
 
-        transaction_costs = self._clean_input(
-            self.transaction_costs,
-            n_assets=n_assets,
-            fill_value=0,
-            name=_TRANSACTION_COSTS,
-        )
-
+        transaction_costs = self._clean_transaction_costs(n_assets)
         if np.all(transaction_costs == 0):
             cost = cp.Constant(0)
         else:
@@ -2944,68 +2963,6 @@ class ConvexOptimization(BaseOptimization, ABC):
         return risk, constraints
 
 
-@dataclass
-class _RatioBounds:
-    """Position limits and bounds on the homogenization factor for a ratio MIP.
-
-    When we cannot derive an upper bound for an optimization, we store `np.inf` in
-    `factor_bound_values` and use the default bound of 1,000 for that solve.
-    """
-
-    factor_bound: cp.Parameter
-    min_weights: float | FloatArray
-    max_weights: float | FloatArray
-    cardinality: int | None
-    group_limits: tuple[FloatArray, FloatArray] | None
-    threshold_long: float | FloatArray | None
-    threshold_short: float | FloatArray | None
-    factor_bound_values: FloatArray = field(init=False)
-
-    def positions_are_valid(self, weights: FloatArray, tolerance: float) -> bool:
-        """Check weight bounds, threshold constraints and cardinality constraints.
-
-        Parameters
-        ----------
-        weights : ndarray of shape (n_assets,)
-            Portfolio weights, one per investable asset.
-
-        tolerance : float
-            Absolute tolerance for weight bounds and threshold constraints. Weights
-            within this distance of zero count as zero for threshold and cardinality
-            constraints.
-        """
-        if np.any(weights < self.min_weights - tolerance) or np.any(
-            weights > self.max_weights + tolerance
-        ):
-            return False
-
-        long = weights > tolerance
-        short = weights < -tolerance
-        if self.threshold_long is not None and np.any(
-            long & (weights < self.threshold_long - tolerance)
-        ):
-            return False
-
-        if self.threshold_short is not None and np.any(
-            short & (weights > self.threshold_short + tolerance)
-        ):
-            return False
-
-        invested = long | short
-        if (
-            self.cardinality is not None
-            and np.count_nonzero(invested) > self.cardinality
-        ):
-            return False
-
-        if self.group_limits is not None:
-            matrix, limits = self.group_limits
-            if np.any(matrix @ invested > limits):
-                return False
-
-        return True
-
-
 def _get_n_optimizations(parameter_values: Iterable[FloatArray]) -> int:
     """Return the number of optimizations for the given parameter values.
 
@@ -3150,18 +3107,28 @@ def _solve(
     -----
     UserWarning
         If the solver returns a usable solution with a status other than
-        `optimal`, or the upper bound on the homogenization factor is large
-        relative to its value at the solution.
+        `optimal`, the calculated upper bound on the homogenization factor is
+        reduced for numerical stability, or the bound used by the solver is
+        large relative to the factor at the solution.
     """
     factor_bound = None
-    bound_is_unknown = False
+    use_default_bound = False
     if ratio_bounds is not None:
         bounds = ratio_bounds.factor_bound_values
         factor_bound = float(bounds.flat[0 if bounds.size == 1 else index])
-        bound_is_unknown = not np.isfinite(factor_bound)
-        if bound_is_unknown:
-            # A larger default bound could still exclude the optimum.
-            factor_bound = _DEFAULT_FACTOR_BOUND
+        if not np.isfinite(factor_bound):
+            use_default_bound = True
+        elif factor_bound >= _EXTREME_HOMOGENIZATION_FACTOR_BOUND:
+            use_default_bound = True
+            warnings.warn(
+                "Solution may be suboptimal. To avoid numerical instability, "
+                "the upper bound on the homogenization factor was reduced from "
+                f"{factor_bound:g} to {_DEFAULT_HOMOGENIZATION_FACTOR_BOUND:,g}. "
+                "This may exclude portfolios with very small positive excess returns.",
+                stacklevel=2,
+            )
+        if use_default_bound:
+            factor_bound = _DEFAULT_HOMOGENIZATION_FACTOR_BOUND
         ratio_bounds.factor_bound.value = factor_bound
 
     # CVXPY may retain a previous solve's status if solve() raises so we only use the
@@ -3181,15 +3148,16 @@ def _solve(
         params_string = " ".join([f"{p.value:0g}" for p in problem.parameters()])
         if len(params_string) != 0:
             params_string = f" with parameters {params_string}"
-        if bound_is_unknown and status in (
+        if use_default_bound and status in (
             cp.INFEASIBLE,
             cp.INFEASIBLE_INACCURATE,
             cp.settings.INFEASIBLE_OR_UNBOUNDED,
         ):
             error = (
                 f"Solver '{solver}' returned '{status}' for the ratio problem "
-                f"with the default upper bound of {_DEFAULT_FACTOR_BOUND:,g} on the "
-                "homogenization factor. A feasible portfolio may require a larger value."
+                "with the default upper bound of "
+                f"{_DEFAULT_HOMOGENIZATION_FACTOR_BOUND:,g} on the homogenization "
+                "factor. A feasible portfolio may require a larger value."
             )
         else:
             error = _solve_error_message(solver, status, params_string)

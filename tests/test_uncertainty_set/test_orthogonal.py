@@ -13,7 +13,7 @@ from skfolio.descriptor import Passthrough
 from skfolio.factor_exposure import FixedWeightedFactor
 from skfolio.moments import EWCovariance, EWMu, EWVariance
 from skfolio.optimization import MeanRisk, ObjectiveFunction
-from skfolio.optimization.convex._mean_risk import _ratio_normalization_target
+from skfolio.optimization.convex._utils import _ratio_normalization_target
 from skfolio.prior import (
     CharacteristicsFactorModel,
     EmpiricalPrior,

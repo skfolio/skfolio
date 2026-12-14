@@ -14,11 +14,12 @@ from skfolio import RiskMeasure
 from skfolio.exceptions import ConvexOptimizationError
 from skfolio.moments import EWCovariance, EWMu
 from skfolio.optimization import MaximumDiversification, MeanRisk, ObjectiveFunction
-from skfolio.optimization.convex._mean_risk import (
+from skfolio.optimization.convex._utils import (
     _excess_return_floor,
-    _volatility_factor_bound,
+    _homogenization_factor_bound_from_volatility,
 )
 from skfolio.prior import CovarianceSqrt, EmpiricalPrior, ReturnDistribution
+from skfolio.uncertainty_set import EmpiricalMuUncertaintySet
 
 
 @pytest.fixture
@@ -152,6 +153,21 @@ def test_ratio_bound_with_capped_weights(
     assert model.problem_values_["factor"] <= bounds[0] < 5
 
 
+@pytest.mark.parametrize("constraints", [{"cardinality": 2}, {"threshold_long": 0.05}])
+def test_ratio_rounding_does_not_open_a_third_position(ratio_fit, constraints):
+    # After allocating 0.3 to the first asset, rounding the balance to 0.7
+    # leaves a tiny remainder. A third position violates either constraint.
+    model, bounds = ratio_fit(
+        [0.002, 0.001, 0.0005],
+        [0.01, 0.02, 0.03],
+        risk_free_rate=0.0013 - 5e-7,
+        max_weights=[0.3, 0.8, 0.8],
+        **constraints,
+    )
+    np.testing.assert_allclose(model.weights_, [0.3, 0.7, 0], atol=1e-6)
+    assert len(bounds) == 1 and bounds[0] > 1000
+
+
 def test_ratio_comparison_portfolio_uses_minimum_weights_and_fees(ratio_fit):
     model, bounds = ratio_fit(
         [0.001 + 1e-12, 0.002, 0.003, 0.001 + 1e-12],
@@ -268,17 +284,263 @@ def test_single_asset_excluded_by_custom_constraint_cannot_bound_factor(ratio_fi
     assert bounds[0] > 3000
 
 
-def test_costs_and_infeasible_default_bound(ratio_fit):
-    # Keeping the previous weights incurs no costs and gives a factor of 2,000.
-    with pytest.raises(ConvexOptimizationError, match="default upper bound of 1,000"):
-        ratio_fit(
-            [0.001] * 3,
-            [0.01, 0.02, 0.03],
-            risk_free_rate=0.0009995,
-            previous_weights=[0.8, 0.2, 0],
-            transaction_costs=0.0001,
+@pytest.mark.parametrize("max_turnover", [None, 0.05])
+@pytest.mark.parametrize(
+    "risk_measure", [RiskMeasure.VARIANCE, RiskMeasure.STANDARD_DEVIATION]
+)
+def test_ratio_with_costs_can_keep_previous_weights(
+    ratio_fit, max_turnover, risk_measure
+):
+    # Keeping the previous weights incurs no costs and requires a factor of 2,000.
+    # Selling either position can push net return below the risk-free rate.
+    model, bounds = ratio_fit(
+        [0.001] * 3,
+        [0.01, 0.02, 0.03],
+        risk_free_rate=0.0009995,
+        previous_weights=[0.8, 0.2, 0],
+        transaction_costs=0.0001,
+        cardinality=2,
+        max_turnover=max_turnover,
+        risk_measure=risk_measure,
+    )
+    np.testing.assert_allclose(model.weights_, [0.8, 0.2, 0], atol=1e-6)
+    assert model.problem_values_["factor"] == pytest.approx(2000, rel=1e-5)
+    assert len(bounds) == 1 and bounds[0] >= 2000
+
+
+def test_ratio_with_costs_reduces_positions_to_meet_cardinality(ratio_fit):
+    # Keeping all four positions maximizes return after costs, but only two
+    # positions are allowed. Investing in the first two costs 1 bp in total.
+    model, bounds = ratio_fit(
+        [0.0012, 0.0012, 0.001100000001, 0.001100000001],
+        [0.01, 0.01, 0.02, 0.02],
+        previous_weights=[0.25] * 4,
+        transaction_costs=0.0001,
+        risk_free_rate=0.001,
+        max_weights=0.5,
+        cardinality=2,
+    )
+    np.testing.assert_allclose(model.weights_, [0.5, 0.5, 0, 0], atol=1e-6)
+    assert model.problem_values_["expected_return"] == pytest.approx(0.0011)
+    assert len(bounds) == 1
+    assert model.problem_values_["factor"] <= bounds[0] < 1000
+
+
+def test_ratio_comparison_includes_cost_of_selling_previous_asset(ratio_fit):
+    # Moving from the third asset to the first two costs 1 bp on each side.
+    # Ignoring the sale would put the required factor above the calculated bound.
+    model, bounds = ratio_fit(
+        [0.0012005, 0.0012005, 0],
+        [0.01, 0.02, 0.03],
+        risk_free_rate=0.001,
+        previous_weights=[0, 0, 1],
+        transaction_costs=0.0001,
+        cardinality=2,
+    )
+    np.testing.assert_allclose(model.weights_, [0.8, 0.2, 0], atol=1e-5)
+    assert model.problem_values_["factor"] == pytest.approx(2000, rel=1e-5)
+    assert len(bounds) == 1 and bounds[0] >= 2000
+
+
+def test_ratio_return_floor_includes_max_turnover(ratio_fit):
+    # Turnover limits the first asset to between 40% and 60%. Its minimum
+    # weight keeps the portfolio's excess return positive after costs.
+    model, bounds = ratio_fit(
+        [0.002, 0.0012005, 0.0012005],
+        [0.01, 0.02, 0.03],
+        risk_free_rate=0.001,
+        previous_weights=[0.5, 0.5, 0],
+        transaction_costs=0.0001,
+        max_turnover=0.1,
+        cardinality=2,
+    )
+    assert 0.4 - 1e-7 <= model.weights_[0] <= 0.6 + 1e-7
+    assert model.problem_values_["factor"] <= bounds[0] < 4
+
+
+@pytest.mark.parametrize(
+    "previous_weights, max_turnover, expected_weights",
+    [
+        ([0.2, 0.3, 0.5], 0.1, [0.3, 0.3, 0.4]),
+        ([0.2, 0.3, 0.5], 0.03, [0.23, 0.3, 0.47]),
+        # The third asset is already invested and can absorb the rounding difference.
+        ([0.24, 0.52, 0.24], 0.03, [0.27, 0.52, 0.21]),
+        ([0.01, 0.49, 0.5], 0.5, [0.51, 0.49, 0]),
+        ([0, 0, 1], 0.5, [0.5, 0, 0.5]),
+        ([0.25, 0.25, 0.5], 0.0, [0.25, 0.25, 0.5]),
+    ],
+)
+@pytest.mark.parametrize("transaction_costs", [0.0, 0.0001])
+def test_ratio_turnover_at_the_limit(
+    ratio_fit, previous_weights, max_turnover, expected_weights, transaction_costs
+):
+    # Even the highest return allowed by the turnover constraint requires a
+    # factor above 1,000. Rounding a trade past the limit loses that portfolio.
+    means = np.array([0.002, 0.001, 0.0005])
+    turnover = np.abs(np.subtract(expected_weights, previous_weights)).sum()
+    model, bounds = ratio_fit(
+        means,
+        [0.01, 0.02, 0.03],
+        risk_free_rate=means @ expected_weights - transaction_costs * turnover - 5e-7,
+        previous_weights=previous_weights,
+        max_turnover=max_turnover,
+        transaction_costs=transaction_costs,
+        threshold_long=0.05,
+    )
+    np.testing.assert_allclose(model.weights_, expected_weights, atol=1e-6)
+    assert len(bounds) == 1 and bounds[0] > 1000
+
+
+@pytest.mark.parametrize("excess", [0.0, 1e-9])
+@pytest.mark.filterwarnings("error:Solution may be suboptimal")
+@pytest.mark.parametrize(
+    "limits",
+    [
+        {"max_turnover": 0.5},
+        {"max_standard_deviation": 0.009},
+        {"max_variance": 0.009**2},
+    ],
+)
+def test_ratio_near_break_even_after_transaction_costs(ratio_fit, limits, excess):
+    # The fourth asset barely covers the risk-free rate and the cost of buying it.
+    # The first two assets have the same return as the third but half its volatility.
+    model, bounds = ratio_fit(
+        [0.002, 0.002, 0.002, 0.0011 + excess],
+        [0.01, 0.01, 0.02, 0.02],
+        risk_free_rate=0.001,
+        transaction_costs=0.0001,
+        cardinality=2,
+        **limits,
+    )
+    np.testing.assert_allclose(model.weights_, [0.5, 0.5, 0, 0], atol=1e-5)
+    assert len(bounds) == 1
+    assert model.problem_values_["factor"] <= bounds[0] < 4
+
+
+def test_ratio_turnover_bounds_apply_to_mean_absolute_deviation(ratio_fit):
+    # Starting from cash, max_turnover=0.5 implies a 50% upper bound per asset.
+    model, bounds = ratio_fit(
+        [0.002, 0.002, 0.002, 0.0011],
+        [0.01, 0.01, 0.02, 0.02],
+        risk_measure=RiskMeasure.MEAN_ABSOLUTE_DEVIATION,
+        risk_free_rate=0.001,
+        transaction_costs=0.0001,
+        max_turnover=0.5,
+        cardinality=2,
+        solver="SCIPY",
+    )
+    assert np.max(model.weights_) <= 0.5 + 1e-7
+    assert bounds == pytest.approx([0.001775 / 0.00045])
+
+
+@pytest.mark.parametrize(
+    "last_mean, risk_free_rate, transaction_costs, management_fees",
+    [
+        (0.0011, 0.001, 0.0001, 0.0),
+        (0.0011, 0.001, 0.0, 0.0001),
+        (0.0007, 0.0, 0.0001, 0.0006),
+    ],
+)
+def test_ratio_break_even_after_costs_and_fees(
+    ratio_fit, last_mean, risk_free_rate, transaction_costs, management_fees
+):
+    # Exact subtraction leaves a tiny positive excess return on the last asset.
+    # The resulting bound exceeds 10**16 and fails in HiGHS. Only the second
+    # return target rules out investing the entire budget in that asset.
+    with pytest.warns(UserWarning, match="Solution may be suboptimal") as caught:
+        model, bounds = ratio_fit(
+            [0.002, 0.002, 0.002, last_mean],
+            [0.01, 0.01, 0.02, 0.02],
+            risk_measure=RiskMeasure.MEAN_ABSOLUTE_DEVIATION,
+            risk_free_rate=risk_free_rate,
+            transaction_costs=transaction_costs,
+            management_fees=management_fees,
+            min_return=[risk_free_rate, risk_free_rate + 0.0005],
             cardinality=2,
+            solver="SCIPY",
         )
+    assert len(caught) == 1
+    assert bounds[0] == 1000
+    assert bounds[1] < 4
+    for values in model.problem_values_:
+        assert values["expected_return"] == pytest.approx(
+            0.002 - transaction_costs - management_fees
+        )
+
+
+def test_ratio_reduced_bound_can_exclude_the_only_feasible_portfolio(ratio_fit):
+    # Investing only in the last asset requires a factor above one billion.
+    with (
+        pytest.warns(UserWarning, match="Solution may be suboptimal"),
+        pytest.raises(ConvexOptimizationError, match="default upper bound of 1,000"),
+    ):
+        ratio_fit(
+            [0.002, 0.002, 0.001 + 1e-12],
+            [0.01] * 3,
+            risk_free_rate=0.001,
+            cardinality=2,
+            add_constraints=lambda w: w[:2] == 0,
+            risk_measure=RiskMeasure.MEAN_ABSOLUTE_DEVIATION,
+            solver="SCIPY",
+        )
+
+
+def test_ratio_small_excess_return_can_require_a_large_bound(ratio_fit):
+    # The third asset makes the bound loose, but reverting to 1,000 would
+    # exclude the first asset, which has the best ratio.
+    model, bounds = ratio_fit(
+        [0.0001008, 0.0006, 0.000100001],
+        [0.00001, 0.01, 0.01],
+        scenarios=np.outer([1, -1], [0.00001, 0.01, 0.01]),
+        risk_measure=RiskMeasure.MEAN_ABSOLUTE_DEVIATION,
+        min_acceptable_return=0,
+        transaction_costs=0.0001,
+        cardinality=1,
+        solver="SCIPY",
+    )
+    np.testing.assert_allclose(model.weights_, [1, 0, 0], atol=1e-6)
+    assert model.problem_values_["factor"] == pytest.approx(1250)
+    assert len(bounds) == 1
+
+
+def test_ratio_with_costs_selects_best_asset_beyond_default_bound(ratio_fit):
+    model, bounds = ratio_fit(
+        [0.0001008, 0.0006, -0.0004],
+        [0.00001, 0.01, 0.01],
+        cardinality=1,
+        transaction_costs=0.0001,
+    )
+    np.testing.assert_allclose(model.weights_, [1, 0, 0], atol=1e-6)
+    assert bounds == pytest.approx([1250])
+
+
+def test_trading_costs_respect_custom_constraints_on_scaled_weights(ratio_fit):
+    model, bounds = ratio_fit(
+        [0.002, 0.001, 0.003],
+        [0.01, 0.02, 0.03],
+        cardinality=2,
+        transaction_costs=0.0001,
+        add_constraints=lambda w: w[0] >= 6,
+    )
+    assert bounds == [1000]
+    assert model.problem_values_["factor"] >= 6 - 1e-6
+
+
+@pytest.mark.parametrize("measure", [RiskMeasure.CVAR, RiskMeasure.WORST_REALIZATION])
+def test_negative_risk_with_costs_can_favor_a_larger_factor(ratio_fit, measure):
+    returns = [0.002, 0.001, 0.003]
+    model, bounds = ratio_fit(
+        returns,
+        np.ones(3),
+        scenarios=np.tile(returns, (16, 1)),
+        risk_measure=measure,
+        cardinality=2,
+        transaction_costs=0.0001,
+        l2_coef=0.0001,
+    )
+    # The two largest net returns give scaled weights 9.5 and 14.5.
+    assert bounds == [1000]
+    assert model.problem_values_["factor"] == pytest.approx(24, rel=1e-4)
 
 
 def test_volatility_bound_recovers_factor_2000_with_a_low_return_asset(ratio_fit):
@@ -317,10 +579,11 @@ def test_ratio_skips_volatility_comparison_for_unreachable_return(
     ratio_fit, monkeypatch, means, max_weight, min_return
 ):
     def unexpected_comparison(**kwargs):
-        pytest.fail("The comparison portfolio cannot meet the return requirement")
+        pytest.fail("No portfolio can meet the return requirement")
 
     monkeypatch.setattr(
-        "skfolio.optimization.convex._mean_risk._volatility_factor_bound",
+        "skfolio.optimization.convex._mean_risk."
+        "_homogenization_factor_bound_from_volatility",
         unexpected_comparison,
     )
     with pytest.raises(ConvexOptimizationError, match="infeasible"):
@@ -367,16 +630,16 @@ def test_ratio_with_offsetting_exposures_keeps_return_bound(
 )
 def test_volatility_bound_requires_a_finite_upper_bound(component, factor, monkeypatch):
     component = np.asarray(component, dtype=float)
-    distribution = ReturnDistribution(
+    return_distribution = ReturnDistribution(
         mu=np.zeros(2), covariance=component @ component.T, returns=np.eye(2)
     )
     monkeypatch.setattr(
         ReturnDistribution, "covariance_sqrt", CovarianceSqrt(components=(component,))
     )
-    result = _volatility_factor_bound(
-        distribution=distribution,
+    result = _homogenization_factor_bound_from_volatility(
+        return_distribution=return_distribution,
         weights=np.array([1.0, 0.0]),
-        factor=Fraction(factor),
+        homogenization_factor=Fraction(factor),
         budget=Fraction(1),
         l2_coef=0,
     )
@@ -465,7 +728,7 @@ def test_ratio_keeps_default_bound_when_two_positions_fit(ratio_fit, solver, thr
 
 
 @pytest.mark.filterwarnings("error::UserWarning")
-def test_ratio_with_trading_costs_uses_default_bound_without_warning(ratio_fit):
+def test_ratio_accounts_for_trading_costs_in_return_floor(ratio_fit):
     _, bounds = ratio_fit(
         [0.002, 0.001, 0.003],
         np.ones(3),
@@ -473,7 +736,22 @@ def test_ratio_with_trading_costs_uses_default_bound_without_warning(ratio_fit):
         transaction_costs=0.0001,
         min_return=0.0005,
     )
-    assert bounds == [1000]
+    # Without previous positions each portfolio pays 1 bp to invest its budget.
+    assert bounds == pytest.approx([0.002 / 0.0009])
+
+
+@pytest.mark.parametrize("transaction_costs", [0.0, 0.0001])
+def test_ratio_with_mean_uncertainty_uses_return_targets(ratio_fit, transaction_costs):
+    _, bounds = ratio_fit(
+        [0.002] * 3,
+        [0.01] * 3,
+        scenarios=np.vstack((np.eye(3), -np.eye(3))) * 0.0001,
+        mu_uncertainty_set_estimator=EmpiricalMuUncertaintySet(),
+        transaction_costs=transaction_costs,
+        min_return=[0, 0.001],
+        cardinality=2,
+    )
+    assert bounds == pytest.approx([1000, 2])
 
 
 def test_inactive_threshold_allows_large_short_position(
@@ -512,6 +790,7 @@ def test_ratio_sweep_uses_current_target_with_custom_intercept(ratio_fit):
     assert len(calls) == 1
 
 
+@pytest.mark.filterwarnings("error:Solution may be suboptimal")
 def test_ratio_sweep_can_use_both_default_and_analytical_bounds(ratio_fit):
     model, bounds = ratio_fit(
         [0.002, 0.001, -0.001],
@@ -524,11 +803,15 @@ def test_ratio_sweep_can_use_both_default_and_analytical_bounds(ratio_fit):
     assert model.problem_.param_dict["factor_bound"].value == bounds[-1]
 
 
-def test_ratio_sweep_checks_both_risk_limits_on_comparison_portfolio(ratio_fit):
-    # The comparison portfolio has 1% volatility. The optimal pair is below 0.8%.
+@pytest.mark.parametrize("third_volatility", [0.008, 0.02])
+def test_ratio_sweep_checks_both_risk_limits_on_comparison_portfolio(
+    ratio_fit, third_volatility
+):
+    # The 0.8% limit excludes the first asset on its own. Whether the third
+    # asset can take the full budget determines the minimum excess return.
     model, bounds = ratio_fit(
         [0.002, 0.002, 0.0010005],
-        [0.01, 0.01, 0.02],
+        [0.01, 0.01, third_volatility],
         risk_free_rate=0.001,
         cardinality=2,
         max_standard_deviation=[0.02, 0.02, 0.008],
@@ -536,7 +819,12 @@ def test_ratio_sweep_checks_both_risk_limits_on_comparison_portfolio(ratio_fit):
     )
     tight, variance_limited, volatility_limited = bounds
     assert tight < 4
-    assert variance_limited == volatility_limited > 1000
+    assert variance_limited == volatility_limited
+    if third_volatility == 0.008:
+        assert variance_limited > 1000
+    else:
+        # At most 40% can be allocated to the third asset.
+        assert variance_limited < 3
     np.testing.assert_allclose(model.weights_, [[0.5, 0.5, 0]] * 3, atol=1e-3)
 
 
@@ -593,7 +881,7 @@ def test_forced_position_counts_in_group(
 
 
 @pytest.mark.parametrize(
-    "budget,minimum,maximum",
+    "budget,min_budget,max_budget",
     [
         (None, None, None),
         (None, -0.5, 0.75),
@@ -602,55 +890,91 @@ def test_forced_position_counts_in_group(
         (-0.25, None, None),
     ],
 )
-def test_box_budget_floor_matches_linear_program(budget, minimum, maximum):
-    lower = np.array([-1.0, -0.5, -0.25])
-    upper = np.array([0.75, 1.0, 1.5])
-    returns = np.array([0.125, -0.25, 0.25])
-    fees = np.array([0.0, -0.125, 0.03125])
+def test_box_budget_floor_matches_linear_program(budget, min_budget, max_budget):
+    min_weights = np.array([-1.0, -0.5, -0.25])
+    max_weights = np.array([0.75, 1.0, 1.5])
+    mu = np.array([0.125, -0.25, 0.25])
+    management_fees = np.array([0.0, -0.125, 0.03125])
     floor = _excess_return_floor(
-        returns=returns,
-        fees=fees,
-        offset=Fraction(-0.125),
-        lower=lower,
-        upper=upper,
+        return_coefficients=mu,
+        management_fees=management_fees,
+        risk_free_rate=Fraction(0.125),
+        liquidation_cost=Fraction(),
+        min_weights=min_weights,
+        max_weights=max_weights,
         budget=budget,
-        min_budget=minimum,
-        max_budget=maximum,
+        min_budget=min_budget,
+        max_budget=max_budget,
     )
     inequalities, limits = [], []
-    if minimum is not None:
+    if min_budget is not None:
         inequalities.append(-np.ones(3))
-        limits.append(-minimum)
-    if maximum is not None:
+        limits.append(-min_budget)
+    if max_budget is not None:
         inequalities.append(np.ones(3))
-        limits.append(maximum)
+        limits.append(max_budget)
     reference = linprog(
-        returns - fees,
+        mu - management_fees,
         A_ub=inequalities or None,
         b_ub=limits or None,
         A_eq=[np.ones(3)] if budget is not None else None,
         b_eq=[budget] if budget is not None else None,
-        bounds=list(zip(lower, upper, strict=True)),
+        bounds=list(zip(min_weights, max_weights, strict=True)),
     )
     assert reference.success
     assert float(floor) == pytest.approx(reference.fun - 0.125)
 
 
+def test_return_floor_skips_conflicting_weight_bounds():
+    floor = _excess_return_floor(
+        return_coefficients=np.array([0.01, 0.02, 0.03]),
+        management_fees=0.0,
+        risk_free_rate=Fraction(),
+        liquidation_cost=Fraction(),
+        min_weights=np.array([0.3, 0.0, 0.0]),
+        max_weights=np.array([0.2, 0.5, 0.5]),
+        budget=1.0,
+        min_budget=None,
+        max_budget=None,
+    )
+    assert floor == 0
+
+
+def test_return_floor_with_short_sales_and_a_fixed_weight():
+    # With a budget of 0.5 the lowest net return occurs at [0.25, 0, 0.25].
+    floor = _excess_return_floor(
+        return_coefficients=np.array([0.02, 0.03, 0.04]),
+        management_fees=0.0,
+        risk_free_rate=Fraction(),
+        liquidation_cost=Fraction(),
+        min_weights=np.array([-0.25, 0, 0.25]),
+        max_weights=np.array([0.25, 0.5, 0.25]),
+        budget=0.5,
+        min_budget=None,
+        max_budget=None,
+        transaction_costs=np.array([0.004, 0.002, 0.001]),
+        previous_weights=np.array([0.125, 0.5, 0.5]),
+    )
+    costs = 0.125 * 0.004 + 0.5 * 0.002 + 0.25 * 0.001
+    assert float(floor) == pytest.approx(0.25 * (0.02 + 0.04) - costs)
+
+
 def test_float32_weight_bounds_preserve_budget_precision():
     budget = 0.1
-    risk_free = Fraction(budget - 1e-8)
+    risk_free_rate = Fraction(budget - 1e-8)
     floor = _excess_return_floor(
-        returns=np.ones(3),
-        fees=0.0,
-        offset=-risk_free,
-        lower=np.zeros(3, dtype=np.float32),
-        upper=np.ones(3, dtype=np.float32),
+        return_coefficients=np.ones(3),
+        management_fees=0.0,
+        risk_free_rate=risk_free_rate,
+        liquidation_cost=Fraction(),
+        min_weights=np.zeros(3, dtype=np.float32),
+        max_weights=np.ones(3, dtype=np.float32),
         budget=budget,
         min_budget=None,
         max_budget=None,
     )
     # Each asset earns one, so gross portfolio return equals the budget.
-    assert floor == Fraction(budget) - risk_free
+    assert floor == Fraction(budget) - risk_free_rate
 
 
 def test_diversification_factor_uses_volatilities(fixed_return_distribution_prior):
@@ -681,15 +1005,16 @@ def test_ratio_requires_finite_selection_bounds(ratio_fit, parameter, limit):
 def test_single_asset_floor_uses_exact_excess_return(budget):
     value = 0.125
     next_value = np.nextafter(value, np.inf if budget > 0 else -np.inf)
-    returns = np.array([value, next_value, value])
+    mu = np.array([value, next_value, value])
     expected = Fraction(budget) * (Fraction(next_value) - Fraction(value))
     assert (
         _excess_return_floor(
-            returns=returns,
-            fees=0.0,
-            offset=-Fraction(budget * value),
-            lower=-1.0,
-            upper=1.0,
+            return_coefficients=mu,
+            management_fees=0.0,
+            risk_free_rate=Fraction(budget * value),
+            liquidation_cost=Fraction(),
+            min_weights=-1.0,
+            max_weights=1.0,
             budget=budget,
             min_budget=None,
             max_budget=None,
@@ -757,12 +1082,17 @@ def test_signed_intervals_match_enumerated_portfolios(
     assert realized == pytest.approx(best, rel=1e-5)
 
 
-def test_online_diversification_updates_bound_after_learning():
+@pytest.mark.parametrize("transaction_costs", [0.0, 0.0001])
+def test_online_diversification_updates_bound_after_learning(transaction_costs):
     rng = np.random.default_rng(42)
     batches = [rng.normal(size=(60, 4)) * scale for scale in (0.01, 0.03)]
     prior = EmpiricalPrior(mu_estimator=EWMu(), covariance_estimator=EWCovariance())
     model = MaximumDiversification(
-        prior_estimator=prior, cardinality=2, solver="SCIP", save_problem=True
+        prior_estimator=prior,
+        cardinality=2,
+        solver="SCIP",
+        transaction_costs=transaction_costs,
+        save_problem=True,
     )
     for batch in batches:
         model.partial_fit(batch)
@@ -770,13 +1100,14 @@ def test_online_diversification_updates_bound_after_learning():
         minimum_volatility = np.sqrt(np.diag(distribution.covariance)).min()
         target = max(0.001, np.abs(distribution.mu).mean())
         assert model.problem_.param_dict["factor_bound"].value == pytest.approx(
-            target / minimum_volatility
+            target / (minimum_volatility - transaction_costs)
         )
         assert np.count_nonzero(model.weights_ > 1e-7) <= 2
 
 
+@pytest.mark.parametrize("cost_b", [0.0, 0.0001])
 def test_return_floor_includes_fees_and_liquidation(
-    nan_investable_test_data, fixed_return_distribution_prior
+    nan_investable_test_data, fixed_return_distribution_prior, cost_b
 ):
     X, mu, covariance, mask = nan_investable_test_data
     model = MeanRisk(
@@ -787,12 +1118,12 @@ def test_return_floor_includes_fees_and_liquidation(
         objective_function=ObjectiveFunction.MAXIMIZE_RATIO,
         cardinality=2,
         management_fees={"A": -0.001, "B": 0.004},
-        previous_weights={"C": 0.5},
-        transaction_costs={"C": 0.002},
+        previous_weights={"B": 0.5, "C": 0.5},
+        transaction_costs={"B": cost_b, "C": 0.002},
     ).fit(X)
     target = np.abs(mu[mask]).mean()
-    # Selling C costs 0.001. After its fee rebate, A has the lowest net return.
+    # Investing in A gives the lowest net return after selling B and liquidating C.
     assert model.problem_.param_dict["factor_bound"].value == pytest.approx(
-        target / 0.010
+        target / (0.010 - 0.5 * cost_b)
     )
     assert model.weights_[~mask].item() == 0
