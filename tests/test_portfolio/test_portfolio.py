@@ -342,6 +342,20 @@ def test_portfolio_methods(X, weights):
     assert isinstance(portfolio.previous_weights_dict, dict)
 
 
+def test_portfolio_summary_with_infinite_measures():
+    # Positive returns have no drawdown, so the drawdown ratios divide by zero.
+    returns = np.array([[0.01], [0.02], [0.005], [0.015]])
+    portfolio = Portfolio(returns, weights=[1.0])
+    raw = portfolio.summary(formatted=False)
+    non_finite = ~np.isfinite(raw.to_numpy(dtype=float))
+    assert non_finite.any()
+
+    formatted = portfolio.summary()
+    assert formatted.index.equals(raw.index)
+    for value, text in zip(raw[non_finite], formatted[non_finite], strict=True):
+        assert text == str(float(value))
+
+
 @pytest.mark.filterwarnings("error:The inplace keyword")
 @pytest.mark.parametrize("name", ["portfolio", "asset", "weight"])
 @pytest.mark.parametrize(
