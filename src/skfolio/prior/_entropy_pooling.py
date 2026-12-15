@@ -1253,8 +1253,15 @@ class EntropyPooling(BasePrior):
                 }
             else:
                 measure_func = getattr(sm, str(measure.value))
+                kwargs = {}
+                if measure in (RiskMeasure.CVAR, ExtraRiskMeasure.VALUE_AT_RISK):
+                    kwargs["beta"] = getattr(self, f"{measure.value}_beta")
                 prior_values = {
-                    k: measure_func(self._returns[:, i])
+                    k: measure_func(
+                        self._returns[:, i],
+                        sample_weight=self._prior_sample_weight,
+                        **kwargs,
+                    )
                     for i, k in enumerate(assets)
                     if k in required_prior_assets
                 }
