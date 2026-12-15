@@ -1780,3 +1780,42 @@ def test_deflated_sharpe_ratio_constant_series():
     # A real but very quiet series still gets a number
     quiet = np.random.default_rng(1).normal(0, 1e-8, 250)
     assert 0 <= skm.deflated_sharpe_ratio(quiet, sharpe_ratios) <= 1
+
+
+@pytest.mark.parametrize(
+    "measure",
+    [
+        skm.value_at_risk,
+        skm.cvar,
+        skm.evar,
+        skm.entropic_risk_measure,
+        skm.drawdown_at_risk,
+        skm.cdar,
+        skm.edar,
+    ],
+)
+@pytest.mark.parametrize("beta", [-0.1, 1.5, np.nan, np.inf])
+def test_invalid_beta_raises(measure, beta):
+    values = np.random.default_rng(0).normal(0.0, 0.01, size=50)
+    with pytest.raises(
+        ValueError, match="beta must be a finite number between 0 and 1"
+    ):
+        measure(values, beta=beta)
+
+
+@pytest.mark.parametrize(
+    "measure",
+    [
+        skm.value_at_risk,
+        skm.cvar,
+        skm.evar,
+        skm.entropic_risk_measure,
+        skm.drawdown_at_risk,
+        skm.cdar,
+        skm.edar,
+    ],
+)
+@pytest.mark.parametrize("beta", [0, 1, 0.95, np.float64(0.5)])
+def test_valid_beta_boundaries(measure, beta):
+    values = np.random.default_rng(0).normal(0.0, 0.01, size=50)
+    assert not np.isnan(measure(values, beta=beta))
