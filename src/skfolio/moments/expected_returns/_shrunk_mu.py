@@ -71,6 +71,9 @@ class ShrunkMu(BaseMu):
         * Bayes-Stein
         * Bodnar Okhrin Parolya
 
+    For James-Stein, we clip the shrinkage weight :math:`\beta` to :math:`[0, 1]`
+    following Meucci [1]_.
+
     Parameters
     ----------
     covariance_estimator : BaseCovariance, optional
@@ -220,12 +223,18 @@ class ShrunkMu(BaseMu):
         # Calculate Estimators
         match self.method:
             case ShrunkMuMethods.JAMES_STEIN:
-                eigenvalues = np.linalg.eigvalsh(covariance)
-                self.beta_ = (
-                    (np.sum(eigenvalues) - 2 * np.max(eigenvalues))
-                    / np.sum((sample_mu - self.mu_target_) ** 2)
-                    / n_observations
-                )
+                squared_distance = np.sum((sample_mu - self.mu_target_) ** 2)
+                if squared_distance == 0:
+                    # Any weight gives the same estimate when the means coincide.
+                    self.beta_ = 0.0
+                else:
+                    eigenvalues = np.linalg.eigvalsh(covariance)
+                    beta = (
+                        (np.sum(eigenvalues) - 2 * np.max(eigenvalues))
+                        / squared_distance
+                        / n_observations
+                    )
+                    self.beta_ = float(np.clip(beta, 0.0, 1.0))
                 self.alpha_ = 1 - self.beta_
             case ShrunkMuMethods.BAYES_STEIN:
                 if cov_inv is None:
