@@ -12,7 +12,7 @@ from sklearn.pipeline import Pipeline
 from skfolio import MultiPeriodPortfolio
 from skfolio.model_selection import WalkForward, cross_val_predict
 from skfolio.model_selection import _walk_forward as walk_forward_module
-from skfolio.optimization import InverseVolatility
+from skfolio.optimization import EqualWeighted, InverseVolatility
 from skfolio.pre_selection import SelectKExtremes
 
 
@@ -20,6 +20,193 @@ def assert_split_equal(split, res):
     for i, (train, test) in enumerate(split):
         assert np.array_equal(train, res[i][0])
         assert np.array_equal(test, res[i][1])
+
+
+def test_walk_forward_shift_keeps_last_boundary_after_clock_change():
+    index = pd.date_range(
+        "2024-10-29 09:00", "2024-11-13 08:00", freq="h", tz="America/New_York"
+    )
+    X = pd.DataFrame({"x": 0.0}, index=index)
+    cv = WalkForward(
+        train_size=1, test_size=1, freq="W-MON", freq_offset=dt.timedelta(days=1)
+    )
+
+    splits = list(cv.split(X))
+    assert cv.get_n_splits(X) == len(splits) == 1
+    train, test = splits[0]
+    assert index[train[0]] == index[0]
+    assert index[test[0]] == pd.Timestamp("2024-11-05 09:00", tz=index.tz)
+    assert index[test[-1] + 1] == pd.Timestamp("2024-11-12 09:00", tz=index.tz)
+
+
+def test_walk_forward_shift_keeps_original_month_after_short_february():
+    # March 31 steps back to February 29. Starting a new monthly sequence
+    # there would move the next anchor to March 29.
+    index = pd.date_range("2024-03-31", "2024-07-31")
+    X = pd.DataFrame({"x": 0.0}, index=index)
+    cv = WalkForward(
+        train_size=1,
+        test_size=1,
+        freq=pd.DateOffset(months=1),
+        freq_offset=dt.timedelta(days=32),
+    )
+
+    train, test = next(cv.split(X))
+    assert index[train[0]] == pd.Timestamp("2024-04-01")
+    assert index[test[0]] == pd.Timestamp("2024-05-02")
+
+
+@pytest.mark.parametrize("hours", [2, 48])
+def test_walk_forward_shift_keeps_last_monthly_boundary(hours):
+    # The data ends at midnight after the last shifted 09:00 boundary.
+    index = pd.date_range("2024-01-01 09:00", "2024-04-04", freq="h")
+    X = pd.DataFrame({"x": 0.0}, index=index)
+    offset = dt.timedelta(hours=hours)
+    cv = WalkForward(train_size=1, test_size=1, freq="MS", freq_offset=offset)
+
+    splits = list(cv.split(X))
+    assert cv.get_n_splits(X) == len(splits) == 2
+    assert index[splits[-1][1][-1] + 1] == pd.Timestamp("2024-04-01 09:00") + offset
+
+
+@pytest.mark.parametrize(
+    "freq",
+    [
+        pd.offsets.BusinessHour(),
+        pd.offsets.CustomBusinessHour(),
+        pd.DateOffset(days=1, weekday=0),
+        pd.offsets.BusinessDay(offset=dt.timedelta(days=1)),
+    ],
+)
+def test_walk_forward_preserves_forward_only_schedules(freq):
+    index = pd.date_range("2024-01-01 09:00", "2024-02-01", freq="h")
+    X = pd.DataFrame({"x": 0.0}, index=index)
+    offset = dt.timedelta(days=7)
+    cv = WalkForward(train_size=1, test_size=1, freq=freq, freq_offset=offset)
+
+    dates = pd.date_range(index[0] - offset, index[-1], freq=freq) + offset
+    dates = dates[dates <= index[-1]]
+    splits = list(cv.split(X))
+    assert cv.get_n_splits(X) == len(splits) == len(dates) - 2
+    assert index[[test[0] for _, test in splits]].equals(dates[1:-1])
+
+
+@pytest.mark.parametrize("start", ["2024-03-15 02:30", "2024-11-07 01:30"])
+def test_walk_forward_ignores_clock_change_before_schedule(start):
+    # The Sunday before the lower bound is an invalid or ambiguous local time.
+    index = pd.date_range(start, periods=24 * 21, freq="h", tz="America/New_York")
+    X = pd.DataFrame({"x": 0.0}, index=index)
+    cv = WalkForward(
+        train_size=1, test_size=1, freq="W-SUN", freq_offset=dt.timedelta(days=1)
+    )
+    dates = pd.date_range(index[0], periods=3, freq="W-MON")
+    train, test = next(cv.split(X))
+    assert index[train[0]] == dates[0]
+    assert index[test[0]] == dates[1]
+
+
+def test_walk_forward_rejects_ambiguous_prior_anchor():
+    index = pd.date_range(
+        "2024-11-10 01:30", periods=24 * 21, freq="h", tz="America/New_York"
+    )
+    X = pd.DataFrame({"x": 0.0}, index=index)
+    cv = WalkForward(
+        train_size=1, test_size=1, freq="7D", freq_offset=dt.timedelta(days=8)
+    )
+    with pytest.raises(ValueError, match="ambiguous"):
+        cv.get_n_splits(X)
+
+
+@pytest.mark.parametrize(
+    "freq,offset,expected",
+    [
+        ("W-MON", dt.timedelta(hours=2), "2024-01-08 11:00"),
+        ("2W-MON", dt.timedelta(days=9), "2024-01-24 09:00"),
+        (
+            pd.offsets.Week(weekday=0, normalize=True),
+            dt.timedelta(days=7),
+            "2024-01-15 00:00",
+        ),
+    ],
+)
+def test_walk_forward_shift_preserves_anchored_schedule(freq, offset, expected):
+    index = pd.date_range("2024-01-01 09:00", "2024-03-01", freq="h")
+    X = pd.DataFrame({"x": 0.0}, index=index)
+    cv = WalkForward(train_size=1, test_size=1, freq=freq, freq_offset=offset)
+
+    _, test = next(cv.split(X))
+    assert index[test[0]] == pd.Timestamp(expected)
+
+
+@pytest.mark.parametrize("shift_days", [2, 9])
+@pytest.mark.parametrize(
+    "freq",
+    [
+        "7D",
+        pd.DateOffset(days=7),
+        pd.DateOffset(hours=168),
+        pd.offsets.Week(),
+        pd.DateOffset(days=7, normalize=True),
+        pd.offsets.Week(normalize=True),
+    ],
+)
+def test_walk_forward_shift_keeps_weekly_origin(shift_days, freq):
+    index = pd.date_range("2024-01-01", "2024-02-01")
+    X = pd.DataFrame(0.0, index=index, columns=["A", "B"])
+    X.loc["2024-01-15"] = 0.04
+    cv = WalkForward(
+        train_size=2, test_size=1, freq=freq, freq_offset=dt.timedelta(days=shift_days)
+    )
+
+    # The Monday grid shifts to Wednesdays. January 15 belongs to training.
+    splits = list(cv.split(X))
+    assert cv.get_n_splits(X) == len(splits) == 2
+    for (train, test), start in zip(splits, [2, 9], strict=True):
+        np.testing.assert_array_equal(train, np.arange(start, start + 14))
+        np.testing.assert_array_equal(test, np.arange(start + 14, start + 21))
+    result = cross_val_predict(EqualWeighted(), X, cv=cv)
+    np.testing.assert_array_equal(result.observations, index[16:30])
+    np.testing.assert_array_equal(result.returns, np.zeros(14))
+
+
+@pytest.mark.parametrize(("freq", "hour"), [("7D", 10), ("168h", 9)])
+def test_walk_forward_shift_across_daylight_saving(freq, hour):
+    zone = "America/New_York"
+    index = pd.date_range("2024-03-12 09:00", periods=24 * 21, freq="h", tz=zone)
+    X = pd.DataFrame({"x": np.zeros(len(index))}, index=index)
+    cv = WalkForward(
+        train_size=1, test_size=1, freq=freq, freq_offset=dt.timedelta(days=9)
+    )
+    (train, test), *_ = cv.split(X)
+
+    # March 5 at 09:00 local plus nine elapsed days lands at 10:00 after the
+    # spring clock change. An elapsed 168-hour grid has its earlier anchor at 08:00.
+    assert index[train[0]] == pd.Timestamp(2024, 3, 14, hour, tz=zone)
+    assert index[test[0]] == pd.Timestamp("2024-03-21 09:00", tz=zone)
+
+
+@pytest.mark.parametrize(("delay_hours", "first_row"), [(7, 222), (8, 226)])
+def test_walk_forward_shift_with_search_bound_in_repeated_hour(delay_hours, first_row):
+    index = pd.date_range(
+        "2024-11-12 09:00", periods=32 * 96, freq="15min", tz="America/New_York"
+    )
+    X = pd.DataFrame(index=index, data={"x": 0.0})
+    cv = WalkForward(
+        train_size=1,
+        test_size=1,
+        freq="7D",
+        freq_offset=dt.timedelta(days=9, hours=delay_hours, minutes=30),
+    )
+
+    # Both occurrences of Nov 3 01:30 fall between Tuesday anchors. The first
+    # shifted boundary is Thursday Nov 14 at 16:30 or 17:30, respectively.
+    splits = list(cv.split(X))
+    assert cv.get_n_splits(X) == len(splits) == 3
+    week = 7 * 96
+    for i, (train, test) in enumerate(splits):
+        start = first_row + i * week
+        np.testing.assert_array_equal(train, np.arange(start, start + week))
+        np.testing.assert_array_equal(test, np.arange(start + week, start + 2 * week))
 
 
 @pytest.mark.parametrize(
