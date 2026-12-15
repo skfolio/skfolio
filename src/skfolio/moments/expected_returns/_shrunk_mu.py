@@ -71,8 +71,8 @@ class ShrunkMu(BaseMu):
         * Bayes-Stein
         * Bodnar Okhrin Parolya
 
-    For James-Stein, :math:`\beta` is clipped to :math:`[0, 1]` (positive-part
-    estimator), so the estimate always lies between the sample mean and the target.
+    For James-Stein, we clip the shrinkage weight :math:`\beta` to :math:`[0, 1]`
+    following Meucci [1]_.
 
     Parameters
     ----------
@@ -223,15 +223,18 @@ class ShrunkMu(BaseMu):
         # Calculate Estimators
         match self.method:
             case ShrunkMuMethods.JAMES_STEIN:
-                eigenvalues = np.linalg.eigvalsh(covariance)
-                beta = (
-                    (np.sum(eigenvalues) - 2 * np.max(eigenvalues))
-                    / np.sum((sample_mu - self.mu_target_) ** 2)
-                    / n_observations
-                )
-                # Positive-part James-Stein: above 1 the estimate would flip the
-                # sample mean around the target, below 0 it would move away from it.
-                self.beta_ = float(np.clip(beta, 0.0, 1.0))
+                squared_distance = np.sum((sample_mu - self.mu_target_) ** 2)
+                if squared_distance == 0:
+                    # Any weight gives the same estimate when the means coincide.
+                    self.beta_ = 0.0
+                else:
+                    eigenvalues = np.linalg.eigvalsh(covariance)
+                    beta = (
+                        (np.sum(eigenvalues) - 2 * np.max(eigenvalues))
+                        / squared_distance
+                        / n_observations
+                    )
+                    self.beta_ = float(np.clip(beta, 0.0, 1.0))
                 self.alpha_ = 1 - self.beta_
             case ShrunkMuMethods.BAYES_STEIN:
                 if cov_inv is None:

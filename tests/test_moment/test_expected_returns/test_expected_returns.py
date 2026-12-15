@@ -771,6 +771,20 @@ class TestShrunkMu:
             model.alpha_ * X.mean().to_numpy() + model.beta_ * model.mu_target_,
         )
 
+    @pytest.mark.parametrize("vol_weighted_target", [False, True])
+    @pytest.mark.parametrize("n_assets", [2, 3])
+    def test_james_stein_sample_mean_equals_target(self, vol_weighted_target, n_assets):
+        # All assets have the same mean and the covariance is proportional to the
+        # identity. The numerator is zero for two assets and positive for three.
+        basis = np.eye(n_assets)
+        X = 1.0 + np.vstack((basis, -basis))
+        with np.errstate(divide="raise", invalid="raise"):
+            model = ShrunkMu(vol_weighted_target=vol_weighted_target).fit(X)
+
+        assert model.beta_ == 0.0
+        assert model.alpha_ == 1.0
+        np.testing.assert_array_equal(model.mu_, X.mean(axis=0))
+
     def test_metadata_routing(self, X, implied_vol):
         with config_context(enable_metadata_routing=True):
             model = ShrunkMu(
