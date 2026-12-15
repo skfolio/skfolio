@@ -40,6 +40,14 @@ class TestPearsonDistance:
         )
         assert np.all(distance.distance_ >= 0) and np.all(distance.distance_ <= 1)
 
+    def test_single_asset(self):
+        X = np.random.default_rng(0).normal(size=(50, 1))
+        distance = PearsonDistance().fit(X)
+        assert distance.codependence_.shape == (1, 1)
+        assert distance.distance_.shape == (1, 1)
+        np.testing.assert_allclose(distance.codependence_, [[1.0]])
+        np.testing.assert_allclose(distance.distance_, [[0.0]], atol=1e-7)
+
     #  PearsonDistance can be instantiated with default parameters
     def test_instantiation_with_default_parameters(self):
         pd = PearsonDistance()
