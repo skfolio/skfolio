@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v1.17.2 (2026-12-15)
+
+### Bug Fixes
+
+- **optimization**: Custom constraints in ratio optimization and risk budgeting
+  ([#590](https://github.com/skfolio/skfolio/pull/590),
+  [`15a68e3`](https://github.com/skfolio/skfolio/commit/15a68e3f3f4caeac328ddf9def136f66935d54f1))
+
+
 ## v1.17.1 (2026-12-14)
 
 ### Bug Fixes
