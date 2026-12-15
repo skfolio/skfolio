@@ -2,6 +2,27 @@
 
 <!-- version list -->
 
+## v1.17.4 (2026-12-15)
+
+### Bug Fixes
+
+- **measures**: Return positive zero for zero risk so ratios are not -inf
+  ([#564](https://github.com/skfolio/skfolio/pull/564),
+  [`1890020`](https://github.com/skfolio/skfolio/commit/189002002b56e8f8c17e665d335f2c6249ebe779))
+
+- **moments**: Clip the James-Stein shrinkage of ShrunkMu to [0, 1]
+  ([#583](https://github.com/skfolio/skfolio/pull/583),
+  [`f6ac5b7`](https://github.com/skfolio/skfolio/commit/f6ac5b743720df9fffebd1019026eb8a5d2aef59))
+
+- **portfolio**: Support NumPy dtype and copy arguments
+  ([#578](https://github.com/skfolio/skfolio/pull/578),
+  [`c9d86d2`](https://github.com/skfolio/skfolio/commit/c9d86d225d017597cfe17f06f635cbed05e56a8d))
+
+- **prior**: Use the view's beta and the prior weights in EntropyPooling prior views
+  ([#589](https://github.com/skfolio/skfolio/pull/589),
+  [`bab5f0c`](https://github.com/skfolio/skfolio/commit/bab5f0c6b3a6b94a26304ce81264efda06af2181))
+
+
 ## v1.17.3 (2026-12-15)
 
 ### Bug Fixes
