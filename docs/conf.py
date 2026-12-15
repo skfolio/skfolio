@@ -107,6 +107,9 @@ EXAMPLE_DESCRIPTIONS = {
     "auto_examples/mean_risk/plot_17_failure_and_fallbacks": (
         "Handling optimization failures with fallback estimators and diagnostics"
     ),
+    "auto_examples/mean_risk/plot_custom_constraint": (
+        "Defining a custom constraint to limit portfolio concentration"
+    ),
     # Factor Models
     "auto_examples/factor_models/plot_characteristics_factor_model": (
         "Building and evaluating a characteristics-based cross-sectional factor model"
@@ -325,6 +328,7 @@ EXAMPLE_DATE_MODIFIED = {
     "auto_examples/mean_risk/plot_15_mip_cardinality_constraints": "2024-11-19",
     "auto_examples/mean_risk/plot_16_mip_threshold_constraints": "2024-11-19",
     "auto_examples/mean_risk/plot_17_failure_and_fallbacks": "2026-04-21",
+    "auto_examples/mean_risk/plot_custom_constraint": "2026-12-14",
     # Risk Budgeting
     "auto_examples/risk_budgeting/plot_1_risk_parity_variance": "2023-12-18",
     "auto_examples/risk_budgeting/plot_2_risk_budgeting_CVaR": "2023-12-18",
@@ -618,6 +622,7 @@ TUTORIAL_ORDER = {
         "plot_14_black_litterman_factor_model.py",
         "plot_15_mip_cardinality_constraints.py",
         "plot_16_mip_threshold_constraints.py",
+        "plot_custom_constraint.py",
         "plot_17_failure_and_fallbacks.py",
     ),
     "factor_models": (

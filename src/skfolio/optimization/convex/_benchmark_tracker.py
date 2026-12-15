@@ -154,7 +154,7 @@ class BenchmarkTracker(MeanRisk):
         See :class:`~skfolio.optimization.MeanRisk` for details.
 
     scale_constraints : float, optional
-        Positive scaling factor for the constraints.
+        Positive scaling factor for the built-in constraints.
         See :class:`~skfolio.optimization.MeanRisk` for details.
 
     save_problem : bool, default=False
@@ -165,8 +165,8 @@ class BenchmarkTracker(MeanRisk):
         Add a custom objective to the existing objective expression.
         See :class:`~skfolio.optimization.MeanRisk` for details.
 
-    add_constraints : Callable[[cp.Variable], cp.Expression | list[cp.Expression]], optional
-        Add a custom constraint or a list of constraints to the existing constraints.
+    add_constraints : Callable[[cp.Variable], cp.Constraint | list[cp.Constraint]], optional
+        Add custom constraints on the asset weights.
         See :class:`~skfolio.optimization.MeanRisk` for details.
 
     portfolio_params : dict, optional

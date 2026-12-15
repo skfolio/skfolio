@@ -327,12 +327,12 @@ class RiskBudgeting(ConvexOptimization):
         It is a function that must take as argument the weights `w` and returns a
         CVXPY expression.
 
-    add_constraints : Callable[[cp.Variable], cp.Expression | list[cp.Expression]], optional
-        Add a custom constraint or a list of constraints to the existing constraints.
-        It must be a function taking the CVXPY weight variable `w` as its first
-        positional argument and, optionally, the estimator instance as its second.
-        It must return a CVXPY expression or a list of CVXPY expressions, evaluated
-        when `fit` is called.
+    add_constraints : Callable[[cp.Variable], cp.Constraint | list[cp.Constraint]], optional
+        Add custom constraints on the asset weights. During `fit`, the function takes
+        the CVXPY weight variable `w` as its first positional argument and, optionally,
+        the estimator instance as its second. It must return a CVXPY constraint or
+        a list of constraints. Boolean variables are not supported in `RiskBudgeting`.
+        See :ref:`Custom Constraints <custom_portfolio_constraints>`.
 
         For example, to require an effective number of assets of at least 20:
 
@@ -391,7 +391,7 @@ class RiskBudgeting(ConvexOptimization):
         The default (`None`) is set depending on the problem.
 
     scale_constraints : float, optional
-        Positive scaling factor for the constraints.
+        Positive scaling factor for the built-in constraints.
         It can be used to improve optimization accuracy in specific cases.
         The default (`None`) is set depending on the problem.
 
@@ -695,7 +695,14 @@ class RiskBudgeting(ConvexOptimization):
 
         # custom objectives and constraints
         custom_objective = self._get_custom_objective(w=w)
-        constraints += self._get_custom_constraints(w=w)
+        custom_constraints, boolean_products = self._get_custom_constraints(
+            w=w, factor=factor, other_expressions=(custom_objective, gross_return)
+        )
+        if boolean_products:
+            raise ValueError(
+                "RiskBudgeting does not support Boolean variables in `add_constraints`."
+            )
+        constraints += custom_constraints
 
         objective = cp.Minimize(
             risk * self._scale_objective + custom_objective * self._scale_objective

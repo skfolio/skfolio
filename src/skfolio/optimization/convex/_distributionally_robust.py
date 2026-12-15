@@ -188,12 +188,12 @@ class DistributionallyRobustCVaR(ConvexOptimization):
         It must return a convex CVXPY expression, evaluated when `fit` is called
         and added to the loss being minimized.
 
-    add_constraints : Callable[[cp.Variable], cp.Expression | list[cp.Expression]], optional
-        Add a custom constraint or a list of constraints to the existing constraints.
-        It must be a function taking the CVXPY weight variable `w` as its first
-        positional argument and, optionally, the estimator instance as its second.
-        It must return a CVXPY expression or a list of CVXPY expressions, evaluated
-        when `fit` is called.
+    add_constraints : Callable[[cp.Variable], cp.Constraint | list[cp.Constraint]], optional
+        Add custom constraints on the asset weights. During `fit`, the function takes
+        the CVXPY weight variable `w` as its first positional argument and, optionally,
+        the estimator instance as its second. It must return a CVXPY constraint or
+        a list of constraints.
+        See :ref:`Custom Constraints <custom_portfolio_constraints>`.
 
         For example, to require an effective number of assets of at least 20:
 
@@ -235,7 +235,7 @@ class DistributionallyRobustCVaR(ConvexOptimization):
         The default (`None`) is set depending on the problem.
 
     scale_constraints : float, optional
-        Positive scaling factor for the constraints.
+        Positive scaling factor for the built-in constraints.
         It can be used to improve optimization accuracy in specific cases.
         The default (`None`) is set depending on the problem.
 
@@ -666,7 +666,8 @@ class DistributionallyRobustCVaR(ConvexOptimization):
         )
         regularization = self._cvx_regularization(w=w)
         custom_objective = self._get_custom_objective(w=w)
-        constraints += self._get_custom_constraints(w=w)
+        custom_constraints, _ = self._get_custom_constraints(w=w, factor=factor)
+        constraints += custom_constraints
 
         objective = cp.Minimize(
             _scaled(

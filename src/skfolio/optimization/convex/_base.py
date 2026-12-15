@@ -34,7 +34,9 @@ from skfolio.measures import RiskMeasure, owa_gmd_weights
 from skfolio.optimization._base import BaseOptimization
 from skfolio.optimization.convex._utils import (
     _DEFAULT_HOMOGENIZATION_FACTOR_BOUND,
+    _EXTREME_HOMOGENIZATION_FACTOR_BOUND,
     _RatioBounds,
+    _homogenize_constraints,
 )
 from skfolio.prior import BasePrior, ReturnDistribution
 from skfolio.typing import AnyArray, ArrayLike, BoolArray, FloatArray, StrArray
@@ -65,11 +67,6 @@ _MIN_HOMOGENIZATION_FACTOR = 1e-12
 # We allow 0.1 basis point on the returned weights when checking position limits.
 # This matches the cutoff Portfolio uses to count invested assets.
 _POSITION_WEIGHT_TOLERANCE = 1e-5
-
-# Some portfolios require a homogenization factor above 100 million.
-# For big-M bounds of 1 billion or more, we use 1,000 to reduce the risk
-# of violating cardinality or threshold constraints.
-_EXTREME_HOMOGENIZATION_FACTOR_BOUND = 1e9
 
 _BOUND_TO_FACTOR_WARNING_RATIO = 100_000
 
@@ -465,12 +462,11 @@ class ConvexOptimization(BaseOptimization, ABC):
         It is a function that must take as argument the weights `w` and returns a
         CVXPY expression.
 
-    add_constraints : Callable[[cp.Variable], cp.Expression | list[cp.Expression]], optional
-        Add a custom constraint or a list of constraints to the existing constraints.
-        It must be a function taking the CVXPY weight variable `w` as its first
-        positional argument and, optionally, the estimator instance as its second.
-        It must return a CVXPY expression or a list of CVXPY expressions, evaluated
-        when `fit` is called.
+    add_constraints : Callable[[cp.Variable], cp.Constraint | list[cp.Constraint]], optional
+        Add constraints on the asset weights. During `fit`, the function takes the
+        CVXPY weight variable `w` as its first positional argument and, optionally,
+        the estimator instance as its second. It must return a CVXPY constraint or
+        a list of constraints.
 
         For example, to require an effective number of assets of at least 20:
 
@@ -529,7 +525,7 @@ class ConvexOptimization(BaseOptimization, ABC):
         The default (`None`) is set depending on the problem.
 
     scale_constraints : float, optional
-        Positive scaling factor for the constraints.
+        Positive scaling factor for the built-in constraints.
         It can be used to improve optimization accuracy in specific cases.
         The default (`None`) is set depending on the problem.
 
@@ -884,6 +880,7 @@ class ConvexOptimization(BaseOptimization, ABC):
         factor: skt.Factor,
         allow_negative_weights: bool = True,
         return_distribution: ReturnDistribution | None = None,
+        boolean_products: list[tuple[cp.Variable, cp.Variable]] | None = None,
     ) -> tuple[list[cpc.Constraint], _RatioBounds | None]:
         """Compute weight constraints from input parameters.
 
@@ -904,6 +901,9 @@ class ConvexOptimization(BaseOptimization, ABC):
         return_distribution : ReturnDistribution, optional
             The return distribution containing the factor model data (loading_matrix,
             factor_names, factor_families) for factor constraints.
+
+        boolean_products : list of (cvxpy Variable, cvxpy Variable), optional
+            Boolean variables in `add_constraints` and their scaled counterparts.
 
         Returns
         -------
@@ -979,15 +979,6 @@ class ConvexOptimization(BaseOptimization, ABC):
             or threshold_short is not None
         )
 
-        if is_mip and self.solver not in MI_SOLVERS:
-            raise ValueError(
-                "You are using constraints that require a mixed-integer solver and "
-                f"{self.solver} doesn't support MIP problems. For an open-source "
-                "option, we recommend using SCIP by setting `solver='SCIP'`. "
-                "To install it, use: `pip install cvxpy[SCIP]`. For commercial "
-                "solvers, supported options include MOSEK, GUROBI, or CPLEX."
-            )
-
         constraints += self._weight_and_exposure_constraints(
             w=w,
             factor=factor,
@@ -1011,6 +1002,23 @@ class ConvexOptimization(BaseOptimization, ABC):
             )
             constraints += selection_constraints
 
+        if boolean_products:
+            if ratio_bounds is None:
+                ratio_bounds = _RatioBounds(
+                    min_weights=-np.inf if min_weights is None else min_weights,
+                    max_weights=np.inf if max_weights is None else max_weights,
+                )
+            ratio_bounds.boolean_products = boolean_products
+            bound = ratio_bounds.factor_bound
+            # Each product is zero when the Boolean is false and equals the
+            # homogenization factor otherwise. All products share the same bound.
+            for boolean, product in boolean_products:
+                constraints += [
+                    product <= factor,
+                    product <= bound * boolean,
+                    product >= factor - bound * (1 - boolean),
+                ]
+
         constraints += self._linear_constraints(
             w=w,
             factor=factor,
@@ -1018,9 +1026,14 @@ class ConvexOptimization(BaseOptimization, ABC):
             assets_names=assets_names,
             investable_mask=investable_mask,
             return_distribution=return_distribution,
+            ratio_bounds=ratio_bounds,
         )
         constraints += self._matrix_inequality_constraints(
-            n_assets=n_assets, w=w, factor=factor, investable_mask=investable_mask
+            n_assets=n_assets,
+            w=w,
+            factor=factor,
+            investable_mask=investable_mask,
+            ratio_bounds=ratio_bounds,
         )
 
         return constraints, ratio_bounds
@@ -1119,8 +1132,7 @@ class ConvexOptimization(BaseOptimization, ABC):
         """Build cardinality and threshold constraints.
 
         Bounds, thresholds, and groups must already be aligned with the investable
-        assets. All-zero thresholds must be converted to `None`. The caller checks
-        that the solver supports mixed-integer problems.
+        assets. All-zero thresholds must be converted to `None`.
         """
         if max_weights is None or min_weights is None:
             raise ValueError(
@@ -1210,7 +1222,15 @@ class ConvexOptimization(BaseOptimization, ABC):
         selected_factor, short_factor = selected, short
         ratio_bounds = None
         if isinstance(factor, cp.Variable):
-            factor_bound = cp.Parameter(nonneg=True, name="factor_bound")
+            ratio_bounds = _RatioBounds(
+                min_weights=min_weights,
+                max_weights=max_weights,
+                cardinality=cardinality,
+                group_limits=group_limits,
+                threshold_long=threshold_long,
+                threshold_short=threshold_short,
+            )
+            factor_bound = ratio_bounds.factor_bound
             # We keep the product of the factor and each position flag explicit.
             # Eliminating it slowed the cardinality-constrained Sharpe benchmark.
             selected_factor = cp.Variable(n_assets, nonneg=True)
@@ -1226,16 +1246,6 @@ class ConvexOptimization(BaseOptimization, ABC):
                 total_factor <= factor,
                 total_factor >= factor - factor_bound * (1 - invested),
             ]
-
-            ratio_bounds = _RatioBounds(
-                factor_bound=factor_bound,
-                min_weights=min_weights,
-                max_weights=max_weights,
-                cardinality=cardinality,
-                group_limits=group_limits,
-                threshold_long=threshold_long,
-                threshold_short=threshold_short,
-            )
 
         # Only the selected side contributes to the weight bounds, so an inactive long
         # threshold cannot limit the size of a short position, or vice versa.
@@ -1261,6 +1271,7 @@ class ConvexOptimization(BaseOptimization, ABC):
         assets_names: StrArray | None,
         investable_mask: BoolArray | None,
         return_distribution: ReturnDistribution | None,
+        ratio_bounds: _RatioBounds | None,
     ) -> list[cpc.Constraint]:
         """Build equalities and inequalities from `linear_constraints`.
 
@@ -1314,6 +1325,15 @@ class ConvexOptimization(BaseOptimization, ABC):
                 loading_matrix=loading_matrix,
                 factor_groups=factor_groups,
             )
+            if ratio_bounds is not None and ratio_bounds.boolean_products:
+                # An equality fixes the exposure. An upper bound below zero
+                # requires a short exposure of at least its absolute value.
+                ratio_bounds.required_exposures.extend(
+                    zip(a_eq, abs(b_eq), strict=True)
+                )
+                ratio_bounds.required_exposures.extend(
+                    zip(a_ineq, -b_ineq, strict=True)
+                )
             if len(a_eq) != 0:
                 constraints.append(
                     a_eq @ w * self._scale_constraints
@@ -1335,6 +1355,7 @@ class ConvexOptimization(BaseOptimization, ABC):
         w: cp.Variable,
         factor: skt.Factor,
         investable_mask: BoolArray | None,
+        ratio_bounds: _RatioBounds | None,
     ) -> list[cpc.Constraint]:
         """Build `left_inequality @ w <= right_inequality * factor` constraints.
 
@@ -1343,8 +1364,8 @@ class ConvexOptimization(BaseOptimization, ABC):
         """
         constraints = []
         if self.left_inequality is not None and self.right_inequality is not None:
-            left_inequality = np.asarray(self.left_inequality)
-            right_inequality = np.asarray(self.right_inequality)
+            left_inequality = np.asarray(self.left_inequality, dtype=float)
+            right_inequality = np.asarray(self.right_inequality, dtype=float)
             if left_inequality.ndim != 2:
                 raise ValueError(
                     f"`left_inequality` must be a 2D array, got {left_inequality.ndim}D"
@@ -1373,6 +1394,10 @@ class ConvexOptimization(BaseOptimization, ABC):
                     "`left_inequality` and `right_inequality` must have same number of"
                     f" rows (i.e. n_inequalities) , got {left_inequality.shape[0]} and"
                     f" {right_inequality.shape[0]}"
+                )
+            if ratio_bounds is not None and ratio_bounds.boolean_products:
+                ratio_bounds.required_exposures.extend(
+                    zip(left_inequality, -right_inequality, strict=True)
                 )
             constraints.append(
                 left_inequality @ w * self._scale_constraints
@@ -1445,29 +1470,50 @@ class ConvexOptimization(BaseOptimization, ABC):
             func=self.add_objective, w=w, name="add_objective"
         )
 
-    def _get_custom_constraints(self, w: cp.Variable) -> list[cpc.Constraint]:
-        """Return the list of CVXPY expressions evaluated by calling the
-        `add_constraint`s function if provided, otherwise returns an empty list.
+    def _get_custom_constraints(
+        self,
+        w: cp.Variable,
+        factor: skt.Factor,
+        other_expressions: tuple[cp.Expression, ...] = (),
+    ) -> tuple[list[cpc.Constraint], list[tuple[cp.Variable, cp.Variable]]]:
+        """Return the user custom constraints defined by `add_constraints`.
 
         Parameters
         ----------
         w : cvxpy Variable
-           The CVXPY Variable representing assets weights.
+            Scaled asset weights.
+
+        factor : cvxpy Variable | cvxpy Constant
+            Homogenization factor used to recover the asset weights.
+
+        other_expressions : tuple of cvxpy Expression, optional
+            Expressions that may share variables with the custom constraints.
 
         Returns
         -------
-        expressions : list of cvxpy Expression
-            The list of CVXPY expressions evaluated by calling the
-            `add_constraints` function if provided, otherwise returns an empty list.
+        constraints : list of cvxpy Constraint
+            Custom constraints, or an empty list if none were provided.
+
+        boolean_products : list of (cvxpy Variable, cvxpy Variable)
+            Boolean variables and their products with the homogenization factor.
         """
         if self.add_constraints is None:
-            return []
+            return [], []
+
         constraints = self._call_custom_func(
-            func=self.add_constraints, w=w, name="add_constraint"
+            func=self.add_constraints, w=w, name="add_constraints"
         )
-        if isinstance(constraints, list):
-            return constraints
-        return [constraints]
+        if not isinstance(constraints, list):
+            constraints = [constraints]
+        if isinstance(factor, cp.Constant):
+            return constraints, []
+
+        return _homogenize_constraints(
+            constraints,
+            factor,
+            save_problem=self.save_problem,
+            other_expressions=other_expressions,
+        )
 
     def _solve_problem(
         self,
@@ -1510,8 +1556,8 @@ class ConvexOptimization(BaseOptimization, ABC):
         Raises
         ------
         ValueError
-            If the solver is unavailable or parameter arrays are empty or have
-            different lengths.
+            If the solver is unavailable or lacks the required mixed-integer support,
+            or if parameter arrays are empty or have different lengths.
         ConvexOptimizationError
             If a single solve fails, all targets in a sweep fail, or a target fails
             while `raise_on_failure` is True.
@@ -1529,6 +1575,15 @@ class ConvexOptimization(BaseOptimization, ABC):
         """
         if self.solver not in INSTALLED_SOLVERS:
             raise ValueError(f"The solver {self.solver} is not installed.")
+
+        if self.solver not in MI_SOLVERS and problem.is_mixed_integer():
+            raise ValueError(
+                "You are using constraints that require a mixed-integer solver and "
+                f"{self.solver} doesn't support MIP problems. For an open-source "
+                "option, we recommend using SCIP by setting `solver='SCIP'`. "
+                "To install it, use: `pip install cvxpy[SCIP]`. For commercial "
+                "solvers, supported options include MOSEK, GUROBI, or CPLEX."
+            )
 
         if parameters_values is None:
             parameters_values = []
@@ -3101,33 +3156,34 @@ def _solve(
     ------
     ConvexOptimizationError
         If solving fails, weights are unavailable, the factor is invalid, the
-        normalized weights violate position limits, or results are non-finite.
+        normalized weights violate position limits, Boolean values are inconsistent,
+        or results are non-finite.
 
     Warns
     -----
     UserWarning
-        If the solver returns a usable solution with a status other than
-        `optimal`, the calculated upper bound on the homogenization factor is
-        reduced for numerical stability, or the bound used by the solver is
-        large relative to the factor at the solution.
+        If the solver returns a usable solution with a status other than `optimal`, the
+        upper bound on the homogenization factor may exclude a better portfolio, or the
+        bound is large relative to the factor at the solution.
     """
     factor_bound = None
     use_default_bound = False
     if ratio_bounds is not None:
         bounds = ratio_bounds.factor_bound_values
         factor_bound = float(bounds.flat[0 if bounds.size == 1 else index])
-        if not np.isfinite(factor_bound):
-            use_default_bound = True
-        elif factor_bound >= _EXTREME_HOMOGENIZATION_FACTOR_BOUND:
-            use_default_bound = True
-            warnings.warn(
-                "Solution may be suboptimal. To avoid numerical instability, "
-                "the upper bound on the homogenization factor was reduced from "
-                f"{factor_bound:g} to {_DEFAULT_HOMOGENIZATION_FACTOR_BOUND:,g}. "
-                "This may exclude portfolios with very small positive excess returns.",
-                stacklevel=2,
-            )
+        use_default_bound = (
+            not np.isfinite(factor_bound)
+            or factor_bound >= _EXTREME_HOMOGENIZATION_FACTOR_BOUND
+        )
         if use_default_bound:
+            if np.isfinite(factor_bound) and not ratio_bounds.boolean_products:
+                warnings.warn(
+                    "Solution may be suboptimal. To avoid numerical instability, "
+                    "the upper bound on the homogenization factor was reduced from "
+                    f"{factor_bound:g} to {_DEFAULT_HOMOGENIZATION_FACTOR_BOUND:,g}. "
+                    "This may exclude portfolios with very small positive excess returns.",
+                    stacklevel=2,
+                )
             factor_bound = _DEFAULT_HOMOGENIZATION_FACTOR_BOUND
         ratio_bounds.factor_bound.value = factor_bound
 
@@ -3135,7 +3191,7 @@ def _solve(
     # status after solve() returns normally.
     status = None
     try:
-        # We suppress cvxpy warning as it is redundant with our warning
+        # We suppress CVXPY's warning because we issue our own below.
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             problem.solve(solver=solver, **solver_params)
@@ -3145,7 +3201,9 @@ def _solve(
             raise cp.SolverError("No solution found")
 
     except (cp.SolverError, sla.ArpackNoConvergence) as solver_error:
-        params_string = " ".join([f"{p.value:0g}" for p in problem.parameters()])
+        params_string = " ".join(
+            f"{p.value:0g}" for p in problem.parameters() if p.shape == ()
+        )
         if len(params_string) != 0:
             params_string = f" with parameters {params_string}"
         if use_default_bound and status in (
@@ -3179,19 +3237,44 @@ def _solve(
     if not np.isfinite(weights).all():
         raise ConvexOptimizationError("Allocation produced non-finite weights.")
 
-    # In ratio optimization with cardinality or threshold constraints, the big-M bound
-    # can far exceed the solved homogenization factor when another feasible portfolio's
-    # expected return is just above the risk-free rate. The solver's integrality
-    # tolerance can then allow a material weight in an asset it treats as unselected.
-    if ratio_bounds is not None and not ratio_bounds.positions_are_valid(
-        weights, _POSITION_WEIGHT_TOLERANCE
-    ):
-        raise ConvexOptimizationError(
-            f"Solver '{solver}' returned portfolio weights that violate the mixed-integer "
-            f"position constraints (homogenization factor {factor_value:g}, "
-            f"upper bound {factor_bound:g}). "
-            "Check the problem scaling or try another solver."
-        )
+    if ratio_bounds is not None:
+        # In ratio optimization with cardinality or threshold constraints, the big-M
+        # bound can far exceed the solved homogenization factor when another feasible
+        # portfolio's expected return is just above the risk-free rate. The solver's
+        # integrality tolerance can then allow a material weight in an asset it treats
+        # as unselected.
+        if not ratio_bounds.positions_are_valid(weights, _POSITION_WEIGHT_TOLERANCE):
+            raise ConvexOptimizationError(
+                f"Solver '{solver}' returned asset weights that violate the "
+                f"mixed-integer position constraints (homogenization factor "
+                f"{factor_value:g}, upper bound {factor_bound:g}). "
+                "Check the problem scaling or try another solver."
+            )
+        for boolean, product in ratio_bounds.boolean_products:
+            # A large bound can amplify the solver's integrality tolerance. If the
+            # recovered value differs from the Boolean decision, the asset weights may
+            # violate the user's custom constraints
+            recovered_boolean = np.asarray(product.value) / factor_value
+            # CVXPY exposes sparse variables through .value_sparse, but diagonal
+            # variables can return a sparse matrix through .value
+            boolean_value = (
+                boolean.value_sparse
+                if boolean.attributes["sparsity"]
+                else boolean.value
+            )
+            if sp.issparse(boolean_value):
+                boolean_value = boolean_value.toarray()  # ty: ignore[missing-union-attribute]
+            if not np.allclose(
+                recovered_boolean,
+                np.rint(boolean_value),
+                atol=_POSITION_WEIGHT_TOLERANCE,
+                rtol=0,
+            ):
+                raise ConvexOptimizationError(
+                    f"Solver '{solver}' returned inconsistent Boolean values in "
+                    "`add_constraints`. Check the problem scaling or try another solver."
+                )
+
     problem_values = {}
     with np.errstate(over="ignore", invalid="ignore"):
         for name, expression in reporting_expressions.items():
@@ -3201,6 +3284,35 @@ def _solve(
                     f"Optimization produced a non-finite '{name}' value."
                 )
             problem_values[name] = value
+
+    if ratio_bounds is not None and ratio_bounds.boolean_products:
+        objective = problem_values["objective"]
+        if use_default_bound and ratio_bounds.objective_lower_bound > 0:
+            # The solver can underestimate volatility at small scales. We use the risk
+            # at the returned weights to check whether a better portfolio could require
+            # a larger homogenization factor.
+            objective = (
+                problem_values["risk"] * factor_value**ratio_bounds.risk_degree
+                + problem_values["regularization"] * factor_value
+            )
+        if use_default_bound and objective >= ratio_bounds.objective_lower_bound:
+            warnings.warn(
+                "Solution may be suboptimal. With Boolean variables in "
+                "`add_constraints`, the default upper bound of "
+                f"{factor_bound:,g} on the homogenization factor may have "
+                "excluded a better portfolio.",
+                stacklevel=2,
+            )
+        elif ratio_bounds.requires_non_negative_objective and objective < 0:
+            # With an inequality on excess return, increasing the factor can lower a
+            # negative objective without changing the asset weights. We can still return
+            # the weights, but the bound may affect optimality.
+            warnings.warn(
+                "Solution may be suboptimal. With a negative objective, increasing "
+                "the homogenization factor can improve the objective without "
+                "improving the portfolio's ratio.",
+                stacklevel=2,
+            )
 
     weights = np.array(weights, dtype=float)
     if not problem.status == cp.OPTIMAL:

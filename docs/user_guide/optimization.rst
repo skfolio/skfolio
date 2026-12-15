@@ -369,6 +369,35 @@ estimators use a lifted semidefinite formulation, while
 :class:`~skfolio.uncertainty_set.OrthogonalCovarianceUncertaintySet` uses a compact
 representation in the factor model's orthogonal space.
 
+.. _custom_portfolio_constraints:
+
+Custom Constraints
+==================
+
+With `add_constraints`, you can define custom constraints on the asset weights.
+The function takes the weights `w` and returns a CVXPY constraint or a list of
+constraints. It can also take the estimator as a second argument to access
+fitted attributes.
+
+In this example, we limit the combined weight of the three largest positions
+in a minimum variance portfolio to 30%.
+
+.. code-block:: python
+
+    import cvxpy as cp
+
+    from skfolio.datasets import load_sp500_dataset
+    from skfolio.optimization import MeanRisk
+    from skfolio.preprocessing import prices_to_returns
+
+    X = prices_to_returns(load_sp500_dataset())
+    model = MeanRisk(add_constraints=lambda w: cp.sum_largest(w, 3) <= 0.30)
+    model.fit(X)
+    print(sum(sorted(model.weights_)[-3:]))
+
+The :ref:`Custom Constraint <sphx_glr_auto_examples_mean_risk_plot_custom_constraint.py>`
+tutorial shows how to apply the UCITS 5/10/40 rule.
+
 
 Going Further
 =============
