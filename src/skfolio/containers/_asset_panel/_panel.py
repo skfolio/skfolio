@@ -713,9 +713,9 @@ class AssetPanel(_BaseAssetPanel):
             Output format used when `fields` is not a single string. In long format,
             rows are indexed by `(observation, asset)` and filtered by `active_mask`.
             In wide format, columns are indexed by `(field, asset)`.
-            If a selected field would share a column label with a generated mask,
-            the export raises `ValueError`. Pass its name as a single string to
-            export that field on its own.
+            Both formats include `estimation_mask`. Wide format also includes
+            `active_mask`. A column name conflict raises `ValueError`.
+            Pass the field name as a string to export it separately.
 
         decode_categoricals : bool, default=True
             If `True`, categorical codes are decoded to labels.
