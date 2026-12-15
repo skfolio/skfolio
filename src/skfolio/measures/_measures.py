@@ -566,7 +566,7 @@ def worst_realization(returns: ArrayLike) -> float | FloatArray:
     with warnings.catch_warnings():
         # all-NaN slice warning
         warnings.simplefilter("ignore", category=RuntimeWarning)
-        return -np.nanmin(returns, axis=0)
+        return _normalize_zero(-np.nanmin(returns, axis=0))
 
 
 def value_at_risk(
@@ -628,9 +628,10 @@ def value_at_risk(
     .. [2] "Quantitative Risk Management: Concepts, Techniques and Tools",
         Princeton University Press, McNeil, Frey & Embrechts (2015)
     """
-    return _tail_risk(
+    risk = _tail_risk(
         returns, beta=beta, sample_weight=sample_weight, conditional=False
     )
+    return _normalize_zero(risk)
 
 
 def cvar(
@@ -669,7 +670,8 @@ def cvar(
     weights are rescaled to sum to one. The result is NaN if no observations
     or no positive weight remain.
     """
-    return _tail_risk(returns, beta=beta, sample_weight=sample_weight, conditional=True)
+    risk = _tail_risk(returns, beta=beta, sample_weight=sample_weight, conditional=True)
+    return _normalize_zero(risk)
 
 
 def entropic_risk_measure(
@@ -833,8 +835,7 @@ def evar(
         else:
             scaled_evar = _weighted_evar(scaled_losses, beta, log_probabilities)
         value = max_loss + spread * scaled_evar
-    # Adding 0.0 maps a negative zero to 0.0.
-    return value + 0.0
+    return _normalize_zero(value)
 
 
 def get_cumulative_returns(
@@ -1025,7 +1026,7 @@ def average_drawdown(
         If `drawdowns` is a 1D-array, the result is a float.
         If `drawdowns` is a 2D-array, the result is a ndarray of shape (n_assets,).
     """
-    return -mean(drawdowns, sample_weight=sample_weight)
+    return _normalize_zero(-mean(drawdowns, sample_weight=sample_weight))
 
 
 def cdar(
@@ -1774,6 +1775,28 @@ def _weighted_variance(
     if biased:
         return result
     return result / np.where(correction == 0, np.nan, correction)
+
+
+def _normalize_zero(value: float | FloatArray) -> float | FloatArray:
+    """Convert negative zero to positive zero.
+
+    In NumPy, dividing a positive excess return by `-0.0` produces negative infinity,
+    which gives the risk-adjusted ratio the wrong sign.
+
+    Parameters
+    ----------
+    value : float or ndarray of shape (n_assets,)
+        The risk measure for a single return series or one value per asset.
+
+    Returns
+    -------
+    normalized : float or ndarray of shape (n_assets,)
+        The input with each `-0.0` replaced by `+0.0`. All other values remain
+        unchanged.
+    """
+    # We use integer zero because adding 0.0 can round large integers and raises
+    # TypeError for Decimal values.
+    return value + 0
 
 
 def _tail_risk(

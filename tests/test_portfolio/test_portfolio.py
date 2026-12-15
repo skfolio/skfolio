@@ -250,6 +250,22 @@ def test_portfolio_annualized_ratios_with_risk_free_rate(X, weights, risk_free_r
         )
 
 
+def test_portfolio_zero_risk_ratios():
+    returns = np.array([0.0, 0.01, 0.0, 0.02, 0.0])
+    portfolio = Portfolio(returns[:, None], weights=[1.0])
+
+    with np.errstate(divide="ignore"):
+        assert portfolio.calmar_ratio == np.inf
+        assert portfolio.cdar_ratio == np.inf
+        assert portfolio.edar_ratio == np.inf
+        assert portfolio.average_drawdown_ratio == np.inf
+        assert portfolio.drawdown_at_risk_ratio == np.inf
+        assert portfolio.value_at_risk_ratio == np.inf
+        assert portfolio.cvar_ratio == np.inf
+        assert portfolio.evar_ratio == np.inf
+        assert portfolio.worst_realization_ratio == np.inf
+
+
 def test_portfolio_deprecated_annualized_factor(X, weights):
     with pytest.warns(FutureWarning, match="annualized_factor"):
         portfolio = Portfolio(X=X, weights=weights, annualized_factor=12)
