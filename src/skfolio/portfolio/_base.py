@@ -61,7 +61,7 @@ from skfolio.measures import (
     RatioMeasure,
     RiskMeasure,
 )
-from skfolio.typing import FloatArray, IntArray
+from skfolio.typing import AnyArray, FloatArray, IntArray
 from skfolio.utils.figure import format_period
 from skfolio.utils.sorting import dominate
 from skfolio.utils.tools import (
@@ -653,7 +653,7 @@ class BasePortfolio:
 
     def __array__(
         self, dtype: npt.DTypeLike | None = None, copy: bool | None = None
-    ) -> skt.AnyArray:
+    ) -> AnyArray:
         """Return the portfolio returns as a NumPy array.
 
         Parameters
