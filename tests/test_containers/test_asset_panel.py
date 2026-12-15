@@ -1952,6 +1952,45 @@ class TestDataFrameDescribeInfo:
         with pytest.raises(ValueError, match="output_format"):
             panel.to_dataframe(output_format="invalid")
 
+    @pytest.mark.parametrize(
+        ("output_format", "name"),
+        [
+            ("long", "estimation_mask"),
+            ("wide", "estimation_mask"),
+            ("wide", "active_mask"),
+        ],
+    )
+    def test_to_dataframe_rejects_mask_field_collision(self, output_format, name):
+        panel = _make_panel()
+        panel[name] = panel["x"] + 42
+        with pytest.raises(ValueError, match=name):
+            panel.to_dataframe(output_format=output_format)
+
+        # The single-field export has no generated mask columns.
+        np.testing.assert_array_equal(panel.to_dataframe(fields=name), panel["x"] + 42)
+
+    def test_to_dataframe_view_mask_namespace(self):
+        panel = _make_panel()
+        view = panel[1:4]
+        view["active_mask"] = view["x"] + 42
+        assets = ASSETS[[2, 0]]
+        long = view.to_dataframe(fields=["active_mask"], assets=assets)
+        expected = pd.DataFrame(
+            {
+                "active_mask": (panel["x"][1:4, [2, 0]] + 42).ravel(),
+                "estimation_mask": True,
+            },
+            index=pd.MultiIndex.from_product(
+                [OBSERVATIONS[1:4], assets], names=["observation", "asset"]
+            ),
+        )
+        pd.testing.assert_frame_equal(long, expected)
+        with pytest.raises(ValueError, match="active_mask"):
+            view.to_dataframe(
+                fields=iter(["active_mask"]), assets=assets, output_format="wide"
+            )
+        assert view.to_dataframe(assets=[], output_format="wide").shape == (3, 0)
+
     def test_to_dataframe_unknown_field_and_asset_raise(self):
         panel = _make_panel()
 
