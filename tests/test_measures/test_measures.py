@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 from fractions import Fraction
 
 import numpy as np
@@ -813,6 +814,14 @@ def test_worst_return(returns, expected):
     np.testing.assert_almost_equal(skm.worst_realization(returns), expected)
 
 
+@pytest.mark.parametrize("value", [2**53 + 1, Decimal("0.01")])
+def test_worst_realization_preserves_precision(value):
+    returns = np.array([[value]])
+    np.testing.assert_array_equal(
+        skm.worst_realization(returns), np.array([-value]), strict=True
+    )
+
+
 @pytest.mark.parametrize(
     "returns,sample_weight,expected",
     [
@@ -1217,17 +1226,30 @@ def test_evar_2d_is_computed_per_column(func, weighted):
 
 
 @pytest.mark.parametrize(
-    "func,values",
+    "measure",
     [
-        (skm.evar, np.zeros(50)),
-        (skm.edar, skm.get_drawdowns(np.full(60, 0.001))),
+        skm.value_at_risk,
+        skm.cvar,
+        skm.evar,
+        skm.worst_realization,
+        skm.drawdown_at_risk,
+        skm.max_drawdown,
+        skm.average_drawdown,
+        skm.cdar,
+        skm.edar,
     ],
 )
-def test_evar_zero_is_positive(func, values):
-    value = func(values)
-    assert value == 0.0
-    # A negative zero would turn the associated ratio into -inf.
-    assert not np.signbit(value)
+@pytest.mark.parametrize("shape", [(4,), (4, 2)])
+def test_zero_risk_is_positive_zero(measure, shape):
+    values = np.zeros(shape)
+    results = [measure(values)]
+    if measure in WEIGHTED_RETURN_MEASURES:
+        weights = np.array([0.01, 0.09, 0.3, 0.6])
+        results.append(measure(values, sample_weight=weights))
+
+    for result in results:
+        np.testing.assert_array_equal(result, 0.0)
+        assert not np.signbit(result).any()
 
 
 @pytest.mark.parametrize(
@@ -1740,28 +1762,3 @@ def test_deflated_sharpe_ratio_constant_series():
     # A real but very quiet series still gets a number
     quiet = np.random.default_rng(1).normal(0, 1e-8, 250)
     assert 0 <= skm.deflated_sharpe_ratio(quiet, sharpe_ratios) <= 1
-
-
-@pytest.mark.parametrize(
-    "measure,weighted",
-    [
-        (skm.value_at_risk, True),
-        (skm.cvar, True),
-        (skm.worst_realization, False),
-        (skm.drawdown_at_risk, True),
-        (skm.max_drawdown, False),
-        (skm.average_drawdown, True),
-        (skm.cdar, True),
-    ],
-)
-@pytest.mark.parametrize("ndim", [1, 2])
-def test_zero_risk_is_positive_zero(measure, weighted, ndim):
-    # These measures negate a statistic. A zero statistic must not become -0.0,
-    # otherwise a ratio with a positive excess return flips to -inf.
-    values = np.zeros(4) if ndim == 1 else np.zeros((4, 2))
-    results = [measure(values)]
-    if weighted:
-        results.append(measure(values, sample_weight=np.full(4, 0.25)))
-    for result in results:
-        np.testing.assert_array_equal(result, 0.0)
-        assert not np.signbit(result).any()

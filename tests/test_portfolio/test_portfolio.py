@@ -250,6 +250,22 @@ def test_portfolio_annualized_ratios_with_risk_free_rate(X, weights, risk_free_r
         )
 
 
+def test_portfolio_zero_risk_ratios():
+    returns = np.array([0.0, 0.01, 0.0, 0.02, 0.0])
+    portfolio = Portfolio(returns[:, None], weights=[1.0])
+
+    with np.errstate(divide="ignore"):
+        assert portfolio.calmar_ratio == np.inf
+        assert portfolio.cdar_ratio == np.inf
+        assert portfolio.edar_ratio == np.inf
+        assert portfolio.average_drawdown_ratio == np.inf
+        assert portfolio.drawdown_at_risk_ratio == np.inf
+        assert portfolio.value_at_risk_ratio == np.inf
+        assert portfolio.cvar_ratio == np.inf
+        assert portfolio.evar_ratio == np.inf
+        assert portfolio.worst_realization_ratio == np.inf
+
+
 def test_portfolio_deprecated_annualized_factor(X, weights):
     with pytest.warns(FutureWarning, match="annualized_factor"):
         portfolio = Portfolio(X=X, weights=weights, annualized_factor=12)
@@ -2337,22 +2353,3 @@ def test_dependency_exposure_truncates_missing_observations():
     graphs = GraphSeries([graph], observations=[100])
     with pytest.raises(ValueError, match=r"\(100\): \[0, 1, 2, 3, 4\]\.\.\."):
         portfolio.dependency_exposure(graphs)
-
-
-@pytest.mark.parametrize(
-    "returns",
-    [
-        # No drawdown.
-        [0.01, 0.02, 0.005, 0.015],
-        # Zero worst return, VaR and CVaR, and no drawdown.
-        [0.0, 0.01, 0.0, 0.02, 0.0],
-    ],
-)
-def test_portfolio_zero_risk_ratios_are_positive_infinity(returns):
-    portfolio = Portfolio(np.asarray(returns)[:, None], weights=[1.0])
-    assert portfolio.mean > 0
-    for measure in RatioMeasure:
-        risk = getattr(portfolio, measure.linked_risk_measure.value)
-        if risk == 0:
-            assert not np.signbit(risk), measure
-            assert getattr(portfolio, measure.value) == np.inf, measure
