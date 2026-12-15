@@ -2,6 +2,19 @@
 
 <!-- version list -->
 
+## v1.17.5 (2026-12-15)
+
+### Bug Fixes
+
+- **containers**: Reject ambiguous mask export names
+  ([#552](https://github.com/skfolio/skfolio/pull/552),
+  [`8e08a0a`](https://github.com/skfolio/skfolio/commit/8e08a0a6d807e9abc96e8a2d6c42fcd2d3ae2c9d))
+
+- **model-selection**: Preserve shifted rebalance dates
+  ([#553](https://github.com/skfolio/skfolio/pull/553),
+  [`8dc63a2`](https://github.com/skfolio/skfolio/commit/8dc63a283b1676e37c4de13cf2219cd626a36e59))
+
+
 ## v1.17.4 (2026-12-15)
 
 ### Bug Fixes
