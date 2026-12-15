@@ -2,6 +2,19 @@
 
 <!-- version list -->
 
+## v1.17.3 (2026-12-15)
+
+### Bug Fixes
+
+- **distance**: Keep PearsonDistance matrices 2D for a single asset
+  ([#557](https://github.com/skfolio/skfolio/pull/557),
+  [`a38fdf9`](https://github.com/skfolio/skfolio/commit/a38fdf90b92a44438aefe1ef17aab4662067dbed))
+
+- **utils**: Format infinite measures in Portfolio.summary
+  ([#563](https://github.com/skfolio/skfolio/pull/563),
+  [`3bdf7f9`](https://github.com/skfolio/skfolio/commit/3bdf7f9a81b65277c4dd273b25929ffe00a47a1a))
+
+
 ## v1.17.2 (2026-12-15)
 
 ### Bug Fixes
