@@ -23,11 +23,13 @@ from skfolio.metrics._covariance import (
     _aggregated_return_and_effective_covariance,
     _get_covariance,
     _prepare_active_subset,
+    _resolve_weights,
+    _weight_scale,
 )
 from skfolio.model_selection._validation import _route_params
 from skfolio.model_selection._walk_forward import WalkForward
 from skfolio.typing import ArrayLike, FloatArray, IntArray
-from skfolio.utils.stats import inverse_volatility_weights, squared_mahalanobis_dist
+from skfolio.utils.stats import squared_mahalanobis_dist
 from skfolio.utils.tools import fit_single_estimator, safe_indexing
 
 __all__ = [
@@ -912,6 +914,9 @@ def covariance_forecast_evaluation(
         If a 2D array of shape `(n_portfolios, n_assets)` is provided, each row defines
         a test portfolio and diagnostics are computed independently for each.
 
+        Each portfolio is rescaled to an absolute net exposure of one, or to a gross
+        exposure of one if it is dollar-neutral.
+
         For equal-weight calibration, pass `portfolio_weights=np.ones(n_assets) / n_assets`.
 
     purged_size : int, default=0
@@ -1067,7 +1072,7 @@ def _normalize_portfolio_weights(
         return None
 
     weights = np.atleast_2d(np.asarray(portfolio_weights, dtype=np.float64))
-    return weights / weights.sum(axis=1, keepdims=True)
+    return weights / _weight_scale(weights)
 
 
 def _compute_step_diagnostics(
@@ -1124,13 +1129,9 @@ def _compute_step_diagnostics(
         np.sum(aggregated_return**2 / scaled_variances) / n_active_assets
     )
 
-    if portfolio_weights is None:
-        portfolio_weights = inverse_volatility_weights(active_cov)[np.newaxis, :]
-    else:
-        portfolio_weights = portfolio_weights[:, active_asset_indices]
-        row_sums = portfolio_weights.sum(axis=1, keepdims=True)
-        row_sums = np.maximum(row_sums, _NUMERICAL_THRESHOLD)
-        portfolio_weights = portfolio_weights / row_sums
+    portfolio_weights = _resolve_weights(
+        active_cov, portfolio_weights, active_asset_indices
+    )
 
     forecast_portfolio_variance = np.maximum(
         np.sum(

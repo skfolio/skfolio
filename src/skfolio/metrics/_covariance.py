@@ -28,6 +28,8 @@ __all__ = [
 ]
 
 _NUMERICAL_THRESHOLD = 1e-12
+# Net exposure relative to gross exposure below which a portfolio is dollar-neutral.
+_DOLLAR_NEUTRAL_TOLERANCE = 1e-6
 
 
 def mahalanobis_calibration_ratio(
@@ -464,6 +466,8 @@ def portfolio_variance_qlike_loss(
         which neutralizes volatility dispersion so that high-volatility assets do not
         dominate the diagnostic. If a 2D array is provided, each row defines a test
         portfolio and the mean QLIKE across portfolios is returned.
+        Each portfolio is rescaled to an absolute net exposure of one, or to a gross
+        exposure of one if it is dollar-neutral.
 
     Returns
     -------
@@ -638,12 +642,31 @@ def _resolve_weights(
     if portfolio_weights is not None:
         w = np.atleast_2d(np.asarray(portfolio_weights, dtype=np.float64))
         w = w[:, active_asset_indices]
-        row_sums = w.sum(axis=1, keepdims=True)
-        row_sums = np.maximum(row_sums, _NUMERICAL_THRESHOLD)
-        w = w / row_sums
+        w = w / np.maximum(_weight_scale(w), _NUMERICAL_THRESHOLD)
     else:
         w = inverse_volatility_weights(active_covariance)[np.newaxis, :]
     return w
+
+
+def _weight_scale(weights: FloatArray) -> FloatArray:
+    """Positive divisor used to normalize the weights of each portfolio.
+
+    This is the absolute net exposure, or the gross exposure for dollar-neutral
+    portfolios, whose net exposure is zero up to solver or rounding errors.
+
+    Parameters
+    ----------
+    weights : ndarray of shape (n_portfolios, n_assets)
+        Portfolio weights.
+
+    Returns
+    -------
+    scale : ndarray of shape (n_portfolios, 1)
+        Divisor of each row. It is zero only when all weights of the row are zero.
+    """
+    net = np.abs(weights.sum(axis=1, keepdims=True))
+    gross = np.abs(weights).sum(axis=1, keepdims=True)
+    return np.where(net > _DOLLAR_NEUTRAL_TOLERANCE * gross, net, gross)
 
 
 def _aggregated_return_and_effective_covariance(

@@ -137,6 +137,30 @@ class TestOnlineCovarianceForecastEvaluation:
         assert ev.portfolio_variance_qlike_loss.shape == (n_steps, 4)
         assert ev.bias_statistic.shape == (4,)
 
+    def test_long_short_weights(self, X_array):
+        """A zero net exposure gives finite diagnostics, unaffected by the sign."""
+        w = np.array([0.5, -0.5, 0.0, 0.0, 0.0])
+        ev = online_covariance_forecast_evaluation(
+            EWCovariance(half_life=30),
+            X_array,
+            warmup_size=100,
+            test_size=1,
+            portfolio_weights=[w, -w],
+        )
+        assert np.isfinite(ev.bias_statistic).all()
+        np.testing.assert_allclose(
+            ev.portfolio_standardized_return[:, 0],
+            -ev.portfolio_standardized_return[:, 1],
+        )
+        np.testing.assert_allclose(
+            ev.portfolio_variance_qlike_loss[:, 0],
+            ev.portfolio_variance_qlike_loss[:, 1],
+        )
+        # Daily variances are 1e-4, so the portfolio variance is about 5e-5.
+        np.testing.assert_allclose(
+            ev.portfolio_variance_qlike_loss.mean(), np.log(5e-5) + 1, atol=0.2
+        )
+
     def test_multi_step(self, X_array):
         ev = online_covariance_forecast_evaluation(
             EWCovariance(half_life=30),

@@ -12,7 +12,7 @@ from skfolio.model_selection import (
     CovarianceForecastEvaluation,
     covariance_forecast_evaluation,
 )
-from skfolio.moments import EWCovariance, LedoitWolf
+from skfolio.moments import EWCovariance, EmpiricalCovariance, LedoitWolf
 
 
 @pytest.fixture()
@@ -698,4 +698,37 @@ def test_covariance_forecast_evaluation_skips_fully_inactive_test_window(X_array
     )
     np.testing.assert_allclose(
         ev.mahalanobis_calibration_ratio, ev_clean.mahalanobis_calibration_ratio[:-1]
+    )
+
+
+def test_covariance_forecast_evaluation_long_short_weights(X_array):
+    """Diagnostics match those computed from the portfolio return series."""
+    train_size, test_size = 100, 5
+    W = np.array(
+        [
+            [0.5, -0.5, 0.0, 0.0, 0.0],  # zero net exposure
+            [0.2, 0.1, -0.5, -0.4, -0.4],  # negative net exposure
+        ]
+    )
+    ev = covariance_forecast_evaluation(
+        EmpiricalCovariance(),
+        X_array,
+        train_size=train_size,
+        test_size=test_size,
+        portfolio_weights=2 * W,
+    )
+    returns = X_array @ W.T
+    starts = np.arange(train_size, len(X_array) - test_size + 1, test_size)
+    variance = test_size * np.array(
+        [returns[i - train_size : i].var(axis=0, ddof=1) for i in starts]
+    )
+    test_returns = np.array([returns[i : i + test_size] for i in starts])
+    standardized_return = test_returns.sum(axis=1) / np.sqrt(variance)
+    np.testing.assert_allclose(ev.portfolio_standardized_return, standardized_return)
+    np.testing.assert_allclose(
+        ev.portfolio_variance_qlike_loss,
+        np.log(variance) + (test_returns**2).sum(axis=1) / variance,
+    )
+    np.testing.assert_allclose(
+        ev.bias_statistic, standardized_return.std(axis=0, ddof=1)
     )
