@@ -322,12 +322,12 @@ class MaximumDiversification(MeanRisk):
         It is a function that must take as argument the weights `w` and returns a
         CVXPY expression.
 
-    add_constraints : Callable[[cp.Variable], cp.Expression | list[cp.Expression]], optional
-        Add a custom constraint or a list of constraints to the existing constraints.
-        It must be a function taking the CVXPY weight variable `w` as its first
-        positional argument and, optionally, the estimator instance as its second.
-        It must return a CVXPY expression or a list of CVXPY expressions, evaluated
-        when `fit` is called.
+    add_constraints : Callable[[cp.Variable], cp.Constraint | list[cp.Constraint]], optional
+        Add custom constraints on the asset weights. During `fit`, the function takes
+        the CVXPY weight variable `w` as its first positional argument and, optionally,
+        the estimator instance as its second. It must return a CVXPY constraint or
+        a list of constraints.
+        See :ref:`Custom Constraints <custom_portfolio_constraints>`.
 
         For example, to require an effective number of assets of at least 20:
 
@@ -370,7 +370,7 @@ class MaximumDiversification(MeanRisk):
         The default (`None`) is set depending on the problem.
 
     scale_constraints : float, optional
-        Positive scaling factor for the constraints.
+        Positive scaling factor for the built-in constraints.
         For example, `scale_constraints=100` can improve accuracy when using "SCIP" with
         a cardinality constraint. The default (`None`) is set depending on the problem.
 

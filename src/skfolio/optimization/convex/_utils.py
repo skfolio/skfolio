@@ -12,16 +12,23 @@ from itertools import chain
 from math import hypot, nextafter, sqrt
 
 import cvxpy as cp
+import cvxpy.constraints as cpc
 import numpy as np
 import scipy.linalg as sla
+from cvxpy.reductions import Dcp2Cone, EvalParams
 
-from skfolio.prior import ReturnDistribution
+from skfolio.prior import CovarianceSqrt, ReturnDistribution
 from skfolio.typing import FloatArray
 
 # Mixed-integer ratio optimization needs a finite upper bound on the homogenization
-# factor. We use this default when the model gives no bound or the bound is too
-# large for the solver to enforce the position constraints reliably.
+# factor. We use this default when the model gives no bound or the bound is too large
+# for the solver to enforce the position constraints reliably.
 _DEFAULT_HOMOGENIZATION_FACTOR_BOUND = 1_000.0
+
+# Some portfolios require a homogenization factor above 100 million. For big-M bounds of
+# 1 billion or more, we use 1,000 to reduce the risk of violating cardinality or
+# threshold constraints.
+_EXTREME_HOMOGENIZATION_FACTOR_BOUND = 1e9
 
 
 @dataclass
@@ -30,9 +37,6 @@ class _RatioBounds:
 
     Parameters
     ----------
-    factor_bound : cvxpy Parameter
-        Upper bound on the homogenization factor for the current optimization.
-
     min_weights : float | ndarray of shape (n_assets,)
         Minimum asset weights.
 
@@ -54,19 +58,52 @@ class _RatioBounds:
 
     Attributes
     ----------
+    factor_bound : cvxpy Parameter
+        Upper bound on the homogenization factor for the current optimization.
+
+    boolean_products : list of (cvxpy Variable, cvxpy Variable)
+        Each Boolean variable in `add_constraints` and its product with the
+        homogenization factor.
+
+    requires_non_negative_objective : bool
+        Whether the bound requires a non-negative objective at the solution.
+
+    required_exposures : list of (ndarray, float)
+        Coefficients and minimum absolute exposure required by the constraints.
+
+    risk_degree : int
+        Power of the homogenization factor applied to risk when checking the
+        objective bound. It is one for standard deviation and two for variance.
+
+    objective_lower_bound : float
+        Lower bound on the objective for homogenization factors above the
+        default bound. The default is negative infinity.
+
     factor_bound_values : ndarray
         Upper bound on the homogenization factor derived from the model for each
         optimization. A scalar applies to all optimizations. An infinite value
         means no bound could be derived.
     """
 
-    factor_bound: cp.Parameter
     min_weights: float | FloatArray
     max_weights: float | FloatArray
-    cardinality: int | None
-    group_limits: tuple[FloatArray, FloatArray] | None
-    threshold_long: float | FloatArray | None
-    threshold_short: float | FloatArray | None
+    cardinality: int | None = None
+    group_limits: tuple[FloatArray, FloatArray] | None = None
+    threshold_long: float | FloatArray | None = None
+    threshold_short: float | FloatArray | None = None
+    factor_bound: cp.Parameter = field(
+        init=False,
+        default_factory=lambda: cp.Parameter(nonneg=True, name="factor_bound"),
+    )
+    boolean_products: list[tuple[cp.Variable, cp.Variable]] = field(
+        init=False, default_factory=list
+    )
+    requires_non_negative_objective: bool = field(init=False, default=False)
+    required_exposures: list[tuple[FloatArray, float]] = field(
+        init=False, default_factory=list
+    )
+    risk_degree: int = field(init=False, default=1)
+    objective_lower_bound: float = field(init=False, default=-np.inf)
     factor_bound_values: FloatArray = field(init=False)
 
     def positions_are_valid(self, weights: FloatArray, tolerance: float) -> bool:
@@ -117,6 +154,131 @@ class _RatioBounds:
                 return False
 
         return True
+
+
+def _homogenize_constraints(
+    constraints: list[cpc.Constraint],
+    factor: cp.Variable,
+    *,
+    save_problem: bool,
+    other_expressions: tuple[cp.Expression, ...],
+) -> tuple[list[cpc.Constraint], list[tuple[cp.Variable, cp.Variable]]]:
+    """Express custom portfolio constraints in terms of scaled weights.
+
+    Parameters
+    ----------
+    constraints : list of cvxpy Constraint
+        Constraints on the asset weights.
+
+    factor : cvxpy Variable
+        Homogenization factor.
+
+    save_problem : bool
+        Whether the problem must retain live CVXPY parameters after fitting.
+
+    other_expressions : tuple of cvxpy Expression
+        Objective and return expressions that may share auxiliary variables
+        with the constraints.
+
+    Returns
+    -------
+    constraints : list of cvxpy Constraint
+        Constraints on the scaled weights and auxiliary variables.
+
+    boolean_products : list of (cvxpy Variable, cvxpy Variable)
+        Boolean variables and their scaled counterparts. The caller adds the
+        constraints linking each pair using the bound on the homogenization factor.
+    """
+    # Affine constraints need no conversion, so their parameters are not subject to the
+    # DPP check below.
+    affine = []
+    nonlinear = []
+    for constraint in constraints:
+        if all(arg.is_affine() for arg in constraint.args):
+            affine.append(constraint)
+        else:
+            nonlinear.append(constraint)
+
+    if nonlinear:
+        # CVXPY converts nonlinear expressions to cones with affine arguments.
+        # This problem is only used for the conversion and is never solved.
+        problem = cp.Problem(cp.Minimize(0), nonlinear)
+        if not problem.is_dcp():
+            raise ValueError("`add_constraints` must satisfy CVXPY's DCP rules.")
+        if problem.parameters() and not problem.is_dpp():
+            # Some reductions need the parameter values at construction time.
+            if save_problem:
+                raise ValueError(
+                    "Nonlinear constraints with parameters must satisfy CVXPY's "
+                    "DPP rules when `save_problem=True`."
+                )
+            problem, _ = EvalParams().apply(problem)
+        problem, _ = Dcp2Cone().apply(problem)
+        affine.extend(problem.constraints)
+
+    # CVXPY's tree_copy uses object identity. A variable shared by several constraints
+    # must have the same replacement throughout the callback.
+    variables = {id(v): v for c in affine for v in c.variables()}
+    zeros = {}
+    replacements = {}
+    boolean_products = []
+    domains = []
+    for key, variable in variables.items():
+        zeros[key] = cp.Constant(np.zeros(variable.shape))
+        attributes = variable.attributes
+        if variable.is_complex() or attributes["integer"]:
+            raise ValueError(
+                "`add_constraints` requires real continuous or Boolean variables "
+                "when the asset weights are scaled."
+            )
+        if attributes["boolean"]:
+            if attributes["boolean"] is not True:
+                raise ValueError("Only fully Boolean variables are supported.")
+            product = cp.Variable(variable.shape, nonneg=True)
+            replacements[key] = product
+            boolean_products.append((variable, product))
+        elif attributes["bounds"] is not None:
+            # Bounds on the variable itself would also constrain its scaled value.
+            if any(
+                variable is v for expr in other_expressions for v in expr.variables()
+            ):
+                raise ValueError(
+                    "For variables shared across callbacks, specify bounds as "
+                    "inequalities in `add_constraints`."
+                )
+            replacements[key] = cp.Variable(
+                variable.shape, **(attributes | {"bounds": None})
+            )
+            domains.extend(variable.domain)
+
+    def scale(arg: cp.Expression) -> cp.Expression:
+        """Multiply the constant term by the homogenization factor."""
+        if not arg.is_affine():
+            raise ValueError(f"Cannot scale the expression {arg} in `add_constraints`.")
+        if isinstance(arg, cp.Variable):
+            return replacements.get(id(arg), arg)
+        if arg.is_constant():
+            return cp.multiply(factor, arg)
+        # For F(x) = A x + b, only the offset b = F(0) needs scaling.
+        offset = arg.tree_copy(zeros)
+        expression = arg.tree_copy(replacements) if replacements else arg
+        if offset.is_zero():
+            return expression
+        return expression + cp.multiply(factor - 1, offset)
+
+    scaled_constraints = []
+    for constraint in chain(affine, domains):
+        if not isinstance(
+            constraint,
+            (cpc.Cone, cpc.Zero, cpc.NonNeg, cpc.NonPos, cpc.Equality, cpc.Inequality),
+        ):
+            raise ValueError(
+                f"Cannot scale {type(constraint).__name__} in `add_constraints`."
+            )
+        scaled_constraints.append(
+            constraint.copy(args=[scale(arg) for arg in constraint.args])
+        )
+    return scaled_constraints, boolean_products
 
 
 def _ratio_normalization_target(mu: FloatArray) -> float:
@@ -314,6 +476,85 @@ def _asset_volatility_floors(return_distribution: ReturnDistribution) -> FloatAr
     return floors
 
 
+def _volatility_floor_from_exposures(
+    covariance_sqrt: CovarianceSqrt,
+    required_exposures: list[tuple[FloatArray, float]],
+    max_gross_exposure: float,
+    asset_volatility_floors: FloatArray | None = None,
+) -> float:
+    """Lower bound on portfolio volatility from required exposures.
+
+    Parameters
+    ----------
+    covariance_sqrt : CovarianceSqrt
+        Square root of the asset return covariance matrix.
+
+    required_exposures : list of (ndarray, float)
+        Each pair `(a, b)` requires `abs(a @ w) >= b` for the asset weights `w`.
+
+    max_gross_exposure : float
+        Upper bound on the sum of absolute asset weights.
+
+    asset_volatility_floors : ndarray of shape (n_assets,), optional
+        Per-asset volatility floors for a long-only portfolio. With short selling,
+        only the diagonal component of the covariance square root can be used
+        this way.
+
+    Returns
+    -------
+    floor : float
+        Lower bound on volatility, or zero if no positive bound was found.
+    """
+    exposures = [(a, b) for a, b in required_exposures if b > 0]
+
+    if not exposures:
+        return 0.0
+
+    coefficients, minimums = zip(*exposures, strict=True)
+    a = np.column_stack(coefficients)
+    b = np.asarray(minimums, dtype=float)
+    diagonal = (
+        covariance_sqrt.diagonal
+        if asset_volatility_floors is None
+        else asset_volatility_floors
+    )
+
+    # For each exposure, L y = a gives b <= |a.T w| <= ||y|| ||L.T w||.
+    if diagonal is not None and np.all(diagonal > 0):
+        directions = np.nextafter(np.abs(a) / diagonal[:, None], np.inf)
+    else:
+        n_assets = a.shape[0]
+        component = next(
+            (c for c in covariance_sqrt.components if c.shape == (n_assets, n_assets)),
+            None,
+        )
+
+        if component is None or np.any(np.diag(component) == 0):
+            return 0.0
+
+        directions = sla.solve_triangular(component, a, lower=True, check_finite=False)
+        scale = np.max(np.abs(directions), axis=0)
+
+        if not np.all(np.isfinite(scale) & (scale > 0)):
+            return 0.0
+
+        directions /= scale
+        # We account for the residual of the triangular solve. With short selling
+        # its contribution can be as large as the largest error times gross exposure.
+        # Each scaled direction has entries at most one in absolute value.
+        max_entry = max(-np.min(component), np.max(component))
+        precision = np.finfo(float)
+        rounding_error = (
+            4 * n_assets**2 * max(precision.eps * max_entry, precision.tiny)
+        )
+        residual = np.max(np.abs(component @ directions - a / scale), axis=0)
+        b = b / scale - max_gross_exposure * (residual + rounding_error)
+
+    norms = np.array([nextafter(hypot(*y), np.inf) for y in directions.T])
+    floors = np.divide(b, norms, out=np.zeros_like(b), where=norms > 0)
+    return max(0.0, nextafter(float(floors.max()), -np.inf))
+
+
 def _homogenization_factor_bound_from_volatility(
     *,
     return_distribution: ReturnDistribution,
@@ -368,46 +609,19 @@ def _homogenization_factor_bound_from_volatility(
         volatility = nextafter(hypot(diagonal, *row), np.inf)
         volatility_upper += Fraction(weights[i]) * Fraction(volatility)
 
-    # Cauchy-Schwarz gives volatility >= budget / norm(1 / asset_volatility_floors).
-    # We scale the reciprocals first to keep them in [0, 1], then round up.
+    # We compute the volatility floor per unit of budget. For long-only
+    # portfolios the gross exposure is equal to the budget.
     if asset_volatility_floors is None:
         asset_volatility_floors = _asset_volatility_floors(return_distribution)
-    smallest = float(np.min(asset_volatility_floors))
-    if smallest > 0:
-        direction = np.nextafter(smallest / asset_volatility_floors, np.inf)
-        projection_lower = smallest
-    else:
-        # For a dense Cholesky factor L, solving L y = 1 gives the budget direction.
-        # We check the actual projections before using the bound.
-        component = next(
-            (a for a in root.components if a.shape == (n_assets, n_assets)), None
-        )
-        if component is None or np.any(np.diag(component) == 0):
-            return None
-        direction = sla.solve_triangular(
-            component, np.ones(n_assets), lower=True, check_finite=False
-        )
-        scale = np.max(np.abs(direction))
-        if not np.isfinite(scale):
-            return None
-        direction /= scale
-        # Each direction entry is at most one in magnitude. Each row has n products of
-        # size at most max_entry and at most 2n rounding steps.
-        max_entry = float(np.max(np.abs(component)))
-        precision = np.finfo(float)
-        rounding_error = (
-            4 * n_assets**2 * max(precision.eps * max_entry, precision.tiny)
-        )
-        projection_lower = nextafter(
-            float(np.min(component @ direction)) - rounding_error, -np.inf
-        )
-        if projection_lower <= 0:
-            return None
-
-    # We divide the upper bound on this portfolio's scaled volatility by the
-    # lower bound on volatility for all long-only portfolios with this budget.
-    norm_upper = nextafter(hypot(*direction), np.inf)
-    bound = volatility_upper * Fraction(norm_upper) / Fraction(projection_lower)
+    floor = _volatility_floor_from_exposures(
+        root,
+        required_exposures=[(np.ones(n_assets), 1.0)],
+        max_gross_exposure=1.0,
+        asset_volatility_floors=asset_volatility_floors,
+    )
+    if floor <= 0:
+        return None
+    bound = volatility_upper / Fraction(floor)
 
     # For long-only weights, the L1 norm equals the budget, so the L1 penalty already
     # increases with the homogenization factor.
@@ -500,8 +714,20 @@ def _excess_return_floor(
             return_coefficients, management_fees, min_weights, max_weights
         )
     )
-    # Turnover or volatility limits can conflict with the weight bounds. The
-    # cumulative capacity used by searchsorted assumes nonnegative intervals.
+
+    if budget is not None:
+        min_budget = max_budget = budget
+
+    # In a long-only portfolio, no asset can exceed the total budget.
+    if max_budget is not None and np.all(min_weights >= 0):
+        max_weights = np.minimum(max_weights, np.float64(max_budget))
+
+    # Turnover or volatility limits may supply otherwise missing weight bounds.
+    if not np.all(np.isfinite(min_weights) & np.isfinite(max_weights)):
+        return Fraction()
+
+    # When limits conflict, the cumulative capacity used by searchsorted would no longer
+    # be increasing.
     if np.any(min_weights > max_weights):
         return Fraction()
 
@@ -568,8 +794,6 @@ def _excess_return_floor(
         )
         return min((value for value in excess_returns if value > 0), default=Fraction())
 
-    if budget is not None:
-        min_budget = max_budget = budget
     float_coefficients = (
         return_coefficients - management_fees
         if cost_intercepts is None

@@ -33,6 +33,7 @@ from skfolio.optimization.convex._base import (
 )
 from skfolio.optimization.convex._utils import (
     _DEFAULT_HOMOGENIZATION_FACTOR_BOUND,
+    _EXTREME_HOMOGENIZATION_FACTOR_BOUND,
     _RatioBounds,
     _asset_volatility_floors,
     _excess_return_floor,
@@ -40,6 +41,7 @@ from skfolio.optimization.convex._utils import (
     _homogenization_factor_bound_from_volatility,
     _ratio_normalization_target,
     _round_up_to_float,
+    _volatility_floor_from_exposures,
 )
 from skfolio.prior import BasePrior, EmpiricalPrior, ReturnDistribution
 from skfolio.typing import ArrayLike, FloatArray
@@ -603,12 +605,12 @@ class MeanRisk(ConvexOptimization):
         It is a function that must take as argument the weights `w` and returns a
         CVXPY expression.
 
-    add_constraints : Callable[[cp.Variable], cp.Expression | list[cp.Expression]], optional
-        Add a custom constraint or a list of constraints to the existing constraints.
-        It must be a function taking the CVXPY weight variable `w` as its first
-        positional argument and, optionally, the estimator instance as its second.
-        It must return a CVXPY expression or a list of CVXPY expressions, evaluated
-        when `fit` is called.
+    add_constraints : Callable[[cp.Variable], cp.Constraint | list[cp.Constraint]], optional
+        Add custom constraints on the asset weights. During `fit`, the function takes
+        the CVXPY weight variable `w` as its first positional argument and, optionally,
+        the estimator instance as its second. It must return a CVXPY constraint or
+        a list of constraints.
+        See :ref:`Custom Constraints <custom_portfolio_constraints>`.
 
         For example, to require an effective number of assets of at least 20:
 
@@ -668,7 +670,7 @@ class MeanRisk(ConvexOptimization):
         The default (`None`) is set depending on the problem.
 
     scale_constraints : float, optional
-        Positive scaling factor for the constraints.
+        Positive scaling factor for the built-in constraints.
         It can be used to improve optimization accuracy in specific cases.
         The default (`None`) is set depending on the problem.
 
@@ -1229,27 +1231,6 @@ class MeanRisk(ConvexOptimization):
                 _scaled(turnover, scale) <= _scaled(self.max_turnover * factor, scale)
             ]
 
-        # weight constraints
-        weight_constraints, ratio_bounds = self._get_weight_constraints(
-            n_assets=n_assets,
-            w=w,
-            factor=factor,
-            return_distribution=return_distribution,
-        )
-
-        constraints += weight_constraints
-        parameters_values = []
-        if ratio_bounds is not None:
-            ratio_bounds.factor_bound_values = self._homogenization_factor_bounds(
-                ratio_bounds=ratio_bounds,
-                expected_return=expected_return,
-                return_coefficients=return_coefficients,
-                management_fees=management_fees,
-                liquidation_cost=liquidation_cost,
-                return_distribution=return_distribution,
-                risk_limits=risk_limits,
-            )
-
         # risk and risk constraints
         risk, risk_constraints, risk_parameters_values, reported_risk = (
             self._build_risk(
@@ -1267,6 +1248,35 @@ class MeanRisk(ConvexOptimization):
         if self.efficient_frontier_size is not None:
             frontier_returns = self._efficient_frontier_returns(X, y)
 
+        # Custom Boolean variables may require a bound even without cardinality or
+        # threshold constraints.
+        custom_objective = self._get_custom_objective(w=w)
+        custom_constraints, boolean_products = self._get_custom_constraints(
+            w=w, factor=factor, other_expressions=(custom_objective, gross_return)
+        )
+
+        # weight constraints
+        weight_constraints, ratio_bounds = self._get_weight_constraints(
+            n_assets=n_assets,
+            w=w,
+            factor=factor,
+            return_distribution=return_distribution,
+            boolean_products=boolean_products,
+        )
+
+        constraints += weight_constraints
+        parameters_values = []
+        if ratio_bounds is not None:
+            ratio_bounds.factor_bound_values = self._homogenization_factor_bounds(
+                ratio_bounds=ratio_bounds,
+                expected_return=expected_return,
+                return_coefficients=return_coefficients,
+                management_fees=management_fees,
+                liquidation_cost=liquidation_cost,
+                return_distribution=return_distribution,
+                risk_limits=risk_limits,
+            )
+
         # min_return constraint
         for min_return in (frontier_returns, self.min_return):
             if min_return is not None:
@@ -1278,11 +1288,8 @@ class MeanRisk(ConvexOptimization):
                 parameters_values.append((parameter, min_return))
 
         constraints += risk_constraints
+        constraints += custom_constraints
         parameters_values += risk_parameters_values
-
-        # custom objectives and constraints
-        custom_objective = self._get_custom_objective(w=w)
-        constraints += self._get_custom_constraints(w=w)
 
         objective, objective_constraints = self._build_objective(
             return_distribution=return_distribution,
@@ -1755,7 +1762,9 @@ class MeanRisk(ConvexOptimization):
         on portfolio volatility then limits how large the homogenization factor
         needs to be at the optimum.
 
-        An infinite value means no bound could be derived.
+        For custom Boolean constraints, the default bound can be checked after
+        solving by comparing the objective with a lower bound for larger factors.
+        An infinite value means no factor bound could be derived before solving.
         """
         transaction_costs = None
         previous_weights = 0.0
@@ -1764,14 +1773,14 @@ class MeanRisk(ConvexOptimization):
             # can exceed the target.
             # Reducing the factor and the scaled weights proportionally preserves
             # the portfolio, but can increase the objective when risk is negative.
-            # Custom functions may also depend on the scale of the weights.
-            if (
-                self.risk_measure in _POTENTIALLY_NEGATIVE_RISK_MEASURES
-                or self.add_constraints is not None
-                or self.add_objective is not None
-                or return_coefficients is None
-            ):
+            if self.add_objective is not None or return_coefficients is None:
                 return np.asarray(np.inf)
+            if self.risk_measure in _POTENTIALLY_NEGATIVE_RISK_MEASURES:
+                if not ratio_bounds.boolean_products:
+                    return np.asarray(np.inf)
+                # If the bounded optimum is non-negative, any better solution above the
+                # bound would still improve it after rescaling.
+                ratio_bounds.requires_non_negative_objective = True
             if self.mu_uncertainty_set_estimator is not None:
                 # The asset means alone cannot bound the worst-case expected
                 # return, but the minimum return constraint still applies.
@@ -1797,27 +1806,28 @@ class MeanRisk(ConvexOptimization):
         needs_previous_weights = (
             self.max_turnover is not None or transaction_costs is not None
         )
+        min_weights = ratio_bounds.min_weights
+        max_weights = ratio_bounds.max_weights
+        if needs_previous_weights:
+            previous_weights = self._clean_previous_weights(
+                n_assets=len(return_distribution.mu)
+            )
+        if self.max_turnover is not None:
+            # Turnover limits each weight individually. We round outwards so
+            # both bounds include every weight allowed by the solver.
+            min_weights = np.maximum(
+                min_weights,
+                np.nextafter(previous_weights - self.max_turnover, -np.inf),
+            )
+            max_weights = np.minimum(
+                max_weights,
+                np.nextafter(previous_weights + self.max_turnover, np.inf),
+            )
+
         asset_volatility_floors = None
         excess_return_floor = Fraction()
         floors_by_limit = {}
         if return_coefficients is not None:
-            min_weights = ratio_bounds.min_weights
-            max_weights = ratio_bounds.max_weights
-            if needs_previous_weights:
-                previous_weights = self._clean_previous_weights(
-                    n_assets=len(return_coefficients)
-                )
-            if self.max_turnover is not None:
-                # Turnover limits each weight individually. We round outwards so
-                # the return floor includes every weight allowed by the solver.
-                min_weights = np.maximum(
-                    min_weights,
-                    np.nextafter(previous_weights - self.max_turnover, -np.inf),
-                )
-                max_weights = np.minimum(
-                    max_weights,
-                    np.nextafter(previous_weights + self.max_turnover, np.inf),
-                )
             compute_floor = partial(
                 _excess_return_floor,
                 return_coefficients=return_coefficients,
@@ -1887,23 +1897,45 @@ class MeanRisk(ConvexOptimization):
         needs_comparison = np.isfinite(min_returns) & (
             bounds > _DEFAULT_HOMOGENIZATION_FACTOR_BOUND
         )
-        if return_coefficients is None or not np.any(needs_comparison):
-            return bounds
-
         # The volatility bound only applies to nominal portfolio risk.
         covariance_risks = {RiskMeasure.STANDARD_DEVIATION, RiskMeasure.VARIANCE}
         if (
-            self.risk_measure not in covariance_risks
-            or risk_limits.keys() - covariance_risks
+            not np.any(needs_comparison)
+            or self.risk_measure not in covariance_risks
             or self.covariance_uncertainty_set_estimator is not None
             or self.target_weights is not None
             or self.add_objective is not None
         ):
             return bounds
 
+        if ratio_bounds.boolean_products:
+            if not np.any(bounds >= _EXTREME_HOMOGENIZATION_FACTOR_BOUND):
+                return bounds
+
+            # Positive excess return requires the portfolio to cover the risk-free
+            # rate and costs. The tangent to trading costs at zero weights gives a
+            # linear lower bound, even when the previous portfolio has short positions.
+            if return_coefficients is not None:
+                coefficients = return_coefficients - management_fees
+                offset = self.risk_free_rate + liquidation_cost
+                if transaction_costs is not None:
+                    offset += float(transaction_costs @ np.abs(previous_weights))
+                    coefficients += transaction_costs * np.sign(previous_weights)
+                ratio_bounds.required_exposures.append((coefficients, offset))
+
+            ratio_bounds.risk_degree = (
+                2 if self.risk_measure == RiskMeasure.VARIANCE else 1
+            )
+            ratio_bounds.objective_lower_bound = self._ratio_objective_lower_bound(
+                ratio_bounds, return_distribution, min_weights, max_weights
+            )
+            return bounds
+
         # We can only tighten the bound if we can verify all portfolio constraints.
         if (
-            self.budget is None
+            return_coefficients is None
+            or any(measure not in covariance_risks for measure in risk_limits)
+            or self.budget is None
             or self.budget <= 0
             or np.any(ratio_bounds.min_weights < 0)
             or (self.max_long is not None and self.budget > self.max_long)
@@ -1985,6 +2017,93 @@ class MeanRisk(ConvexOptimization):
                 bounds[index] = min(bounds[index], objective_bound)
 
         return bounds
+
+    def _ratio_objective_lower_bound(
+        self,
+        ratio_bounds: _RatioBounds,
+        return_distribution: ReturnDistribution,
+        min_weights: float | FloatArray,
+        max_weights: float | FloatArray,
+    ) -> float:
+        """Bound the ratio objective for factors above the default upper bound.
+
+        If the solver finds a smaller objective value, no portfolio requiring
+        a larger homogenization factor can improve on the solution.
+
+        Parameters
+        ----------
+        ratio_bounds : _RatioBounds
+            Asset weight bounds and required exposures.
+
+        return_distribution : ReturnDistribution
+            Asset return distribution.
+
+        min_weights : float | ndarray of shape (n_assets,)
+            Minimum asset weights after applying the turnover constraint.
+
+        max_weights : float | ndarray of shape (n_assets,)
+            Maximum asset weights after applying the turnover constraint.
+
+        Returns
+        -------
+        lower_bound : float
+            Lower bound on the objective, or zero if inconclusive.
+        """
+        n_assets = len(return_distribution.mu)
+        min_budget = self.min_budget if self.budget is None else self.budget
+        max_budget = self.max_budget if self.budget is None else self.budget
+        min_net_exposure = max(0.0, min_budget or 0.0, -(max_budget or 0.0))
+        exposures = ratio_bounds.required_exposures.copy()
+        if min_net_exposure:
+            exposures.append((np.ones(n_assets), min_net_exposure))
+
+        # Even with a zero budget, weight or turnover constraints can require long or
+        # short positions. For the weights v closest to zero, every feasible portfolio w
+        # satisfies v @ w >= v @ v.
+        min_weights = np.broadcast_to(min_weights, n_assets)
+        max_weights = np.broadcast_to(max_weights, n_assets)
+        required_weights = np.clip(np.zeros(n_assets), min_weights, max_weights)
+        min_exposure = float(required_weights @ required_weights)
+        exposures.append((required_weights, min_exposure))
+
+        # Gross exposure is the sum of long and short exposure, while the budget is
+        # their difference.
+        max_long = min(self.max_long or np.inf, np.maximum(max_weights, 0).sum())
+        max_short = min(self.max_short or np.inf, np.maximum(-min_weights, 0).sum())
+        max_gross = max_long + max_short
+        if min_budget is not None:
+            max_gross = min(max_gross, 2 * max_long - min_budget)
+        if max_budget is not None:
+            max_gross = min(max_gross, 2 * max_short + max_budget)
+        root = return_distribution.covariance_sqrt
+        floor = _volatility_floor_from_exposures(root, exposures, max_gross)
+
+        if (
+            ratio_bounds.threshold_short is not None
+            and ratio_bounds.threshold_long is not None
+            and self.overwrite_expected_return is None
+            and self.risk_free_rate >= 0
+        ):
+            # Positive excess return requires at least one position. For a lower
+            # triangular L, the last nonzero weight w[i] contributes L[i, i] * w[i]
+            # to L.T @ w without any offset from other positions.
+            diagonal = root.diagonal
+            if (
+                diagonal is None
+                and root.components[-1].shape == (n_assets, n_assets)
+                and not np.any(np.triu(root.components[-1], k=1))
+            ):
+                diagonal = np.diag(root.components[-1])
+            if diagonal is not None:
+                threshold = np.minimum(
+                    ratio_bounds.threshold_long, -ratio_bounds.threshold_short
+                )
+                floor = max(floor, float(np.min(threshold * np.abs(diagonal))))
+
+        # The transformed objective minimizes t * volatility or its square.
+        # Non-negative regularization can only increase the objective.
+        scaled_floor = _DEFAULT_HOMOGENIZATION_FACTOR_BOUND * floor
+        return scaled_floor**ratio_bounds.risk_degree
 
     def _validate_params(self, method: str = "fit") -> None:
         """Validate the input parameters."""

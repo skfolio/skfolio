@@ -17,6 +17,7 @@ from skfolio.optimization import MaximumDiversification, MeanRisk, ObjectiveFunc
 from skfolio.optimization.convex._utils import (
     _excess_return_floor,
     _homogenization_factor_bound_from_volatility,
+    _volatility_floor_from_exposures,
 )
 from skfolio.prior import CovarianceSqrt, EmpiricalPrior, ReturnDistribution
 from skfolio.uncertainty_set import EmpiricalMuUncertaintySet
@@ -514,16 +515,305 @@ def test_ratio_with_costs_selects_best_asset_beyond_default_bound(ratio_fit):
     assert bounds == pytest.approx([1250])
 
 
-def test_trading_costs_respect_custom_constraints_on_scaled_weights(ratio_fit):
+def test_trading_costs_respect_custom_constraints_on_asset_weights(ratio_fit):
     model, bounds = ratio_fit(
         [0.002, 0.001, 0.003],
         [0.01, 0.02, 0.03],
         cardinality=2,
         transaction_costs=0.0001,
-        add_constraints=lambda w: w[0] >= 6,
+        add_constraints=lambda w: w[1] >= 0.6,
+    )
+    assert bounds == pytest.approx([0.002 / 0.0009])
+    assert model.weights_[1] == pytest.approx(0.6, abs=1e-5)
+
+
+@pytest.mark.parametrize("objective", list(ObjectiveFunction))
+def test_issuer_concentration_limits(fixed_return_distribution_prior, objective):
+    # The first issuer has two securities. Expected returns decrease and risk
+    # increases with the issuer index, so the same limits bind for all objectives.
+    issuers = np.r_[0, np.arange(17)]
+    issuer_matrix = np.eye(17)[:, issuers]
+    means = np.linspace(0.002, 0.001, 17)[issuers]
+    losses = np.linspace(0.001, 0.02, 17)[issuers]
+
+    def constraints(w):
+        exposures = issuer_matrix @ w
+        large = cp.Variable(17, boolean=True)
+        return [
+            exposures <= 0.05 * (1 + large),
+            cp.sum(cp.pos(exposures - 0.05 * (1 - large))) <= 0.40,
+        ]
+
+    model = MeanRisk(
+        objective_function=objective,
+        risk_measure=RiskMeasure.MEAN_ABSOLUTE_DEVIATION,
+        prior_estimator=fixed_return_distribution_prior(means, np.eye(len(means))),
+        transaction_costs=0.0001,
+        max_weights=np.r_[0.06, 0.06, np.ones(16)],
+        add_constraints=constraints,
+        solver="SCIPY",
+    ).fit(np.stack([-losses, 2 * means + losses]))
+
+    # The four largest issuers account for 40%. Issuers at exactly 5% are exempt.
+    expected = np.r_[np.full(4, 0.10), np.full(12, 0.05), 0.0]
+    np.testing.assert_allclose(issuer_matrix @ model.weights_, expected, atol=1e-7)
+
+
+@pytest.mark.parametrize("cardinality", [None, 2])
+def test_custom_boolean_with_large_factor(ratio_fit, cardinality):
+    def constraints(w):
+        selected = cp.Variable(3, boolean=True)
+        return [w <= selected, cp.sum(selected) <= 1]
+
+    model, bounds = ratio_fit(
+        [0.001] * 3,
+        [0.01, 0.02, 0.03],
+        risk_free_rate=0.0008995,
+        transaction_costs=0.0001,
+        cardinality=cardinality,
+        add_constraints=constraints,
+    )
+    np.testing.assert_allclose(model.weights_, [1, 0, 0], atol=1e-6)
+    assert bounds == pytest.approx([2000])
+    assert len(model.problem_.parameters()) == 1
+
+
+@pytest.mark.parametrize(
+    "means, params",
+    [
+        ([0.002, 0.001], {}),
+        ([0.002, 0.001], dict(budget=None, min_budget=0.8, max_budget=1.0)),
+        (
+            [0.002, -0.01],
+            dict(
+                min_weights=None,
+                previous_weights=[1, 0],
+                max_turnover=0.01,
+                transaction_costs=0.0001,
+            ),
+        ),
+    ],
+    ids=["budget", "budget-interval", "turnover"],
+)
+def test_custom_boolean_with_implied_weight_bounds(ratio_fit, means, params):
+    def constraints(w):
+        selected = cp.Variable(2, boolean=True)
+        return [w <= selected, cp.sum(selected) <= 1]
+
+    model, bounds = ratio_fit(
+        means, [0.01, 0.02], max_weights=None, add_constraints=constraints, **params
+    )
+    assert len(bounds) == 1
+    assert model.weights_[0] >= 0.8 - 1e-6
+    assert model.weights_[1] == pytest.approx(0, abs=1e-6)
+
+
+@pytest.mark.filterwarnings("error:Solution may be suboptimal")
+def test_custom_boolean_sweep(ratio_fit):
+    calls = []
+
+    def constraints(w):
+        calls.append(w)
+        selected = cp.Variable(boolean=True)
+        return [w[0] <= selected, w[1] <= 1 - selected]
+
+    model, bounds = ratio_fit(
+        [0.002, 0.001, -0.001],
+        [0.01, 0.02, 0.03],
+        min_return=[0.0005, 0, 0.001],
+        max_weights=None,
+        add_constraints=constraints,
+    )
+    assert len(calls) == 1
+    assert bounds == pytest.approx([8 / 3, 1000, 4 / 3])
+    np.testing.assert_allclose(model.weights_, [[1, 0, 0]] * 3, atol=1e-5)
+
+
+@pytest.mark.filterwarnings("error:Solution may be suboptimal")
+@pytest.mark.parametrize("last_return", [-0.001, 0.001 + 1e-12])
+def test_custom_boolean_verifies_default_bound(ratio_fit, last_return):
+    model, bounds = ratio_fit(
+        [0.002, 0.002, last_return],
+        [0.01] * 3,
+        risk_free_rate=0.001,
+        add_constraints=lambda w: w <= cp.Variable(3, boolean=True),
     )
     assert bounds == [1000]
-    assert model.problem_values_["factor"] >= 6 - 1e-6
+    np.testing.assert_allclose(model.weights_, [0.5, 0.5, 0], atol=1e-4)
+
+
+@pytest.mark.parametrize(
+    "risk_measure", [RiskMeasure.STANDARD_DEVIATION, RiskMeasure.VARIANCE]
+)
+def test_custom_boolean_warns_when_default_bound_excludes_best_asset(
+    ratio_fit, risk_measure
+):
+    def constraints(w):
+        selected = cp.Variable(3, boolean=True)
+        return [w <= selected, cp.sum(selected) == 1]
+
+    # The first asset has the highest Sharpe ratio but requires a factor above
+    # 1,000. At this scale SCIP can underestimate the second asset's volatility.
+    with pytest.warns(UserWarning, match="Solution may be suboptimal"):
+        model, bounds = ratio_fit(
+            [9.9e-7, 5e-4, -4e-4],
+            [1.9e-7, 1e-4, 1e-4],
+            risk_measure=risk_measure,
+            add_constraints=constraints,
+        )
+    assert bounds == [1000]
+    np.testing.assert_allclose(model.weights_, [0, 1, 0], atol=1e-6)
+
+
+@pytest.mark.filterwarnings("error:Solution may be suboptimal")
+@pytest.mark.parametrize(
+    "risk_measure", [RiskMeasure.STANDARD_DEVIATION, RiskMeasure.VARIANCE]
+)
+@pytest.mark.parametrize(
+    "params",
+    [
+        dict(budget=1, max_short=0.3),
+        dict(budget=-0.5),
+        dict(budget=None, min_budget=0.5, max_budget=1),
+        dict(budget=0, risk_free_rate=0.0001),
+        dict(budget=0, previous_weights=[0.5, -0.5, 0, 0]),
+        dict(budget=0, min_weights=[0.2, -1, -1, -1]),
+        dict(budget=0, max_weights=[1, -0.2, 1, 1]),
+        dict(
+            budget=0,
+            previous_weights=[0.31, -0.31, 0, 0],
+            max_turnover=0.25,
+            transaction_costs=0,
+        ),
+        dict(budget=0, threshold_long=0.05, threshold_short=-0.05),
+        dict(budget=0, groups=[["A", "B", "C", "D"]], linear_constraints=["B == -0.2"]),
+        dict(budget=0, groups=[["A", "B", "C", "D"]], linear_constraints=["A >= 0.2"]),
+        dict(budget=0, left_inequality=[[-1, 0, 0, 0]], right_inequality=[-0.2]),
+    ],
+)
+def test_custom_boolean_with_short_sales(ratio_fit, risk_measure, params):
+    def constraints(w):
+        selected = cp.Variable(boolean=True)
+        return [cp.abs(w[2]) <= selected, cp.abs(w[3]) <= 1 - selected]
+
+    params = {"min_weights": -1, "transaction_costs": 0.0001, **params}
+    model, bounds = ratio_fit(
+        [0.002, -0.002, 0.001, -0.001],
+        [0.01] * 4,
+        risk_measure=risk_measure,
+        add_constraints=constraints,
+        **params,
+    )
+    assert bounds == [1000]
+    assert model.weights_[1] < 0
+    assert min(abs(model.weights_[2:])) < 1e-5
+
+
+def test_custom_boolean_warns_without_required_exposure(ratio_fit):
+    with pytest.warns(UserWarning, match="default upper bound of 1,000"):
+        model, bounds = ratio_fit(
+            [0.002, -0.002, 0.001],
+            [0.01] * 3,
+            budget=0,
+            min_weights=-1,
+            max_long=0.5,
+            transaction_costs=0.0001,
+            left_inequality=[[1, 0, 0]],
+            right_inequality=[0.4],
+            add_constraints=lambda w: w <= cp.Variable(3, boolean=True),
+        )
+    assert bounds == [1000]
+    assert model.weights_.sum() == pytest.approx(0, abs=1e-7)
+
+
+def test_custom_boolean_warns_only_for_unverified_targets(ratio_fit):
+    with pytest.warns(UserWarning, match="Solution may be suboptimal") as caught:
+        model, bounds = ratio_fit(
+            [0.002, 0.001, -0.001],
+            [0.01] * 3,
+            scenarios=np.full((10, 3), -0.01),
+            min_return=[0, 0.0005],
+            risk_measure=RiskMeasure.CVAR,
+            solver="SCIPY",
+            add_constraints=lambda w: w <= cp.Variable(3, boolean=True),
+        )
+    assert len(caught) == 1
+    assert bounds == pytest.approx([1000, 8 / 3])
+    np.testing.assert_allclose(model.weights_, [[1, 0, 0]] * 2, atol=1e-7)
+
+
+def test_custom_boolean_infeasible_under_default_bound(ratio_fit):
+    with pytest.raises(ConvexOptimizationError, match="default upper bound of 1,000"):
+        ratio_fit(
+            [5e-7, -0.001],
+            [0.01, 0.02],
+            add_constraints=lambda w: w <= cp.Variable(2, boolean=True),
+        )
+
+
+def test_volatility_floor_allows_offsetting_factor_exposures():
+    # The long and short positions cancel the entire common factor exposure.
+    root = CovarianceSqrt(
+        components=(np.array([[0.003], [0.013]]),), diagonal=np.full(2, 0.0001)
+    )
+    floor = _volatility_floor_from_exposures(root, [(np.ones(2), 1.0)], 1.6)
+    assert floor == pytest.approx(0.0001 / np.sqrt(2))
+    assert floor <= np.linalg.norm(root.diagonal * [1.3, -0.3])
+
+
+@pytest.mark.skipif(
+    np.lib.NumpyVersion(cp.__version__) < "1.7.0",
+    reason="Combining variable attributes requires CVXPY 1.7 or later",
+)
+@pytest.mark.filterwarnings("error::RuntimeWarning")
+@pytest.mark.parametrize(
+    "attributes",
+    [{"diag": True}, {"sparsity": np.diag_indices(3)}],
+    ids=["diagonal", "sparse"],
+)
+def test_custom_sparse_boolean(ratio_fit, attributes):
+    def constraints(w):
+        selected = cp.Variable((3, 3), boolean=True, **attributes)
+        return [w <= cp.diag(selected), cp.sum(selected) <= 1]
+
+    model, _ = ratio_fit([0.001] * 3, [0.01, 0.02, 0.03], add_constraints=constraints)
+    np.testing.assert_allclose(model.weights_, [1, 0, 0], atol=1e-6)
+
+
+def test_inconsistent_custom_boolean_is_rejected(monkeypatch, ratio_fit):
+    selected = cp.Variable(3, boolean=True)
+    solve = cp.Problem.solve
+
+    def inconsistent_solution(problem, *args, **kwargs):
+        result = solve(problem, *args, **kwargs)
+        # The products still correspond to the solver's original selection.
+        selected.value = np.zeros(3)
+        return result
+
+    monkeypatch.setattr(cp.Problem, "solve", inconsistent_solution)
+    with pytest.raises(ConvexOptimizationError, match="inconsistent Boolean"):
+        ratio_fit([0.001] * 3, [0.01] * 3, add_constraints=lambda w: w <= selected)
+
+
+@pytest.mark.filterwarnings("error:Solution may be suboptimal")
+@pytest.mark.parametrize("loss", [0.01, -0.0005])
+def test_custom_boolean_with_costs_and_cvar(ratio_fit, loss):
+    expectation = (
+        nullcontext()
+        if loss > 0
+        else pytest.warns(UserWarning, match="negative objective")
+    )
+    with expectation:
+        model, _ = ratio_fit(
+            [0.002, 0.001, 0.003],
+            [0.01] * 3,
+            scenarios=np.tile([-0.01, -0.01, -loss], (10, 1)),
+            risk_measure=RiskMeasure.CVAR,
+            transaction_costs=0.0001,
+            add_constraints=lambda w: w <= cp.Variable(3, boolean=True),
+            solver="SCIPY",
+        )
+    np.testing.assert_allclose(model.weights_, [0, 0, 1], atol=1e-7)
 
 
 @pytest.mark.parametrize("measure", [RiskMeasure.CVAR, RiskMeasure.WORST_REALIZATION])
