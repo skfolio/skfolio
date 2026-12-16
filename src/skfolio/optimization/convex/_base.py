@@ -52,6 +52,7 @@ from skfolio.utils.tools import (
     _get_liquidation_turnover_and_cost,
     _is_real_number,
     _validate_positive_real,
+    _validate_unit_interval,
     _weighted_variance_correction,
     args_names,
     cache_method,
@@ -822,6 +823,9 @@ class ConvexOptimization(BaseOptimization, ABC):
         """Validate the input parameters."""
         if not isinstance(self.risk_measure, RiskMeasure):
             raise TypeError("risk_measure must be of type `RiskMeasure`")
+
+        for name in ("cvar_beta", "evar_beta", "cdar_beta", "edar_beta"):
+            _validate_unit_interval(getattr(self, name), name)
 
         if self.scale_objective is not None:
             _validate_positive_real(self.scale_objective, "scale_objective")

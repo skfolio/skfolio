@@ -3683,3 +3683,22 @@ def test_first_lower_partial_moment_ignores_risk_free_rate(X):
     assert ratio_model.problem_values_["risk"] == pytest.approx(
         ratio_ptf.first_lower_partial_moment, rel=1e-5
     )
+
+
+@pytest.mark.parametrize("optimizer", [MeanRisk, RiskBudgeting])
+@pytest.mark.parametrize(
+    "name,risk_measure",
+    [
+        ("cvar_beta", RiskMeasure.CVAR),
+        ("evar_beta", RiskMeasure.EVAR),
+        ("cdar_beta", RiskMeasure.CDAR),
+        ("edar_beta", RiskMeasure.EDAR),
+    ],
+)
+@pytest.mark.parametrize("value", [-0.1, 1.5, np.nan, np.inf, "0.95"])
+def test_invalid_beta(X, optimizer, name, risk_measure, value):
+    model = optimizer(risk_measure=risk_measure, **{name: value})
+    with pytest.raises(
+        ValueError, match=rf"^{name} must be a finite number between 0 and 1"
+    ):
+        model.fit(X.iloc[-100:, :4])
