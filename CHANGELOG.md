@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v1.17.6 (2026-12-16)
+
+### Bug Fixes
+
+- **population**: Return the median portfolio for quantile(q=0.5) with an odd number of portfolios
+  ([#568](https://github.com/skfolio/skfolio/pull/568),
+  [`9405093`](https://github.com/skfolio/skfolio/commit/9405093a82f8fac5dee897d10da47e1072a7a8a5))
+
+
 ## v1.17.5 (2026-12-15)
 
 ### Bug Fixes
