@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import warnings
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -612,6 +613,64 @@ class TestRegimeAdjustedEWCovariance:
         np.testing.assert_array_almost_equal(model.covariance_, model.covariance_.T)
         eigvals = np.linalg.eigvalsh(model.covariance_)
         assert np.all(eigvals >= -1e-10)
+
+    @pytest.mark.parametrize("hac_lags", [1, 2, 5])
+    @pytest.mark.parametrize("corr_half_life", [5, 60])
+    def test_hac_variance_matches_newey_west_with_separate_decay(
+        self, hac_lags, corr_half_life
+    ):
+        """Separate correlation decay must not change the HAC variance."""
+        rng = np.random.default_rng(0)
+        X = rng.normal(0.0, 0.01, size=(500, 3))
+        # Negative autocorrelation makes many per-observation HAC terms negative.
+        X[1:, 2] -= 0.9 * X[:-1, 2]
+        half_life = 20
+        params: dict[str, Any] = {
+            "half_life": half_life,
+            "hac_lags": hac_lags,
+            "regime_multiplier_clip": None,
+            "regime_min_observations": 10**6,
+            "nearest": False,
+        }
+
+        decay = 0.5 ** (1 / half_life)
+        n_observations = X.shape[0]
+        var = np.zeros(X.shape[1])
+        for t in range(n_observations):
+            term = X[t] ** 2
+            for j in range(1, min(hac_lags, t) + 1):
+                term = term + 2 * (1 - j / (hac_lags + 1)) * X[t] * X[t - j]
+            var = decay * var + (1 - decay) * term
+        expected = var / (1 - decay**n_observations)
+
+        single = RegimeAdjustedEWCovariance(**params).fit(X)
+        separate = RegimeAdjustedEWCovariance(
+            corr_half_life=corr_half_life, **params
+        ).fit(X)
+
+        np.testing.assert_allclose(np.diag(single.covariance_), expected, rtol=1e-10)
+        np.testing.assert_allclose(np.diag(separate.covariance_), expected, rtol=1e-10)
+        _assert_symmetric_psd(separate.covariance_)
+
+    def test_hac_variance_with_separate_decay_and_nan(self):
+        """With holidays, the HAC variance of both update paths must agree."""
+        rng = np.random.default_rng(1)
+        X = rng.normal(0.0, 0.01, size=(400, 4))
+        X[1:, 0] -= 0.9 * X[:-1, 0]
+        X[50:60, 1] = np.nan
+        X[100, :] = np.nan
+        params: dict[str, Any] = {
+            "half_life": 10,
+            "hac_lags": 3,
+            "regime_multiplier_clip": None,
+            "regime_min_observations": 10**6,
+            "nearest": False,
+        }
+        single = RegimeAdjustedEWCovariance(**params).fit(X)
+        separate = RegimeAdjustedEWCovariance(corr_half_life=40, **params).fit(X)
+        np.testing.assert_allclose(
+            np.diag(separate.covariance_), np.diag(single.covariance_), rtol=1e-10
+        )
 
     def test_hac_invalid_lags(self):
         """Test that invalid hac_lags values raise appropriate errors."""

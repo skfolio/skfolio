@@ -1186,11 +1186,12 @@ class RegimeAdjustedEWCovariance(BaseCovariance):
         valid : ndarray of shape (n_assets,)
             Boolean mask of assets with valid returns and active status.
         """
-        # Update variance (zero-seeded)
-        hac_var = np.maximum(np.diag(outer_product), 0.0)
+        # Update variance (zero-seeded). The per-observation HAC term can be
+        # negative; clipping it would bias the variance upward. Non-positive
+        # variances are excluded from standardization below.
         self._var = np.where(
             valid,
-            self._decay * self._var + (1.0 - self._decay) * hac_var,
+            self._decay * self._var + (1.0 - self._decay) * np.diag(outer_product),
             self._var,
         )
 
