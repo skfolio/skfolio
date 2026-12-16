@@ -572,3 +572,17 @@ class MaximumDiversification(MeanRisk):
         """Return the weighted sum of asset volatilities and its coefficients."""
         volatilities = np.sqrt(np.diag(return_distribution.covariance))
         return volatilities @ w, volatilities
+
+    def _cvx_bounded_return(
+        self,
+        return_distribution: ReturnDistribution,
+        w: cp.Variable,
+        expected_return: cp.Expression,
+        costs_and_fees: cp.Expression,
+    ) -> cp.Expression:
+        """Return the expected return net of costs and fees.
+
+        The weighted volatilities replace the expected return only in the objective,
+        so `min_return` still bounds the expected return.
+        """
+        return return_distribution.mu @ w - costs_and_fees
