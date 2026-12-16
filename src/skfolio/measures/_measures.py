@@ -22,6 +22,7 @@ from skfolio.utils.tools import (
     _validate_non_negative_real,
     _validate_positive_real,
     _validate_sample_weight,
+    _validate_unit_interval,
     _weighted_variance_correction,
 )
 
@@ -628,6 +629,7 @@ def value_at_risk(
     .. [2] "Quantitative Risk Management: Concepts, Techniques and Tools",
         Princeton University Press, McNeil, Frey & Embrechts (2015)
     """
+    _validate_unit_interval(beta, "beta")
     risk = _tail_risk(
         returns, beta=beta, sample_weight=sample_weight, conditional=False
     )
@@ -670,6 +672,7 @@ def cvar(
     weights are rescaled to sum to one. The result is NaN if no observations
     or no positive weight remain.
     """
+    _validate_unit_interval(beta, "beta")
     risk = _tail_risk(returns, beta=beta, sample_weight=sample_weight, conditional=True)
     return _normalize_zero(risk)
 
@@ -715,6 +718,7 @@ def entropic_risk_measure(
     weights are rescaled to sum to one. The result is NaN if no observations
     or no positive weight remain.
     """
+    _validate_unit_interval(beta, "beta")
     returns = np.asarray(returns, dtype=float)
     if sample_weight is None:
         sample_weight = np.ones(returns.shape[0])
@@ -788,6 +792,7 @@ def evar(
     .. [1] "Entropic Value-at-Risk: A New Coherent Risk Measure",
         Journal of Optimization Theory and Applications, Ahmadi-Javid (2012)
     """
+    _validate_unit_interval(beta, "beta")
     returns = np.asarray(returns, dtype=float)
     if returns.ndim == 2:
         return np.array(
