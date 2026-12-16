@@ -297,14 +297,19 @@ def _fill_2d(
             return frame.ffill(limit=limit).to_numpy()
         return frame.bfill(limit=limit).to_numpy()
 
-    masked = np.where(mask, values, np.inf)
+    # Fill the row index of each source value rather than the values themselves, so
+    # that infinite values can be carried like any other value. Inactive entries get
+    # the index -1, which stops the fill without being a valid source.
+    rows = np.arange(values.shape[0], dtype=float)[:, None]
+    source = np.where(mask, np.where(np.isnan(values), np.nan, rows), -1.0)
     # Pandas fill is well optimized
-    frame = pd.DataFrame(masked, copy=False)
+    frame = pd.DataFrame(source, copy=False)
     filled = frame.ffill(limit=limit) if method == "ffill" else frame.bfill(limit=limit)
-    filled_values = filled.to_numpy()
+    filled_rows = filled.to_numpy()
     result = values.copy()
-    patch = mask & np.isnan(values) & np.isfinite(filled_values)
-    result[patch] = filled_values[patch]
+    patch = mask & np.isnan(values) & (filled_rows >= 0)
+    source_rows = filled_rows[patch].astype(int)
+    result[patch] = values[source_rows, np.nonzero(patch)[1]]
     return result
 
 

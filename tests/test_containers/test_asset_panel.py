@@ -1839,6 +1839,70 @@ class TestFill:
         assert np.isnan(panel["x"][2, 1])
         assert np.isnan(panel["x"][3, 1])
 
+    @pytest.mark.parametrize("method", ["ffill", "bfill"])
+    def test_fill_carries_infinite_values(self, method):
+        active_mask = np.array(
+            [[True, True], [True, True], [True, False], [True, True]]
+        )
+        panel = _make_panel(
+            fields={
+                "x": np.array(
+                    [
+                        [np.inf, -np.inf],
+                        [np.nan, np.nan],
+                        [np.nan, np.nan],
+                        [-np.inf, np.inf],
+                    ]
+                ),
+            },
+            observations=np.arange(4),
+            assets=np.array(["A", "B"]),
+            active_mask=active_mask,
+        )
+
+        getattr(panel, method)("x")
+
+        if method == "ffill":
+            np.testing.assert_array_equal(
+                panel["x"][:, 0], [np.inf, np.inf, np.inf, -np.inf]
+            )
+            np.testing.assert_array_equal(
+                panel["x"][:, 1], [-np.inf, -np.inf, np.nan, np.inf]
+            )
+        else:
+            np.testing.assert_array_equal(
+                panel["x"][:, 0], [np.inf, -np.inf, -np.inf, -np.inf]
+            )
+            np.testing.assert_array_equal(
+                panel["x"][:, 1], [-np.inf, np.nan, np.nan, np.inf]
+            )
+
+    @pytest.mark.parametrize("method", ["ffill", "bfill"])
+    @pytest.mark.parametrize("limit", [None, 1])
+    def test_fill_with_all_active_mask_matches_unmasked_fill(self, method, limit):
+        values = np.array(
+            [
+                [1.0, np.nan],
+                [np.inf, 2.0],
+                [np.nan, -np.inf],
+                [np.nan, np.nan],
+                [3.0, -np.inf],
+            ]
+        )
+        masked = _make_panel(
+            fields={"x": values.copy()},
+            observations=np.arange(5),
+            assets=np.array(["A", "B"]),
+            active_mask=np.ones(values.shape, dtype=bool),
+        )
+        getattr(masked, method)("x", limit=limit)
+
+        frame = pd.DataFrame(values)
+        expected = (
+            frame.ffill(limit=limit) if method == "ffill" else frame.bfill(limit=limit)
+        )
+        np.testing.assert_array_equal(masked["x"], expected.to_numpy())
+
     def test_ffill_treats_inactive_gap_as_barrier(self):
         active_mask = np.array(
             [[True, True], [False, True], [False, True], [True, True]]
