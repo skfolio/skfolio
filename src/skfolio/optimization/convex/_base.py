@@ -2959,7 +2959,8 @@ class ConvexOptimization(BaseOptimization, ABC):
 
         A sparse sorting network represents an upper bound on portfolio GMD with
         :math:`O(T \log^2 T)` variables and constraints for :math:`T` observations.
-        Minimizing the risk expression makes this bound exact.
+        The network assigns coefficients by return rank, so it requires equally
+        weighted observations. Minimizing the risk expression makes the bound exact.
 
         Parameters
         ----------
@@ -2984,7 +2985,8 @@ class ConvexOptimization(BaseOptimization, ABC):
         Raises
         ------
         ValueError
-            If the return distribution contains fewer than two observations.
+            If the return distribution has fewer than two observations or
+            non-uniform sample weights.
 
         Notes
         -----
@@ -2993,9 +2995,21 @@ class ConvexOptimization(BaseOptimization, ABC):
         upper bounded, the expression can exceed the empirical GMD of the final
         weights. Use `_gmd_reported_risk` to report that empirical value.
         """
-        active_weights = self._cvx_active_weights(w, factor)
         returns = return_distribution.returns
         n_observations = returns.shape[0]
+        sample_weight = return_distribution.sample_weight
+        if (
+            sample_weight is not None
+            and n_observations > 1
+            and not np.allclose(sample_weight, 1 / n_observations, rtol=1e-9, atol=0)
+        ):
+            raise ValueError(
+                "The Gini mean difference risk measure does not support non-uniform "
+                "sample weights in convex optimization. The prior returned sample "
+                "weights (for example from EntropyPooling or OpinionPooling) that "
+                "would otherwise be ignored."
+            )
+        active_weights = self._cvx_active_weights(w, factor)
         equality, inequality, risk_coefficients = _gmd_sorting_network(n_observations)
         z = cp.Variable(equality.shape[1], name="gmd_network")
         # GMD is translation invariant. Centering returns and omitting costs and

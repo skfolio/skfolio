@@ -172,3 +172,27 @@ def test_weighted_multi_period_inheritance_and_override(measure):
             reference.rolling_measure(measure, 3),
             atol=1e-14,
         )
+
+
+def test_weighted_gini_mean_difference():
+    rng = np.random.default_rng(0)
+    data = rng.normal(0.001, 0.02, (40, 3))
+    sample_weight = rng.random(40)
+    sample_weight /= sample_weight.sum()
+    portfolio = Portfolio(data, weights=[0.5, 0.3, 0.2], sample_weight=sample_weight)
+    returns = portfolio.returns
+    differences = np.abs(returns[:, None] - returns[None, :])
+    expected = (
+        sample_weight
+        @ differences
+        @ sample_weight
+        / (1 - sample_weight @ sample_weight)
+    )
+    assert portfolio.gini_mean_difference == pytest.approx(expected, rel=1e-12)
+    assert portfolio.gini_mean_difference_ratio == pytest.approx(
+        portfolio.mean / expected, rel=1e-12
+    )
+    unweighted = Portfolio(data, weights=[0.5, 0.3, 0.2])
+    assert unweighted.gini_mean_difference == pytest.approx(
+        mt.gini_mean_difference(returns)
+    )

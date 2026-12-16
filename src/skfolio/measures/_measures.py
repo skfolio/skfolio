@@ -1140,28 +1140,45 @@ def owa_gmd_weights(n_observations: int) -> FloatArray:
     )
 
 
-def gini_mean_difference(returns: ArrayLike) -> float | FloatArray:
-    """Compute the Gini mean difference (GMD).
+def gini_mean_difference(
+    returns: ArrayLike, sample_weight: FloatArray | None = None
+) -> float | FloatArray:
+    r"""Compute the Gini mean difference (GMD).
 
-    The GMD is the expected absolute difference between two realisations.
-    The GMD is a superior measure of variability  for non-normal distribution than the
-    variance.
-    It can be used to form necessary conditions for second-degree stochastic dominance,
-    while the variance cannot.
+    The GMD measures dispersion as the weighted mean absolute difference between pairs
+    of distinct observations. It is translation invariant and positively homogeneous.
 
     Parameters
     ----------
     returns : ndarray of shape (n_observations,) or (n_observations, n_assets)
         Array of return values.
 
+    sample_weight : ndarray of shape (n_observations,), optional
+        Relative observation weights. Must be finite and nonnegative. If None,
+        equal weights are assumed.
+
     Returns
     -------
     value : float or ndarray of shape (n_assets,)
         Gini mean difference.
         If `returns` is a 1D-array, the result is a float.
-        If `returns` is a 2D-array, the result is a ndarray of shape (n_assets,).
+        If `returns` is a 2D-array, the result is an ndarray of shape (n_assets,).
+
+    Notes
+    -----
+    The weight of each pair is the product of the two observation weights.
+    For returns :math:`r_i` and weights :math:`w_i`, the GMD is
+
+    .. math::
+
+        \frac{\sum_{i < j} w_i w_j |r_i - r_j|}{\sum_{i < j} w_i w_j}.
+
+    NaN returns and observations with zero weight are excluded separately for each
+    asset. The weighted GMD is NaN if fewer than two observations remain.
     """
     returns = np.asarray(returns, dtype=float)
+    if sample_weight is not None:
+        return _weighted_gini_mean_difference(returns, sample_weight=sample_weight)
 
     # No NaNs
     if not np.isnan(returns).any():
@@ -1188,6 +1205,59 @@ def gini_mean_difference(returns: ArrayLike) -> float | FloatArray:
         w = owa_gmd_weights(v.size)
         out[j] = w @ np.sort(v)
     return out
+
+
+def _weighted_gini_mean_difference(
+    returns: FloatArray, *, sample_weight: FloatArray
+) -> float | FloatArray:
+    """Compute the weighted Gini mean difference.
+
+    Observations with a missing return or zero weight are excluded from each return
+    series. The remaining weights are rescaled to sum to one.
+
+    Parameters
+    ----------
+    returns : ndarray of shape (n_observations,) or (n_observations, n_assets)
+        Return values, possibly containing NaNs.
+
+    sample_weight : ndarray of shape (n_observations,)
+        Non-negative observation weights.
+
+    Returns
+    -------
+    value : float or ndarray of shape (n_assets,)
+        Weighted GMD for each return series. If fewer than two observations remain in a
+        series, its GMD is NaN.
+    """
+    sample_weight = _validate_sample_weight(
+        sample_weight, n_observations=returns.shape[0]
+    )
+    returns, sample_weight = _prepare_weighted_returns(
+        returns, sample_weight=sample_weight
+    )
+    if len(returns) < 2:
+        return np.full(returns.shape[1:], np.nan)[()]
+
+    order = np.argsort(returns, axis=0)
+    gaps = np.diff(np.take_along_axis(returns, order, axis=0), axis=0)
+    sorted_weights = (
+        sample_weight[order]
+        if sample_weight.ndim == 1
+        else np.take_along_axis(sample_weight, order, axis=0)
+    )
+
+    # Each observation pairs with all observations to its left. This counts every pair
+    # once and gives the total weight of all distinct pairs.
+    gap_weights = np.cumsum(sorted_weights[:-1], axis=0)
+    pair_weight = _weighted_sum(gap_weights, sample_weight=sorted_weights[1:])
+
+    # Each gap contributes to every pair that spans it. We sum from the right directly
+    # to preserve small weights when one observation dominates.
+    gap_weights *= np.cumsum(sorted_weights[:0:-1], axis=0)[::-1]
+
+    # Normalizing before multiplying by the gaps avoids underflow for tiny weights.
+    gap_weights /= np.where(pair_weight > 0, pair_weight, np.nan)
+    return _weighted_sum(gaps, sample_weight=gap_weights)
 
 
 def effective_number_assets(weights: FloatArray) -> float:
