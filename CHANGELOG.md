@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v1.17.9 (2026-12-16)
+
+### Bug Fixes
+
+- **optimization**: Validate the beta confidence levels of convex optimizers
+  ([#594](https://github.com/skfolio/skfolio/pull/594),
+  [`44ed425`](https://github.com/skfolio/skfolio/commit/44ed425ad9b63bcb1d0fb1fb98af002b1e1ebf1b))
+
+
 ## v1.17.8 (2026-12-16)
 
 ### Bug Fixes
