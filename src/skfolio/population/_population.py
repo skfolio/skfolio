@@ -436,7 +436,8 @@ class Population(list):
             The portfolio measure.
 
         q : float
-            The quantile value.
+            The quantile value between 0 and 1. For `q=0.5` and an even number
+            of portfolios, the lower of the two middle portfolios is returned.
 
         Returns
         -------
@@ -446,7 +447,8 @@ class Population(list):
         if not 0 <= q <= 1:
             raise ValueError("The quantile`q` must be between 0 and 1")
         sorted_portfolios = self.sort_measure(measure=measure, reverse=False)
-        k = max(0, int(np.round(len(sorted_portfolios) * q)) - 1)
+        n = len(sorted_portfolios)
+        k = min(n - 1, max(0, int(np.floor(n * q + 0.5)) - 1))
         return sorted_portfolios[k]
 
     def min_measure(
