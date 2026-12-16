@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v1.17.7 (2026-12-16)
+
+### Bug Fixes
+
+- **measures**: Support sample weights in Gini mean difference
+  ([#585](https://github.com/skfolio/skfolio/pull/585),
+  [`343f09c`](https://github.com/skfolio/skfolio/commit/343f09cbcb1543649428ce24e4775835319cae4e))
+
+
 ## v1.17.6 (2026-12-16)
 
 ### Bug Fixes
