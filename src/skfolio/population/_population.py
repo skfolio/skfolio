@@ -438,6 +438,8 @@ class Population(list):
         q : float
             The quantile value between 0 and 1. For `q=0.5` and an even number
             of portfolios, the lower of the two middle portfolios is returned.
+            For `q=0` and `q=1`, undefined measures are ignored when any
+            portfolio has a defined measure.
 
         Returns
         -------
@@ -446,7 +448,17 @@ class Population(list):
         """
         if not 0 <= q <= 1:
             raise ValueError("The quantile`q` must be between 0 and 1")
-        sorted_portfolios = self.sort_measure(measure=measure, reverse=False)
+        population = self
+        if q in (0, 1):
+            defined_portfolios = [
+                portfolio
+                for portfolio in self
+                if not isinstance(portfolio, FailedPortfolio)
+                and not np.isnan(portfolio.__getattribute__(measure.value))
+            ]
+            if defined_portfolios and len(defined_portfolios) < len(self):
+                population = self.__class__(defined_portfolios)
+        sorted_portfolios = population.sort_measure(measure=measure, reverse=False)
         n = len(sorted_portfolios)
         k = min(n - 1, max(0, int(np.floor(n * q + 0.5)) - 1))
         return sorted_portfolios[k]
@@ -456,6 +468,8 @@ class Population(list):
         measure: skt.Measure,
     ) -> BasePortfolio:
         """Return the portfolio with the minimum measure.
+
+        Undefined measures are ignored when any portfolio has a defined measure.
 
         Parameters
         ----------
@@ -474,6 +488,8 @@ class Population(list):
         measure: skt.Measure,
     ) -> BasePortfolio:
         """Return the portfolio with the maximum measure.
+
+        Undefined measures are ignored when any portfolio has a defined measure.
 
         Parameters
         ----------

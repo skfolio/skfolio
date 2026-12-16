@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import operator
+from itertools import permutations
 
 import numpy as np
 import pandas as pd
@@ -245,6 +246,41 @@ def test_population_quantile_median_min_max(n):
     if n == 10:
         # n * q = 2.5 is rounded up, as for the median
         assert rank(0.25) == 2
+
+
+@pytest.mark.parametrize("order", list(permutations(("high", "cash", "low"))))
+def test_population_extrema_with_undefined_sharpe(order):
+    measure = RatioMeasure.SHARPE_RATIO
+    portfolios = {
+        "high": Portfolio(X=[[0.01], [0.02], [0.03], [0.04]], weights=[1.0]),
+        "cash": Portfolio(X=np.zeros((4, 1)), weights=[1.0]),
+        "low": Portfolio(X=[[-0.02], [0.03], [-0.01], [0.02]], weights=[1.0]),
+    }
+    with np.errstate(invalid="ignore"):
+        assert np.isnan(portfolios["cash"].sharpe_ratio)
+    population = Population(portfolios[name] for name in order)
+
+    assert population.min_measure(measure) is portfolios["low"]
+    assert population.max_measure(measure) is portfolios["high"]
+    assert population.quantile(measure, q=0) is portfolios["low"]
+    assert population.quantile(measure, q=1) is portfolios["high"]
+
+
+def test_population_extrema_keep_infinities_and_stable_ties():
+    measure = RatioMeasure.SHARPE_RATIO
+    cash = Portfolio(X=np.zeros((4, 1)), weights=[1.0])
+    losses = Portfolio(X=np.full((4, 1), -0.125), weights=[1.0])
+    gains = Portfolio(X=np.full((4, 1), 0.125), weights=[1.0])
+    tied_gains = Portfolio(X=np.full((4, 1), 0.125), weights=[1.0])
+    failed = FailedPortfolio(np.zeros((4, 1)))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        assert np.isnan(cash.sharpe_ratio)
+        assert losses.sharpe_ratio == -np.inf
+        assert gains.sharpe_ratio == tied_gains.sharpe_ratio == np.inf
+    population = Population([gains, cash, failed, losses, tied_gains])
+
+    assert population.min_measure(measure) is losses
+    assert population.max_measure(measure) is tied_gains
 
 
 @pytest.mark.parametrize("to_surface", [False, True])
