@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v1.17.8 (2026-12-16)
+
+### Bug Fixes
+
+- **measures**: Validate the beta confidence level of tail risk measures
+  ([#591](https://github.com/skfolio/skfolio/pull/591),
+  [`b0e14af`](https://github.com/skfolio/skfolio/commit/b0e14aff485152ac72b9b877768ec0e65febb635))
+
+
 ## v1.17.7 (2026-12-16)
 
 ### Bug Fixes
