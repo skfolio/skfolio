@@ -2831,7 +2831,8 @@ class ConvexOptimization(BaseOptimization, ABC):
 
         A sparse sorting network represents an upper bound on portfolio GMD with
         :math:`O(T \log^2 T)` variables and constraints for :math:`T` observations.
-        Minimizing the risk expression makes this bound exact.
+        The network assigns coefficients by return rank, so it requires equally
+        weighted observations. Minimizing the risk expression makes the bound exact.
 
         Parameters
         ----------
@@ -2856,23 +2857,23 @@ class ConvexOptimization(BaseOptimization, ABC):
         Raises
         ------
         ValueError
-            If the return distribution contains fewer than two observations, or has
+            If the return distribution has fewer than two observations or
             non-uniform sample weights.
 
         Notes
         -----
-        The sorting network assumes equally weighted observations. Non-uniform sample
-        weights, such as the posterior probabilities of
-        :class:`~skfolio.prior.EntropyPooling`, are rejected rather than ignored.
-
         Asset returns are centered and scaled to improve numerical conditioning.
         The risk expression restores the original return units. When GMD is only
         upper bounded, the expression can exceed the empirical GMD of the final
         weights. Use `_gmd_reported_risk` to report that empirical value.
         """
+        returns = return_distribution.returns
+        n_observations = returns.shape[0]
         sample_weight = return_distribution.sample_weight
-        if sample_weight is not None and not np.allclose(
-            sample_weight, sample_weight[0], rtol=1e-9, atol=0
+        if (
+            sample_weight is not None
+            and n_observations > 1
+            and not np.allclose(sample_weight, 1 / n_observations, rtol=1e-9, atol=0)
         ):
             raise ValueError(
                 "The Gini mean difference risk measure does not support non-uniform "
@@ -2881,8 +2882,6 @@ class ConvexOptimization(BaseOptimization, ABC):
                 "would otherwise be ignored."
             )
         active_weights = self._cvx_active_weights(w, factor)
-        returns = return_distribution.returns
-        n_observations = returns.shape[0]
         equality, inequality, risk_coefficients = _gmd_sorting_network(n_observations)
         z = cp.Variable(equality.shape[1], name="gmd_network")
         # GMD is translation invariant. Centering returns and omitting costs and

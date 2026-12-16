@@ -256,10 +256,6 @@ change portfolio value and later drawdowns, so the full path is kept. Average
 drawdown is the weighted average of the resulting drawdowns at each date. CDaR
 and EDaR use the same observation probabilities to measure tail risk.
 
-The Gini mean difference is the weighted mean absolute difference between pairs of
-observations. Convex optimizers reject it with non-uniform weights, because their
-formulation assumes equally likely observations.
-
 `worst_realization` and `max_drawdown` report the worst event in the supplied
 sample, regardless of its weight. Calmar uses the weighted mean return minus the
 risk-free rate, divided by this maximum drawdown.

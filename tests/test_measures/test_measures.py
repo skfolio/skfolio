@@ -1451,9 +1451,8 @@ def test_gini_mean_difference_2d_handles_nan_columns_independently():
 
 
 def _pairwise_weighted_gmd(values, weights):
-    weights = weights / weights.sum()
-    differences = np.abs(values[:, None] - values[None, :])
-    return weights @ differences @ weights / (1 - weights @ weights)
+    i, j = np.triu_indices(len(values), k=1)
+    return np.average(np.abs(values[i] - values[j]), weights=weights[i] * weights[j])
 
 
 def test_gini_mean_difference_sample_weight_matches_pairwise_definition():
@@ -1466,6 +1465,35 @@ def test_gini_mean_difference_sample_weight_matches_pairwise_definition():
         skm.gini_mean_difference(returns, sample_weight=sample_weight),
         [_pairwise_weighted_gmd(col, sample_weight) for col in returns.T],
         rtol=1e-12,
+    )
+
+
+@pytest.mark.parametrize("tiny", [1e-12, 1e-16, 1e-320])
+def test_gini_mean_difference_two_positive_weights(tiny):
+    # With just one pair, its weight cancels even when one observation dominates.
+    returns = np.array([[0.01, 0.02, 0.01, 0.01], [0.02, 0.01, 0.01, np.nan]])
+    result = skm.gini_mean_difference(returns, sample_weight=np.array([1.0, tiny]))
+    np.testing.assert_allclose(result, [0.01, 0.01, 0.0, np.nan], rtol=1e-14)
+
+
+def test_gini_mean_difference_dominant_weight_between_other_returns():
+    returns = np.array([0.03, -0.02, 0.01, 0.05])
+    weights = np.array([2e-16, 1e-16, 1.0, 3e-16])
+    np.testing.assert_allclose(
+        skm.gini_mean_difference(returns, sample_weight=weights),
+        _pairwise_weighted_gmd(returns, weights),
+        rtol=1e-14,
+    )
+
+
+def test_weighted_gini_mean_difference_is_translation_invariant():
+    # Powers of two keep the small gaps exactly representable after the shift.
+    returns = np.array([0.0, 1.0, 3.0, 5.0]) * 2.0**-34
+    weights = np.array([1.0, 2.0, 3.0, 4.0])
+    np.testing.assert_allclose(
+        skm.gini_mean_difference(returns + 2.0**16, sample_weight=weights),
+        skm.gini_mean_difference(returns, sample_weight=weights),
+        rtol=1e-14,
     )
 
 
