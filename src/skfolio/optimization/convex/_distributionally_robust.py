@@ -688,9 +688,8 @@ class DistributionallyRobustCVaR(ConvexOptimization):
         """Validate the input parameters."""
         super()._validate_params()
         _validate_non_negative_real(self.risk_aversion, "risk_aversion")
-        _validate_non_negative_real(self.cvar_beta, "cvar_beta")
         if self.cvar_beta >= 1:
-            raise ValueError("cvar_beta must be less than 1.")
+            raise ValueError("cvar_beta must be strictly less than 1.")
 
         radius = self.wasserstein_ball_radius
         if isinstance(radius, np.ndarray) and radius.ndim == 0:
