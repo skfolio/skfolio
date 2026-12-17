@@ -16,6 +16,7 @@ import sklearn.utils as sku
 import sklearn.utils.validation as skv
 
 from skfolio.moments.covariance._base import BaseCovariance
+from skfolio.moments.covariance._utils import _repair_partial_ew_update
 from skfolio.typing import ArrayLike, BoolArray, FloatArray
 from skfolio.utils.stats import symmetrize
 from skfolio.utils.tools import (
@@ -25,6 +26,8 @@ from skfolio.utils.tools import (
 )
 
 _FITTED_ATTR = "covariance_"
+# Minimum fraction of assets with valid returns for a dense update.
+_DENSE_UPDATE_FRACTION = 0.6
 
 
 class EWCovariance(BaseCovariance):
@@ -54,27 +57,29 @@ class EWCovariance(BaseCovariance):
     delistings, and holidays using EWMA updates together with `active_mask`. An asset
     with `active_mask=True` is treated as active at time :math:`t`. If its return is
     finite, the EWMA is updated normally. If its return is NaN, the observation is
-    treated as a holiday and covariance entries involving this asset are kept unchanged.
+    treated as a holiday.
     An asset with `active_mask=False` is treated as inactive, for example during
     pre-listing or post-delisting periods, and covariance entries involving this asset
     are set to NaN.
 
     * **Active with valid return**: Normal EWMA update.
-    * **Active with NaN return (holiday)**: Freeze; covariance entries involving this
-      asset are kept unchanged.
+    * **Active with NaN return (holiday)**: The asset's EWMA variance is frozen.
+      Its raw covariances stay frozen unless the updated matrix is no longer
+      positive semidefinite. In that case, only covariances with active assets
+      that have valid returns are multiplied by :math:`\sqrt{\lambda}` to
+      restore positive semidefiniteness.
     * **Inactive** (`active_mask=False`): Covariance entries involving this asset are
       set to NaN.
 
-    When `active_mask` is not provided, trailing NaN returns are ambiguous: they could
-    correspond either to holidays, in which case covariance is frozen, or to inactive
-    periods, in which case covariance is set to NaN.
+    Without `active_mask`, the estimator treats trailing NaN returns as holidays
+    because it cannot distinguish them from a delisting.
 
     **Late-listing bias correction:**
 
     When an asset becomes active (late listing), the EWMA recursion for its covariance
     entries is initialized at zero rather than at the outer product of the first return.
-    This initialization guarantees that the internal covariance state remains positive
-    semi-definite at every step, but it introduces a transient downward scale bias:
+    This initialization preserves positive semi-definiteness when adding an asset,
+    but it introduces a transient downward scale bias:
     after :math:`n_i` observations, the raw EWMA for asset :math:`i` is damped by a
     factor :math:`(1 - \lambda^{n_i})`. At output time, a per-asset correction removes
     this bias:
@@ -275,7 +280,7 @@ class EWCovariance(BaseCovariance):
         active_mask : array-like of shape (n_observations, n_assets), optional
             Boolean mask indicating whether each asset is structurally active at each
             observation. Use this to distinguish between holidays (`active_mask=True`
-            and NaN return: covariance is frozen) and inactive periods such as
+            and NaN return: EWMA variance is frozen) and inactive periods such as
             pre-listing or post-delisting (`active_mask=False`: covariance is set to
             NaN). If `None` (default), all assets are assumed active.
 
@@ -311,7 +316,7 @@ class EWCovariance(BaseCovariance):
         active_mask : array-like of shape (n_observations, n_assets), optional
             Boolean mask indicating whether each asset is structurally active at each
             observation. Use this to distinguish between holidays (`active_mask=True`
-            and NaN return: covariance is frozen) and inactive periods such as
+            and NaN return: EWMA variance is frozen) and inactive periods such as
             pre-listing or post-delisting (`active_mask=False`: covariance is set to
             NaN). If `None` (default), all assets are assumed active.
 
@@ -406,9 +411,10 @@ class EWCovariance(BaseCovariance):
     def _process_return_row(self, returns: FloatArray, active_row: BoolArray) -> None:
         """Update internal EWMA state with a single observation.
 
-        Only the subblock indexed by assets with valid returns is touched;
-        all other entries are frozen. When an asset becomes inactive, its state
-        is reset so that bias correction restarts if it becomes active again.
+        Only assets with valid returns contribute new products. Covariances with missing
+        assets stay frozen unless the update requires repair. When an asset becomes
+        inactive, its state is reset so that bias correction restarts if it becomes
+        active again.
 
         Parameters
         ----------
@@ -444,13 +450,43 @@ class EWCovariance(BaseCovariance):
                 self._decay * loc + (1.0 - self._decay) * returns[valid_idx]
             )
 
-        outer = np.outer(ret, ret)
         if n_valid == self.n_features_in_:
-            self._cov *= self._decay
-            self._cov += (1.0 - self._decay) * outer
+            self._update_dense(ret)
+            return
+
+        if n_valid >= _DENSE_UPDATE_FRACTION * self.n_features_in_:
+            # When most assets have valid returns, updating the entire matrix and
+            # restoring missing entries is usually faster than indexing the valid block.
+            # Inactive assets and assets without history already have zero rows.
+            missing_idx = np.flatnonzero(~valid & (self._obs_count > 0))
+            frozen_rows = self._cov[missing_idx]
+            filled_innovation = np.zeros(self.n_features_in_)
+            filled_innovation[valid_idx] = ret
+            self._update_dense(filled_innovation)
+            self._cov[missing_idx] = frozen_rows
+            self._cov[:, missing_idx] = frozen_rows.T
         else:
             ix = np.ix_(valid_idx, valid_idx)
+            outer = np.outer(ret, ret)
             self._cov[ix] = self._decay * self._cov[ix] + (1.0 - self._decay) * outer
+
+        _repair_partial_ew_update(self._cov, valid, self._obs_count, self._decay)
+
+    def _update_dense(self, innovation: FloatArray) -> None:
+        """Update the full EW covariance matrix in place.
+
+        Parameters
+        ----------
+        innovation : ndarray of shape (n_assets,)
+            Returns relative to the lagged mean, or raw returns when
+            `assume_centered=True`. On a partial day the caller fills missing entries
+            with zeros and restores the corresponding rows and columns after this
+            update.
+        """
+        outer = np.outer(innovation, innovation)
+        outer *= 1.0 - self._decay
+        self._cov *= self._decay
+        self._cov += outer
 
     def _process_batch_no_nan(self, X: FloatArray) -> None:
         """Vectorized EWMA update for the common case: no NaN, no active_mask,

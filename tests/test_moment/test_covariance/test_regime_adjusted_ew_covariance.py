@@ -1077,10 +1077,45 @@ class TestNaNDelisting:
 
 
 class TestNaNHolidays:
-    """Missing data for in-universe assets (covariance freezes, no NaN)."""
+    """Missing returns for assets that remain in the universe."""
 
-    def test_holiday_freeze_no_nan(self, X_synth):
-        """Holiday NaN freezes covariance, no NaN in output."""
+    @pytest.mark.parametrize("corr_half_life", [None, 2])
+    @pytest.mark.parametrize("hac_lags", [None, 1])
+    def test_partial_day_state_repair(self, corr_half_life, hac_lags):
+        """Only the non-HAC recursion discounts an inconsistent cross term."""
+        model = RegimeAdjustedEWCovariance(
+            half_life=1, corr_half_life=corr_half_life, hac_lags=hac_lags, nearest=False
+        ).fit(np.array([[0.01, 0.01, 0.01]]))
+        attr = "_cov" if corr_half_life is None else "_corr_state"
+        before = getattr(model, attr).copy()
+        model.partial_fit(
+            np.array([[0.0, np.nan, np.nan]]),
+            active_mask=np.array([[True, True, False]]),
+        )
+        state = getattr(model, attr)
+        decay = 2 ** (-1 / (corr_half_life or 1))
+        factor = np.sqrt(decay) if hac_lags is None else 1.0
+        assert state[0, 1] == pytest.approx(factor * before[0, 1])
+        assert state[1, 1] == before[1, 1]
+        np.testing.assert_array_equal(state, state.T)
+        np.testing.assert_array_equal(state[2], 0.0)
+        if hac_lags is None:
+            _assert_symmetric_psd(state)
+        if corr_half_life is not None:
+            assert model._pair_obs_count[0, 1] == 1
+
+    def test_mahalanobis_update_on_reopening(self):
+        """The next regime observation uses the repaired internal covariance."""
+        model = RegimeAdjustedEWCovariance(
+            half_life=1, regime_target=RegimeAdjustmentTarget.MAHALANOBIS
+        ).fit(np.array([[0.01, 0.01], [0.01, 0.02], [0.0, np.nan]]))
+        np.linalg.cholesky(model._cov)
+        count = model._n_regime_observations
+        model.partial_fit(np.array([[0.01, 0.02]]))
+        assert model._n_regime_observations == count + 1
+
+    def test_holiday_no_nan(self, X_synth):
+        """A holiday leaves active assets in the output."""
         X = X_synth.copy()
         X[80:90, 1] = np.nan
 
