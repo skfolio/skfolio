@@ -229,15 +229,17 @@ class TestRegimeAdjustedEWVarianceEdgeCases:
 
 
 class TestRegimeAdjustedEWVarianceHAC:
-    @pytest.mark.parametrize("hac_lags, missing_rows", [(1, 1), (3, 1), (3, 3)])
+    @pytest.mark.parametrize(
+        "hac_lags, n_missing_observations", [(1, 1), (3, 1), (3, 3)]
+    )
     @pytest.mark.parametrize("half_life", [1, 23])
     @pytest.mark.parametrize("assume_centered", [True, False])
     @pytest.mark.parametrize("streaming", [False, True])
     def test_hac_preserves_observation_lags(
-        self, hac_lags, missing_rows, half_life, assume_centered, streaming
+        self, hac_lags, n_missing_observations, half_life, assume_centered, streaming
     ):
-        """Missing rows occupy Bartlett lags, independently of other assets."""
-        returns = np.full((missing_rows + 2, 1), np.nan)
+        """Holidays count toward HAC lags regardless of other assets' returns."""
+        returns = np.full((n_missing_observations + 2, 1), np.nan)
         returns[0, 0], returns[-1, 0] = 0.01, 0.02
         original = returns.copy()
         params = dict(
@@ -256,15 +258,14 @@ class TestRegimeAdjustedEWVarianceHAC:
         else:
             model.fit(returns, estimation_mask=estimation_mask)
 
-        # Only two EWMA updates occur. HAC uses their observation separation,
-        # while demeaning uses the mean frozen across the intervening holidays.
+        # Holidays advance Bartlett lags. The first return ages by just one valid
+        # observation, and demeaning uses the mean frozen across the holidays.
         decay = 2.0 ** (-1.0 / half_life)
         first = 0.01
         last = 0.02 if assume_centered else 0.02 - (1.0 - decay) * first
-        weight = max(1.0 - (missing_rows + 1) / (hac_lags + 1), 0.0)
-        expected = (decay * first**2 + last**2 + 2 * weight * first * last) / (
-            1.0 + decay
-        )
+        weight = max(1.0 - (n_missing_observations + 1) / (hac_lags + 1), 0.0)
+        cross = 2 * weight * np.sqrt(decay) * first * last
+        expected = (decay * first**2 + last**2 + cross) / (1.0 + decay)
         np.testing.assert_allclose(model.variance_, [expected], rtol=1e-12, atol=0)
 
         # A finite, regime-excluded neighbor must not change the first asset.
@@ -299,7 +300,9 @@ class TestRegimeAdjustedEWVarianceHAC:
 
     @pytest.mark.parametrize("hac_lags", [1, 3])
     @pytest.mark.parametrize("assume_centered", [True, False])
-    def test_hac_all_inactive_rows_occupy_lags(self, hac_lags, assume_centered):
+    def test_hac_inactive_observations_count_toward_lags(
+        self, hac_lags, assume_centered
+    ):
         """Inactive finite returns expire old lags without entering the estimate."""
         model = RegimeAdjustedEWVariance(
             half_life=1,
@@ -357,6 +360,39 @@ class TestRegimeAdjustedEWVarianceHAC:
         np.testing.assert_allclose(
             inc.variance_, model_relist.variance_, rtol=1e-13, atol=1e-15
         )
+
+    @pytest.mark.parametrize("regime_method", list(RegimeAdjustmentMethod))
+    def test_hac_does_not_affect_regime_multiplier(self, regime_method):
+        """Signed HAC increments change the reported variance independently of STVU."""
+        X = np.array([[0.01], [-0.01], [0.01], [-0.005]])
+        params = dict(half_life=1, regime_method=regime_method)
+        model_no_hac = RegimeAdjustedEWVariance(**params)
+        model_hac = RegimeAdjustedEWVariance(**params, hac_lags=1)
+        for returns in X:
+            model_no_hac.partial_fit(returns[None])
+            model_hac.partial_fit(returns[None])
+            assert model_hac.regime_multiplier_ == model_no_hac.regime_multiplier_
+            assert (
+                model_hac._n_regime_observations == model_no_hac._n_regime_observations
+            )
+
+        # The last contribution is negative, but the accumulated variance is positive.
+        weights = 0.5 ** np.arange(4, 0, -1)
+        y = X[:, 0] * np.sqrt(weights)
+        expected = y @ y + y[1:] @ y[:-1]
+        assert expected > 0
+        assert model_hac.variance_[0] == pytest.approx(
+            expected / weights.sum() * model_no_hac.regime_multiplier_**2
+        )
+
+    def test_hac_refit(self, X):
+        """Disabling HAC on refit matches a fresh fit with the default settings."""
+        model = RegimeAdjustedEWVariance(hac_lags=3).fit(X[:, :3])
+        model.set_params(hac_lags=None).fit(X)
+        fresh = RegimeAdjustedEWVariance().fit(X)
+        np.testing.assert_array_equal(model.variance_, fresh.variance_)
+        assert model.regime_multiplier_ == fresh.regime_multiplier_
+        assert not hasattr(model, "_hac_var")
 
     def test_hac_basic(self, X):
         """Test basic HAC (Newey-West) functionality."""
@@ -1103,6 +1139,19 @@ class TestRegimeAdjustedEWVarianceDegenerateInputs:
         model.fit(np.zeros((30, 3)))
         np.testing.assert_array_equal(model.variance_, np.zeros(3))
         assert model.regime_multiplier_ == 1.0
+
+    @pytest.mark.parametrize("hac_lags", [None, 2])
+    def test_zero_variance_excluded_until_next_observation(self, hac_lags):
+        """A first nonzero return updates variance before the asset can affect STVU."""
+        X = np.array([[0.01, 0.0], [0.02, 0.03]])
+        model = RegimeAdjustedEWVariance(
+            half_life=1,
+            hac_lags=hac_lags,
+            regime_method=RegimeAdjustmentMethod.RMS,
+            regime_multiplier_clip=None,
+        ).fit(X)
+        assert model.regime_multiplier_ == pytest.approx(2.0)
+        assert model.variance_[1] > 0
 
     def test_refit_resets_state(self, X):
         model = RegimeAdjustedEWVariance(half_life=11)

@@ -17,11 +17,11 @@ def _repair_partial_ew_update(
 ) -> None:
     r"""Repair an indefinite exponentially weighted update in place.
 
-    On a partial trading day, freezing cross-covariances can make the updated matrix
-    indefinite. The check runs only when at least one active asset has a valid return
-    and another has a missing return and prior history. A passing update is left intact.
-    On failure, all entries linking these two groups are scaled by
-    :math:`\sqrt{\lambda}`. Both within-group blocks are preserved.
+    When some active assets have missing returns, freezing cross-covariances can make
+    the updated matrix indefinite. The check runs only when at least one active asset
+    has a valid return and another has a missing return and prior history. A passing
+    update is left intact. On failure, all entries linking these two groups are scaled
+    by :math:`\sqrt{\lambda}`. Both within-group blocks are preserved.
 
     Parameters
     ----------
@@ -31,11 +31,12 @@ def _repair_partial_ew_update(
         masking.
 
     valid : ndarray of bool of shape (n_assets,)
-        Active assets with valid returns on this row. A zero return is valid.
+        Active assets with valid returns at the current observation. A zero return is
+        valid.
 
     obs_count : ndarray of int of shape (n_assets,)
-        Per-asset observation counts after processing this row. Positive counts identify
-        assets with history, including those still warming up.
+        Per-asset counts of valid returns through the current observation. Positive
+        counts identify assets with history, including those still warming up.
 
     decay : float
         Weight :math:`\lambda` applied to the previous state for pairs with valid
@@ -78,7 +79,7 @@ def _is_ew_state_psd(state: FloatArray, has_observations: BoolArray) -> bool:
 
     has_observations : ndarray of bool of shape (n_assets,)
         Boolean mask of assets with at least one valid return since their last reset,
-        including the current row.
+        including the current observation.
 
     Returns
     -------
