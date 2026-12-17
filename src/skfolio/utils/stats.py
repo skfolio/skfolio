@@ -288,24 +288,53 @@ def rand_weights(n: int, zeros: int = 0, seed: int | None = None) -> FloatArray:
     return k / k.sum()
 
 
-def is_cholesky_dec(x: FloatArray) -> bool:
-    """Returns True if Cholesky decomposition can be computed.
-    The matrix must be Hermitian (symmetric if real-valued) and positive-definite.
-    No checking is performed to verify whether the matrix is Hermitian or not.
+def is_cholesky_dec(x: FloatArray, *, overwrite_input: bool = False) -> bool:
+    """Return whether the matrix admits a Cholesky decomposition.
+
+    Cholesky factorization requires a positive definite matrix. Only the
+    lower triangle is read, so Hermitian symmetry is assumed and never
+    checked. No diagonal shift or tolerance is applied.
 
     Parameters
     ----------
-    x : ndarray of shape (n, m)
-       The matrix.
+    x : ndarray of shape (n, n)
+        Finite Hermitian matrix (symmetric for real inputs).
+
+    overwrite_input : bool, default=False
+        Allow the factorization to reuse the input buffer. Use this only
+        when the original matrix can be discarded, even if the check fails.
+        Writable, Fortran-contiguous float64 matrices can be factored in
+        place. Other inputs use the standard NumPy check.
 
     Returns
     -------
     value : bool
-        True if Cholesky decomposition can be applied to the matrix, False otherwise.
+        True if the factorization succeeds, False otherwise.
+
+    Notes
+    -----
+    Near singularity, roundoff can affect whether the factorization
+    succeeds. Use `is_positive_semidefinite` to allow zero eigenvalues
+    or specify an absolute tolerance.
     """
-    # Around 100 times faster than checking for positive eigenvalues with np.linalg.eigh
+    # Cholesky is usually faster than computing all eigenvalues and can stop at the
+    # first nonpositive pivot.
     try:
-        np.linalg.cholesky(x)
+        # A Fortran-order buffer lets LAPACK use the same lower-triangle algorithm as
+        # NumPy. Factoring the transpose with the upper-triangle algorithm can change
+        # the decision near singularity.
+        if (
+            overwrite_input
+            and isinstance(x, np.ndarray)
+            and x.ndim == 2
+            and x.shape[0] == x.shape[1]
+            and x.dtype == np.float64
+            and x.flags.f_contiguous
+            and x.flags.writeable
+        ):
+            sla.cho_factor(x, lower=True, overwrite_a=True, check_finite=False)
+        else:
+            np.linalg.cholesky(x)
         return True
     except np.linalg.LinAlgError:
         return False

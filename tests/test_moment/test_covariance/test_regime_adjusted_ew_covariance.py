@@ -1077,10 +1077,99 @@ class TestNaNDelisting:
 
 
 class TestNaNHolidays:
-    """Missing data for in-universe assets (covariance freezes, no NaN)."""
+    """Missing returns for assets that remain in the universe."""
 
-    def test_holiday_freeze_no_nan(self, X_synth):
-        """Holiday NaN freezes covariance, no NaN in output."""
+    @pytest.mark.parametrize("assume_centered", [True, False])
+    @pytest.mark.parametrize("corr_half_life", [None, 80])
+    def test_well_conditioned_partial_day(
+        self, X_synth, assume_centered, corr_half_life
+    ):
+        """A valid partial update leaves the missing assets' rows and columns intact.
+
+        Parameters
+        ----------
+        X_synth : ndarray of shape (200, 5)
+            Complete return history before the holiday.
+        assume_centered : bool
+            Whether the EWMA uses raw returns.
+        corr_half_life : int or None
+            Correlation half-life, or None to use the covariance half-life.
+        """
+        model = RegimeAdjustedEWCovariance(
+            assume_centered=assume_centered,
+            corr_half_life=corr_half_life,
+            nearest=False,
+        ).fit(X_synth)
+        attr = "_cov" if corr_half_life is None else "_corr_state"
+        before = getattr(model, attr).copy()
+        row = np.array([0.01, np.nan, 0.02, np.nan, 0.0])
+        missing = np.isnan(row)
+
+        model.partial_fit(row[None])
+
+        state = getattr(model, attr)
+        assert np.linalg.cond(state) < 10
+        assert not np.array_equal(state, before)
+        np.testing.assert_array_equal(state[missing], before[missing])
+        np.testing.assert_array_equal(state[:, missing], before[:, missing])
+
+    @pytest.mark.parametrize("corr_half_life", [None, 2])
+    @pytest.mark.parametrize("hac_lags", [None, 1])
+    def test_partial_day_state_repair(self, corr_half_life, hac_lags):
+        """Only the non-HAC recursion discounts an inconsistent cross term."""
+        model = RegimeAdjustedEWCovariance(
+            half_life=1, corr_half_life=corr_half_life, hac_lags=hac_lags, nearest=False
+        ).fit(np.array([[0.01, 0.01, 0.01]]))
+        attr = "_cov" if corr_half_life is None else "_corr_state"
+        before = getattr(model, attr).copy()
+        model.partial_fit(
+            np.array([[0.0, np.nan, np.nan]]),
+            active_mask=np.array([[True, True, False]]),
+        )
+        state = getattr(model, attr)
+        decay = 2 ** (-1 / (corr_half_life or 1))
+        factor = np.sqrt(decay) if hac_lags is None else 1.0
+        assert state[0, 1] == pytest.approx(factor * before[0, 1])
+        assert state[1, 1] == before[1, 1]
+        np.testing.assert_array_equal(state, state.T)
+        np.testing.assert_array_equal(state[2], 0.0)
+        if hac_lags is None:
+            _assert_symmetric_psd(state)
+        if corr_half_life is not None:
+            assert model._pair_obs_count[0, 1] == 1
+
+    @pytest.mark.parametrize("corr_half_life", [None, 2])
+    def test_mahalanobis_update_on_reopening(self, corr_half_life):
+        """The next Mahalanobis update uses the repaired internal state.
+
+        Parameters
+        ----------
+        corr_half_life : int or None
+            Correlation half-life, or None to use the covariance half-life.
+        """
+        # With three assets, the unrepaired matrix is indefinite even though all
+        # pairwise correlations lie within [-1, 1]. Clipping cannot hide the failure.
+        X = np.array(
+            [
+                [0.01, 0.01, 0.01],
+                [0.02, -0.01, 0.01],
+                [0.00, 0.01, 0.02],
+                [0.00, 0.00, np.nan],
+            ]
+        )
+        model = RegimeAdjustedEWCovariance(
+            half_life=1,
+            corr_half_life=corr_half_life,
+            regime_target=RegimeAdjustmentTarget.MAHALANOBIS,
+        ).fit(X)
+        covariance = model._get_bias_corrected_cov_for_regime(np.arange(3))
+        count = model._n_regime_observations
+        model.partial_fit(np.array([[0.01, 0.02, 0.01]]))
+        assert model._n_regime_observations == count + 1
+        np.linalg.cholesky(covariance)
+
+    def test_holiday_no_nan(self, X_synth):
+        """A holiday leaves active assets in the output."""
         X = X_synth.copy()
         X[80:90, 1] = np.nan
 

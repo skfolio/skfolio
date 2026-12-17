@@ -18,6 +18,7 @@ import sklearn.utils as sku
 import sklearn.utils.validation as skv
 
 from skfolio.moments.covariance._base import BaseCovariance
+from skfolio.moments.covariance._utils import _repair_partial_ew_update
 from skfolio.typing import ArrayLike, BoolArray, FloatArray, IntArray
 from skfolio.utils.stats import (
     corr_to_cov,
@@ -156,23 +157,28 @@ class RegimeAdjustedEWCovariance(BaseCovariance):
     delistings, and holidays using EWMA updates together with `active_mask`. An asset
     with `active_mask=True` is treated as active at time :math:`t`. If its return is
     finite, the EWMA is updated normally. If its return is NaN, the observation is
-    treated as a holiday and covariance entries involving this asset are kept unchanged.
+    treated as a holiday.
     An asset with `active_mask=False` is treated as inactive, for example during
     pre-listing or post-delisting periods, and covariance entries involving this asset
     are set to NaN.
 
     * **Active with valid return**: Normal EWMA update.
-    * **Active with NaN return (holiday)**: Freeze; covariance entries involving this
-      asset are kept unchanged.
+    * **Active with NaN return (holiday)**: The asset's EWMA variance is frozen.
+      Its raw covariance or correlation entries stay frozen unless the updated
+      matrix is no longer positive semidefinite. In that case, only entries
+      linking this asset to active assets with valid returns are scaled by
+      the square root of the corresponding decay factor to restore positive
+      semidefiniteness. This correction applies only when `hac_lags=None`.
+      The regime multiplier applies to all assets, so this asset's reported
+      variance can still change.
     * **Inactive** (`active_mask=False`): Covariance entries involving this asset are
       set to NaN and its prior history (including lagged returns when `hac_lags` is set)
       is cleared.
 
-    When `active_mask` is not provided, trailing NaN returns are ambiguous: they could
-    correspond either to holidays, in which case covariance is frozen, or to inactive
-    periods, in which case covariance is set to NaN. Encode pre-listing and inactive
-    periods as NaN with `active_mask=False`, as zero returns count as valid
-    observations.
+    Without `active_mask`, the estimator treats trailing NaN returns as holidays
+    because it cannot distinguish them from a delisting. Encode pre-listing and
+    inactive periods as NaN with `active_mask=False`, as zero returns count as
+    valid observations.
 
     The `min_observations` parameter controls a warm-up period: an asset's
     covariance entries remain NaN in the output until it has accumulated enough valid
@@ -576,10 +582,10 @@ class RegimeAdjustedEWCovariance(BaseCovariance):
         active_mask : array-like of shape (n_observations, n_assets), optional
             Boolean mask indicating whether each asset is structurally active at
             each observation. Use this to distinguish between holidays
-            (`active_mask=True` and NaN return: covariance is frozen) and
+            (`active_mask=True` and NaN return: EWMA variance is frozen) and
             inactive periods such as pre-listing or post-delisting
             (`active_mask=False`: covariance is set to NaN). If `None`
-            (default), all pairs are assumed active.
+            (default), all assets are assumed active.
 
         estimation_mask : array-like of shape (n_observations, n_assets), optional
             Boolean mask indicating which active assets should belong to the
@@ -635,9 +641,9 @@ class RegimeAdjustedEWCovariance(BaseCovariance):
         active_mask : array-like of shape (n_observations, n_assets), optional
             Boolean mask indicating whether each asset is structurally active at each
             observation. Use this to distinguish between holidays (`active_mask=True`
-            and NaN return: covariance is frozen) and inactive periods such as
+            and NaN return: EWMA variance is frozen) and inactive periods such as
             pre-listing or post-delisting (`active_mask=False`: covariance is set to
-            NaN). If `None` (default), all pairs are assumed active.
+            NaN). If `None` (default), all assets are assumed active.
 
         estimation_mask : array-like of shape (n_observations, n_assets), optional
             Boolean mask indicating which active assets should belong to the
@@ -1052,6 +1058,10 @@ class RegimeAdjustedEWCovariance(BaseCovariance):
                 for past_ret in self._return_buffer:
                     past_ret[newly_inactive] = np.nan
         self._is_active[:] = active_row
+
+        if self.hac_lags is None and not valid.all():
+            state = self._corr_state if self._separate_var_corr else self._cov
+            _repair_partial_ew_update(state, valid, self._obs_count, self._corr_decay)
 
     def _update_regime(
         self,
