@@ -110,6 +110,9 @@ def online_covariance_forecast_evaluation(
         If a 2D array of shape `(n_portfolios, n_assets)` is provided, each row defines
         a test portfolio and diagnostics are computed independently for each.
 
+        Each portfolio is rescaled to an absolute net exposure of one, or to a gross
+        exposure of one if it is dollar-neutral.
+
         For equal-weight calibration, pass `portfolio_weights=np.ones(n_assets) / n_assets`.
 
     purged_size : int, default=0

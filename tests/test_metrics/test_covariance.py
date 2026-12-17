@@ -457,6 +457,56 @@ class TestMultiPortfolioWeights:
         assert abs(loss - abs(ratio - 1.0)) < 1e-12
 
 
+class TestLongShortWeights:
+    """Portfolio weights with zero or negative net exposure."""
+
+    @pytest.mark.parametrize("scale", [1, -1, 3])
+    def test_hand_computed_dollar_neutral(self, scale):
+        est = _FakeCovEstimator(np.diag([1e-4, 4e-4]))
+        X = np.array([[0.01, -0.02], [-0.01, 0.02]])
+        w = scale * np.array([0.5, -0.5])
+        # Daily forecast variance: 0.25 * 1e-4 + 0.25 * 4e-4 = 1.25e-4.
+        # Portfolio returns: 0.015 and -0.015, with a sum of squares of 4.5e-4.
+        forecast_variance = 2 * 1.25e-4
+        realized_variance = 4.5e-4
+        ratio = portfolio_variance_calibration_ratio(est, X, portfolio_weights=w)
+        assert ratio == pytest.approx(realized_variance / forecast_variance)
+        qlike = portfolio_variance_qlike_loss(est, X, portfolio_weights=w)
+        assert qlike == pytest.approx(np.log(forecast_variance) + 1.8)
+
+    @pytest.mark.parametrize("scale", [1, -1, 3])
+    def test_hand_computed_net_exposure(self, scale):
+        """A portfolio with nonzero net exposure is rescaled to 130/30."""
+        est = _FakeCovEstimator(np.diag([1e-4, 4e-4]))
+        X = np.array([[0.01, -0.02], [-0.01, 0.02]])
+        w = scale * np.array([1.3, -0.3])
+        # Daily forecast variance: 1.69 * 1e-4 + 0.09 * 4e-4 = 2.05e-4.
+        # Portfolio returns: 0.019 and -0.019, with a sum of squares of 7.22e-4.
+        qlike = portfolio_variance_qlike_loss(est, X, portfolio_weights=w)
+        assert qlike == pytest.approx(np.log(4.1e-4) + 7.22 / 4.1)
+
+    def test_dollar_neutral_up_to_solver_error(self):
+        est = _FakeCovEstimator(np.diag([1e-4, 4e-4]))
+        X = np.array([[0.01, -0.02], [-0.01, 0.02]])
+        qlike = portfolio_variance_qlike_loss(
+            est, X, portfolio_weights=[0.5 + 1e-9, -0.5]
+        )
+        assert qlike == pytest.approx(np.log(2.5e-4) + 1.8)
+
+    def test_net_short_after_dropping_inactive_asset(self):
+        est = _FakeCovEstimator(np.diag([np.nan, 1e-4, 4e-4]))
+        X = np.array([[0.05, 0.01, -0.02]])
+        qlike = portfolio_variance_qlike_loss(
+            est, X, portfolio_weights=[0.8, 0.1, -0.3]
+        )
+        # The remaining weights are rescaled to 0.5 and -1.5.
+        forecast_variance = 0.5**2 * 1e-4 + 1.5**2 * 4e-4
+        realized_variance = (0.5 * 0.01 + 1.5 * 0.02) ** 2
+        assert qlike == pytest.approx(
+            np.log(forecast_variance) + realized_variance / forecast_variance
+        )
+
+
 class TestNaNHandling:
     """NaN robustness for calibration metrics."""
 
