@@ -1479,9 +1479,19 @@ def test_correlation_single_asset(sample_weight):
     np.testing.assert_allclose(result, [[1.0]])
 
 
-def test_correlation_with_zero_sample_weight_is_nan():
+def test_correlation_with_dominant_sample_weight():
+    returns = np.array([[0.0, 0.0], [0.01, 0.02], [0.01, -0.02]])
+    weights = np.array([1.0, 1e-18, 3e-18])
+
+    # The last two observations contribute opposite cross-products in a 1:3 ratio.
+    result = skm.correlation(returns, sample_weight=weights)
+    np.testing.assert_allclose(result, [[1.0, -0.5], [-0.5, 1.0]])
+
+
+@pytest.mark.parametrize("sample_weight", [np.zeros(3), np.array([0.0, 1.0, 0.0])])
+def test_correlation_with_too_few_positive_weights_is_nan(sample_weight):
     returns = np.array([[0.01, 0.02], [-0.01, 0.03], [0.02, -0.01]])
-    result = skm.correlation(returns, sample_weight=np.zeros(3))
+    result = skm.correlation(returns, sample_weight=sample_weight)
     assert result.shape == (2, 2)
     assert np.isnan(result).all()
 

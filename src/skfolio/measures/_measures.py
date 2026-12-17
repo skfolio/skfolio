@@ -1231,7 +1231,8 @@ def correlation(X: ArrayLike, sample_weight: FloatArray | None = None) -> FloatA
     Returns
     -------
     corr : ndarray of shape (n_assets, n_assets)
-       The correlation matrix.
+       The correlation matrix. If fewer than two observations have positive
+       weight, all entries are NaN.
     """
     X = np.asarray(X)
     n_observations, n_assets = X.shape
@@ -1239,10 +1240,12 @@ def correlation(X: ArrayLike, sample_weight: FloatArray | None = None) -> FloatA
         sample_weight = _validate_sample_weight(
             sample_weight, n_observations=n_observations
         )
-        if not sample_weight.any():
+        if np.count_nonzero(sample_weight) < 2:
             return np.full((n_assets, n_assets), np.nan)
         sample_weight = _normalize_sample_weight(sample_weight)
-    cov = np.atleast_2d(np.cov(X.T, aweights=sample_weight))
+    # The sample covariance correction cancels in the correlation. Its denominator
+    # can round to zero when one observation carries nearly all the weight.
+    cov = np.atleast_2d(np.cov(X.T, aweights=sample_weight, ddof=0))
     std = np.sqrt(np.diag(cov))
     return cov / np.outer(std, std)
 
