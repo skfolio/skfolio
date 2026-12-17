@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v1.17.10 (2026-12-17)
+
+### Bug Fixes
+
+- **moments**: Preserve EW covariance PSD on partial trading days
+  ([#607](https://github.com/skfolio/skfolio/pull/607),
+  [`077e7dd`](https://github.com/skfolio/skfolio/commit/077e7dd924d7cfef16e706bab3caf731cd939a40))
+
+
 ## v1.17.9 (2026-12-16)
 
 ### Bug Fixes
