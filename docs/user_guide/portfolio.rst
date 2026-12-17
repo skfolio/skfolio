@@ -240,6 +240,39 @@ It also provides methods for analyzing portfolio weights:
 The :ref:`graph tutorial <sphx_glr_auto_examples_clustering_plot_graph_distance.py>`
 illustrates :meth:`Portfolio.dependency_exposure` for analyzing shared dependencies.
 
+Discrete Allocation
+*******************
+
+Optimal weights rarely correspond to a whole number of shares. With a small capital,
+the difference between the target and the tradable portfolio can be material.
+:func:`discrete_allocation` converts weights into the closest affordable number of
+units:
+
+.. code-block:: python
+
+    import numpy as np
+    from skfolio.portfolio import discrete_allocation
+
+    weights = np.array([0.5, 0.3, 0.2])
+    prices = np.array([300.0, 110.0, 45.0])
+    capital = 1000
+
+    units = discrete_allocation(weights, prices, capital)
+    # array([2, 2, 4])
+
+    realized_weights = units * prices / capital
+    # array([0.6 , 0.22, 0.18])
+
+    cash = capital - units @ prices
+    # 0.0
+
+With a fitted optimizer, pass `model.weights_` and the latest asset prices in the same
+order. To measure the effect of rounding, compare `Portfolio(X, weights=model.weights_)`
+with `Portfolio(X, weights=realized_weights)`. Use `lot_size` for round lots or
+fractional shares. Long and short positions are rounded separately, so neither exposure
+exceeds its target.
+
+
 Observation Weights
 *******************
 
