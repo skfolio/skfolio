@@ -3,11 +3,13 @@ from __future__ import annotations
 import itertools
 import math
 import warnings
+from unittest.mock import patch
 
 import cvxpy as cp
 import numpy as np
 import pytest
 import scipy.cluster.hierarchy as sch
+import scipy.linalg as sla
 import scipy.spatial.distance as scd
 from numpy.testing import assert_allclose
 
@@ -513,6 +515,18 @@ def test_is_cholesky_dec_overwrite_input(order, off_diagonal, expected):
     assert is_cholesky_dec(x) is expected
     np.testing.assert_array_equal(x, original)
     assert is_cholesky_dec(x, overwrite_input=True) is expected
+
+
+def test_is_cholesky_dec_fortran_buffer():
+    """A compatible buffer is passed directly to SciPy with permission to overwrite."""
+    x = np.array([[4.0, 1.0], [1.0, 2.0]], order="F")
+    with patch.object(sla, "cho_factor", wraps=sla.cho_factor) as cho_factor:
+        assert is_cholesky_dec(x, overwrite_input=True)
+
+    cho_factor.assert_called_once()
+    assert cho_factor.call_args.args[0] is x
+    assert cho_factor.call_args.kwargs["lower"] is True
+    assert cho_factor.call_args.kwargs["overwrite_a"] is True
 
 
 def test_is_cholesky_dec_read_only():
