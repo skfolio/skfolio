@@ -1278,12 +1278,17 @@ class MeanRisk(ConvexOptimization):
             )
 
         # min_return constraint
+        bounded_return = self._cvx_bounded_return(
+            return_distribution=return_distribution,
+            w=w,
+            expected_return=expected_return,
+            costs_and_fees=costs_and_fees,
+        )
         for min_return in (frontier_returns, self.min_return):
             if min_return is not None:
                 parameter = cp.Parameter()
                 constraints += [
-                    _scaled(expected_return, scale)
-                    >= _scaled(parameter * factor, scale)
+                    _scaled(bounded_return, scale) >= _scaled(parameter * factor, scale)
                 ]
                 parameters_values.append((parameter, min_return))
 
@@ -1327,6 +1332,37 @@ class MeanRisk(ConvexOptimization):
             )
 
         return self
+
+    def _cvx_bounded_return(
+        self,
+        return_distribution: ReturnDistribution,
+        w: cp.Variable,
+        expected_return: cp.Expression,
+        costs_and_fees: cp.Expression,
+    ) -> cp.Expression:
+        """Return the expression bounded below by `min_return`.
+
+        Parameters
+        ----------
+        return_distribution : ReturnDistribution
+            Asset return distribution.
+
+        w : cvxpy Variable of shape (n_assets,)
+            Scaled asset weights.
+
+        expected_return : cvxpy Expression
+            Expected return used in the objective, net of costs, fees and the mu
+            uncertainty set.
+
+        costs_and_fees : cvxpy Expression
+            Transaction costs and management fees.
+
+        Returns
+        -------
+        expression : cvxpy Expression
+            Expected return expression in optimization units.
+        """
+        return expected_return
 
     def _set_scales(self) -> None:
         """Set numerical scales for the objective and constraints."""
