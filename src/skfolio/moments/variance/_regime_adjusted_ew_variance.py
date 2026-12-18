@@ -15,6 +15,7 @@ import numpy as np
 import scipy.special as scs
 import sklearn.utils.validation as skv
 
+from skfolio.moments._utils import _ewma_weight_sum, _update_hac_variance
 from skfolio.moments.covariance import RegimeAdjustmentMethod
 from skfolio.moments.variance._base import BaseVariance
 from skfolio.typing import ArrayLike, BoolArray, FloatArray
@@ -57,8 +58,8 @@ class RegimeAdjustedEWVariance(BaseVariance):
     set to NaN.
 
     * **Active with valid return**: Normal EWMA update.
-    * **Active with NaN return (holiday)**: Freeze; the previous variance is
-      kept.
+    * **Active with NaN return (holiday)**: The asset's EWMA variance stays frozen with
+      or without HAC. The regime multiplier can still change the reported variance.
     * **Inactive** (`active_mask=False`): Variance is set to NaN and the asset's
       prior history (including lagged returns when `hac_lags` is set) is cleared.
 
@@ -126,24 +127,22 @@ class RegimeAdjustedEWVariance(BaseVariance):
             preferred to avoid excessive turnover from estimation noise.
 
     hac_lags : int, optional
-        Number of lags for Newey-West HAC (Heteroskedasticity and Autocorrelation
-        Consistent) correction. If None (default), no HAC correction is applied.
+        Number of lags :math:`L` for the Newey-West HAC correction. Must be a positive
+        integer. If None (default), no correction is applied.
 
-        When enabled, the variance update uses HAC-adjusted squared returns instead
-        of simple squared returns, accounting for autocorrelation:
+        With complete data, the variance update replaces :math:`r_{i,t}^2` with
 
         .. math::
 
-            \text{hac\_var}_i = r_{i,t}^2 + 2 \sum_{j=1}^{L} w_j \cdot r_{i,t} \cdot r_{i,t-j}
+            r_{i,t}^2 + 2 \sum_{j=1}^L w_j r_{i,t} r_{i,t-j}
 
-        where :math:`w_j = 1 - j/(L+1)` is the Bartlett kernel weight.
+        where :math:`w_j = (1 - j/(L+1))\lambda^{j/2}` combines the Bartlett weight with
+        the EWMA decay factor :math:`\lambda` to keep the accumulated variance
+        nonnegative. Missing returns count toward the lag but leave the asset's EWMA
+        weights unchanged.
 
-        Typical values:
-            * Daily equity data: 3-5 lags (weak autocorrelation from microstructure)
-            * High-frequency data: 5-10 lags (stronger autocorrelation)
-            * Monthly data: 1-2 lags
-
-        Must be a positive integer if specified.
+        HAC adjusts the reported variance without affecting the STVU multiplier. More
+        lags can increase sampling noise.
 
     regime_method : RegimeAdjustmentMethod, default=RegimeAdjustmentMethod.FIRST_MOMENT
         Method used to transform the update statistic into the volatility multiplier :math:`\phi`:
@@ -324,12 +323,12 @@ class RegimeAdjustedEWVariance(BaseVariance):
             Not used, present for API consistency by convention.
 
         estimation_mask : array-like of shape (n_observations, n_assets), optional
-            Boolean mask indicating which active assets should belong to the
-            estimation universe for the cross-sectional STVU statistic on each day.
+            Boolean mask indicating which active assets contribute to the STVU statistic
+            at each observation.
 
             - If None (default), all active assets with finite returns are used.
             - If provided, only assets where the mask is True contribute to the
-              regime multiplier calculation on that day.
+              regime multiplier calculation at that observation.
 
             Per-asset EWMA variance updates still use all active assets with finite
             returns; this parameter only affects the cross-sectional regime adjustment
@@ -382,9 +381,8 @@ class RegimeAdjustedEWVariance(BaseVariance):
             Not used, present for API consistency by convention.
 
         estimation_mask : array-like of shape (n_observations, n_assets), optional
-            Boolean mask indicating which active assets belong to the estimation
-            universe for the cross-sectional STVU statistic on each day. See
-            `fit` for details.
+            Boolean mask indicating which active assets contribute to the STVU statistic
+            at each observation. See `fit` for details.
 
         active_mask : array-like of shape (n_observations, n_assets), optional
             Boolean mask indicating whether each asset is structurally active at
@@ -416,22 +414,12 @@ class RegimeAdjustedEWVariance(BaseVariance):
             active_row = active_mask[t] if active_mask is not None else None
             self._process_return_row(returns, est_mask, active_row)
 
-        # Bias correction
-        variance = self._var.copy()
-        correction = np.where(
-            self._obs_count > 0,
-            1.0 / np.maximum(1.0 - self._decay**self._obs_count, 1e-15),
-            1.0,
-        )
-        variance *= correction
+        raw_var = self._var if self.hac_lags is None else self._hac_var
+        correction = 1.0 / _ewma_weight_sum(self._decay, self._obs_count)
+        variance = raw_var * correction
 
-        # NaN-mask assets below min_observations threshold or inactive
-        not_ready = ~self._is_active | (self._obs_count < self._min_observations)
-        if np.any(not_ready):
-            variance[not_ready] = np.nan
-
-        if not self.assume_centered and np.any(~self._is_active):
-            self.location_[~self._is_active] = np.nan
+        # Inactive assets have zero observations, so the same mask covers them.
+        variance[self._obs_count < self._min_observations] = np.nan
 
         # Compute regime multiplier
         if self._n_regime_observations < self._regime_min_observations:
@@ -522,7 +510,6 @@ class RegimeAdjustedEWVariance(BaseVariance):
         n_assets = self.n_features_in_
         self._decay = half_life_to_decay_factor(self.half_life)
         self._var = np.zeros(n_assets)
-        self._is_active = np.ones(n_assets, dtype=bool)
         self._obs_count = np.zeros(n_assets, dtype=int)
         self._kappa = scs.digamma(0.5) + np.log(2.0)
         self._expected_abs_z = np.sqrt(2.0 / np.pi)
@@ -546,7 +533,8 @@ class RegimeAdjustedEWVariance(BaseVariance):
             self._regime_min_observations = self.regime_min_observations
 
         if self.hac_lags is not None:
-            self._return_buffer = deque(maxlen=self.hac_lags)
+            self._hac_var = np.zeros(n_assets)
+            self._return_buffer = deque(maxlen=int(self.hac_lags))
         else:
             self._return_buffer = None
 
@@ -556,7 +544,7 @@ class RegimeAdjustedEWVariance(BaseVariance):
         estimation_mask: BoolArray | None,
         active_row: BoolArray | None,
     ) -> None:
-        """Process a single row of returns.
+        """Process a single observation of asset returns.
 
         Parameters
         ----------
@@ -571,87 +559,92 @@ class RegimeAdjustedEWVariance(BaseVariance):
         """
         finite_mask = np.isfinite(returns)
         valid = finite_mask if active_row is None else (finite_mask & active_row)
-        prev_obs_count = self._obs_count.copy()
 
-        # Track active/inactive transitions
         if active_row is not None:
-            newly_inactive = self._is_active & ~active_row
+            newly_inactive = ~active_row & (self._obs_count > 0)
             if np.any(newly_inactive):
                 self._var[newly_inactive] = 0.0
                 self._obs_count[newly_inactive] = 0
                 if not self.assume_centered:
                     self.location_[newly_inactive] = np.nan
                 if self._return_buffer is not None:
-                    for past_ret in self._return_buffer:
-                        past_ret[newly_inactive] = np.nan
-            self._is_active[:] = active_row
-        else:
-            self._is_active[:] = True
+                    self._hac_var[newly_inactive] = 0.0
+                    for past_innovation in self._return_buffer:
+                        past_innovation[newly_inactive] = np.nan
 
         if not np.any(valid):
             if self._return_buffer is not None:
-                # Advance observation-based HAC lags while EWMA and STVU stay frozen.
+                # Missing observations count toward HAC lags even when all assets are
+                # missing and the EWMA estimates stay frozen.
                 self._return_buffer.append(np.full_like(returns, np.nan))
             return
 
-        # Compute demeaned returns (or raw if assume_centered).
-        # Deviation from LAGGED mean for correct one-step-ahead calibration.
         if self.assume_centered:
-            ret = returns
+            innovation = returns
         else:
+            # We use the previous EWMA mean to avoid biasing the variance downward.
             loc = np.where(np.isnan(self.location_), 0.0, self.location_)
-            ret = returns - loc
+            innovation = returns - loc
             self.location_[valid] = (
                 self._decay * loc[valid] + (1.0 - self._decay) * returns[valid]
             )
 
-        # STVU: compute z^2 using the pre-update bias-corrected variance.
-        # Only assets that were already ready before this observation
-        # contribute to the one-step-ahead regime signal.
-        ready = valid & (prev_obs_count >= self._min_observations)
-        z2 = np.full_like(returns, np.nan)
-        has_var = ready & (self._var > _NUMERICAL_THRESHOLD)
-        if np.any(has_var):
-            bc = 1.0 / np.maximum(1.0 - self._decay ** prev_obs_count[has_var], 1e-15)
-            var_corrected = self._var[has_var] * bc
-            z2[has_var] = ret[has_var] ** 2 / var_corrected
+        # STVU compares each return with the previous EWMA variance. Using the HAC
+        # variance here could offset the serial correlation adjustment.
+        self._update_regime(innovation, valid, estimation_mask)
 
-        # EWMA variance update
-        squared_returns = self._compute_hac_squared(ret, valid)
         valid_idx = np.flatnonzero(valid)
         self._var[valid_idx] = (
             self._decay * self._var[valid_idx]
-            + (1.0 - self._decay) * squared_returns[valid_idx]
+            + (1.0 - self._decay) * innovation[valid_idx] ** 2
         )
         self._obs_count[valid] += 1
 
         if self._return_buffer is not None:
-            buffered_ret = ret.copy()
-            buffered_ret[~valid] = np.nan
-            self._return_buffer.append(buffered_ret)
+            _update_hac_variance(
+                self._hac_var, self._return_buffer, innovation, valid, self._decay
+            )
 
-        # STVU update on regime-eligible assets
-        regime_mask = ready.copy()
+    def _update_regime(
+        self,
+        innovation: FloatArray,
+        valid: BoolArray,
+        estimation_mask: BoolArray | None,
+    ) -> None:
+        """Update the STVU regime state using the previous bias-corrected EWMA variance.
+
+        Parameters
+        ----------
+        innovation : ndarray of shape (n_assets,)
+            Raw returns or deviations from the lagged EWMA mean.
+
+        valid : ndarray of bool of shape (n_assets,)
+            Active assets with valid returns at the current observation.
+
+        estimation_mask : ndarray of bool of shape (n_assets,) or None
+            Boolean mask restricting which assets contribute to STVU.
+        """
+        regime_mask = valid & (self._obs_count >= self._min_observations)
         if estimation_mask is not None:
             regime_mask &= estimation_mask
 
-        if not np.any(regime_mask):
+        var = self._var[regime_mask]
+        has_var = var > _NUMERICAL_THRESHOLD
+        if not np.any(has_var):
             return
 
-        z2_valid = z2[regime_mask]
-        if not np.any(np.isfinite(z2_valid)):
-            return
+        # Masking negligible variances in place preserves the summation order.
+        var[~has_var] = np.nan
+        var *= 1.0 / _ewma_weight_sum(self._decay, self._obs_count[regime_mask])
+        z2 = innovation[regime_mask] ** 2 / var
 
         match self.regime_method:
             case RegimeAdjustmentMethod.RMS:
-                transformed = np.nanmean(z2_valid)
+                transformed = np.nanmean(z2)
             case RegimeAdjustmentMethod.FIRST_MOMENT:
-                transformed = (
-                    np.nanmean(np.sqrt(np.maximum(z2_valid, 0.0)))
-                    / self._expected_abs_z
-                )
+                transformed = np.nanmean(np.sqrt(z2)) / self._expected_abs_z
             case RegimeAdjustmentMethod.LOG:
-                log_z2 = np.log(np.maximum(z2_valid, _NUMERICAL_THRESHOLD))
+                log_z2 = np.log(np.maximum(z2, _NUMERICAL_THRESHOLD))
                 transformed = np.nanmean(log_z2) - self._kappa
 
         if self._n_regime_observations == 0:
@@ -663,44 +656,8 @@ class RegimeAdjustedEWVariance(BaseVariance):
             )
         self._n_regime_observations += 1
 
-    def _compute_hac_squared(
-        self,
-        ret: FloatArray,
-        finite_mask: BoolArray,
-    ) -> FloatArray:
-        """Compute HAC-adjusted squared returns using Newey-West (Bartlett kernel).
-
-        Parameters
-        ----------
-        ret : ndarray of shape (n_assets,)
-            Current (possibly demeaned) return vector (may contain NaNs).
-
-        finite_mask : ndarray of shape (n_assets,)
-            Boolean mask indicating which returns are finite.
-
-        Returns
-        -------
-        ndarray of shape (n_assets,)
-            HAC-adjusted squared returns. If hac_lags is None, returns simple
-            squared returns. Assets with NaN in current returns remain NaN.
-        """
-        squared = ret**2
-
-        if self._return_buffer is None or len(self._return_buffer) == 0:
-            return squared
-
-        # Add lagged cross-products with Bartlett kernel weights
-        # Treat NaN in past returns as 0 (no contribution from missing lagged values)
-        for j, past_ret in enumerate(reversed(self._return_buffer), start=1):
-            w_j = 1.0 - j / (self.hac_lags + 1)  # ty: ignore[unsupported-operator]
-            past_ret_clean = np.nan_to_num(past_ret, nan=0.0)
-            squared += 2.0 * w_j * ret * past_ret_clean
-
-        # Clip to non-negative for finite values (HAC terms can cause negative values)
-        result = np.where(finite_mask, np.maximum(squared, 0.0), squared)
-        return result
-
     def _reset(self) -> None:
-        """Reset fitted state."""
-        if hasattr(self, _FITTED_ATTR):
-            delattr(self, _FITTED_ATTR)
+        """Clear the fitted marker and optional state a refit may leave unused."""
+        for attr in (_FITTED_ATTR, "_hac_var"):
+            if hasattr(self, attr):
+                delattr(self, attr)
