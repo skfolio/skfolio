@@ -31,6 +31,7 @@ from skfolio.moments import (
     GraphicalLassoCV,
     ImpliedCovariance,
     LedoitWolf,
+    NonlinearShrinkageCovariance,
     ShrunkCovariance,
 )
 from skfolio.moments.covariance import _denoise_covariance
@@ -253,6 +254,7 @@ class TestBaseCovarianceMethods:
             OAS,
             ShrunkCovariance,
             GeodesicShrinkageCovariance,
+            NonlinearShrinkageCovariance,
         ],
     )
     def test_mahalanobis_across_estimators(self, X, estimator_class):
@@ -347,6 +349,7 @@ class TestBaseCovarianceMethods:
             OAS,
             ShrunkCovariance,
             GeodesicShrinkageCovariance,
+            NonlinearShrinkageCovariance,
         ],
     )
     def test_score_across_estimators(self, X, estimator_class):
@@ -2959,6 +2962,160 @@ class TestGeodesicShrinkageCovariance:
             assert not np.allclose(np.diag(model.covariance_), np.diag(start))
         if shrinkage == 1.0:
             np.testing.assert_array_equal(model.covariance_, np.diag(np.diag(start)))
+
+
+def _reference_qis(Y: np.ndarray, k: int | None = None) -> np.ndarray:
+    """Transcription of `QIS` from the authors' code (pald22/covShrinkage).
+
+    Copyright (c) 2021, Olivier Ledoit and Michael Wolf, BSD 2-clause license.
+    It follows the original line by line, with pandas kept where the original
+    relies on it, so that the estimator is checked against an independent
+    implementation.
+    """
+    Y = pd.DataFrame(Y)
+    N, p = Y.shape
+    if k is None:
+        Y = Y.sub(Y.mean(axis=0), axis=1)
+        k = 1
+    n = N - k
+    c = p / n
+    sample = pd.DataFrame(np.matmul(Y.T.to_numpy(), Y.to_numpy())) / n
+    sample = (sample + sample.T) / 2
+    lambda1, u = np.linalg.eigh(sample)
+    lambda1 = lambda1.real.clip(min=0)
+    dfu = pd.DataFrame(u.real, columns=lambda1)
+    dfu = dfu.sort_index(axis=1)
+    lambda1 = dfu.columns.to_numpy()
+    h = (min(c**2, 1 / c**2) ** 0.35) / p**0.35
+    invlambda = 1 / lambda1[max(1, p - n + 1) - 1 : p]
+    dfl = pd.DataFrame({"lambda": invlambda})
+    Lj = pd.DataFrame(dfl[np.repeat(dfl.columns.values, min(p, n))].to_numpy())
+    Lj_i = Lj.subtract(Lj.T)
+    theta = (
+        Lj.multiply(Lj_i)
+        .div(Lj_i.multiply(Lj_i).add(Lj.multiply(Lj) * h**2))
+        .mean(axis=0)
+        .to_numpy()
+    )
+    Htheta = (
+        Lj.multiply(Lj * h)
+        .div(Lj_i.multiply(Lj_i).add(Lj.multiply(Lj) * h**2))
+        .mean(axis=0)
+        .to_numpy()
+    )
+    Atheta2 = theta**2 + Htheta**2
+    if p <= n:
+        delta = 1 / (
+            (1 - c) ** 2 * invlambda
+            + 2 * c * (1 - c) * invlambda * theta
+            + c**2 * invlambda * Atheta2
+        )
+    else:
+        delta0 = 1 / ((c - 1) * np.mean(invlambda))
+        delta = np.concatenate(
+            (np.repeat(delta0, p - n), 1 / (invlambda * Atheta2)), axis=None
+        )
+    deltaQIS = delta * (sum(lambda1) / sum(delta))
+    temp1 = dfu.to_numpy()
+    return np.matmul(np.matmul(temp1, np.diag(deltaQIS)), temp1.T.conjugate())
+
+
+class TestNonlinearShrinkageCovariance:
+    def test_fit(self, X):
+        model = NonlinearShrinkageCovariance()
+        model.fit(X)
+        assert model.covariance_.shape == (20, 20)
+        assert np.all(np.linalg.eigvalsh(model.covariance_) > 0)
+        np.testing.assert_allclose(model.location_, X.mean(axis=0).to_numpy())
+        np.testing.assert_array_equal(model.feature_names_in_, X.columns)
+
+    @pytest.mark.parametrize(
+        "n_observations,n_assets",
+        [(500, 50), (200, 100), (101, 100), (100, 100), (60, 100), (20, 100)],
+    )
+    @pytest.mark.parametrize("assume_centered", [False, True])
+    def test_matches_reference_implementation(
+        self, n_observations, n_assets, assume_centered
+    ):
+        rng = np.random.default_rng(n_observations * n_assets)
+        scales = np.geomspace(0.5, 2.0, n_assets)
+        X = rng.standard_normal((n_observations, n_assets)) * scales * 0.01 + 0.001
+        model = NonlinearShrinkageCovariance(
+            assume_centered=assume_centered, nearest=False
+        ).fit(X)
+        expected = _reference_qis(X, k=0 if assume_centered else None)
+        np.testing.assert_allclose(model.covariance_, expected, rtol=1e-9, atol=1e-16)
+
+    def test_matches_reference_implementation_on_returns(self, X):
+        model = NonlinearShrinkageCovariance(nearest=False).fit(X)
+        np.testing.assert_allclose(
+            model.covariance_, _reference_qis(X.to_numpy()), rtol=1e-9, atol=1e-16
+        )
+
+    @pytest.mark.parametrize("n_observations,n_assets", [(200, 30), (40, 80)])
+    def test_preserves_trace_and_eigenvectors(self, n_observations, n_assets):
+        X = np.random.default_rng(3).standard_normal((n_observations, n_assets))
+        sample = np.cov(X, rowvar=False)
+        covariance = NonlinearShrinkageCovariance(nearest=False).fit(X).covariance_
+        assert np.trace(covariance) == pytest.approx(np.trace(sample))
+        # Same eigenvectors means the two matrices commute.
+        np.testing.assert_allclose(covariance @ sample, sample @ covariance, atol=1e-12)
+
+    def test_more_assets_than_observations_is_positive_definite(self):
+        X = np.random.default_rng(4).standard_normal((30, 80)) * 0.01
+        model = NonlinearShrinkageCovariance(nearest=False).fit(X)
+        assert np.linalg.eigvalsh(model.covariance_)[0] > 0
+        np.linalg.cholesky(model.covariance_)
+
+    def test_shrinks_eigenvalue_dispersion(self):
+        X = np.random.default_rng(5).standard_normal((120, 60))
+        sample = np.linalg.eigvalsh(np.cov(X, rowvar=False))
+        shrunk = np.linalg.eigvalsh(NonlinearShrinkageCovariance().fit(X).covariance_)
+        assert shrunk[0] > sample[0]
+        assert shrunk[-1] < sample[-1]
+
+    def test_single_asset_returns_sample_variance(self):
+        X = np.random.default_rng(6).standard_normal((50, 1))
+        model = NonlinearShrinkageCovariance().fit(X)
+        np.testing.assert_allclose(model.covariance_, [[np.var(X, ddof=1)]])
+
+    def test_assume_centered(self):
+        X = np.random.default_rng(7).standard_normal((100, 5)) + 3.0
+        model = NonlinearShrinkageCovariance(assume_centered=True, nearest=False)
+        model.fit(X)
+        np.testing.assert_array_equal(model.location_, np.zeros(5))
+        np.testing.assert_allclose(model.covariance_, _reference_qis(X, k=0))
+
+    def test_window_size(self):
+        X = np.random.default_rng(8).standard_normal((200, 10))
+        model = NonlinearShrinkageCovariance(window_size=80).fit(X)
+        expected = NonlinearShrinkageCovariance().fit(X[-80:])
+        np.testing.assert_allclose(model.covariance_, expected.covariance_)
+        np.testing.assert_allclose(model.location_, expected.location_)
+
+    def test_output_is_symmetric(self):
+        X = np.random.default_rng(9).standard_normal((70, 40))
+        covariance = NonlinearShrinkageCovariance(nearest=False).fit(X).covariance_
+        np.testing.assert_array_equal(covariance, covariance.T)
+
+    def test_too_few_observations_raises(self):
+        X = np.random.default_rng(10).standard_normal((1, 3))
+        with pytest.raises(ValueError, match="at least two observations"):
+            NonlinearShrinkageCovariance().fit(X)
+        model = NonlinearShrinkageCovariance(assume_centered=True).fit(X)
+        assert model.covariance_.shape == (3, 3)
+
+    def test_collinear_assets_raise(self):
+        X = np.random.default_rng(11).standard_normal((100, 3))
+        X = np.column_stack([X, X[:, 0]])
+        with pytest.raises(ValueError, match="collinear"):
+            NonlinearShrinkageCovariance().fit(X)
+
+    def test_constant_asset_raises(self):
+        X = np.random.default_rng(12).standard_normal((100, 3))
+        X[:, 1] = 0.01
+        with pytest.raises(ValueError, match="collinear"):
+            NonlinearShrinkageCovariance().fit(X)
 
 
 class TestBaseCovarianceEdgeCases:

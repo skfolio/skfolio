@@ -722,6 +722,7 @@ Classes
     moments.OAS
     moments.ShrunkCovariance
     moments.GeodesicShrinkageCovariance
+    moments.NonlinearShrinkageCovariance
     moments.GraphicalLassoCV
     moments.ImpliedCovariance
     moments.RegimeAdjustedEWCovariance
