@@ -2,6 +2,21 @@
 
 <!-- version list -->
 
+## v1.17.11 (2026-12-18)
+
+### Bug Fixes
+
+- **moments**: Preserve positive semidefiniteness and eliminate variance clipping bias in EW HAC
+  estimators ([#608](https://github.com/skfolio/skfolio/pull/608),
+  [`6b2433a`](https://github.com/skfolio/skfolio/commit/6b2433ab34d0a30f7e99bc413fcce1bcfb15ef54))
+
+### Build System
+
+- **deps-dev**: Bump ty from 1.3.0 to 1.4.0 in the runtime group
+  ([#609](https://github.com/skfolio/skfolio/pull/609),
+  [`3519988`](https://github.com/skfolio/skfolio/commit/351998878ed2fd0267e9bcf97b88cdb63f4d89f9))
+
+
 ## v1.17.10 (2026-12-17)
 
 ### Bug Fixes
