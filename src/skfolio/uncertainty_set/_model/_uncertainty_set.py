@@ -7,12 +7,42 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import auto
 
 import numpy as np
 
 from skfolio.typing import FloatArray
+from skfolio.utils.tools import AutoEnum
 
-__all__ = ["CompactCovarianceUncertaintySet", "UncertaintySet"]
+__all__ = ["CompactCovarianceUncertaintySet", "UncertaintySet", "UncertaintySetShape"]
+
+
+class UncertaintySetShape(AutoEnum):
+    r"""Canonical norm-ball shape of an uncertainty set.
+
+    Attributes
+    ----------
+    ELLIPSOIDAL : str
+        Ellipsoidal uncertainty set (:math:`L_2` norm ball, dual norm :math:`L_2`).
+    BOX : str
+        Box uncertainty set (:math:`L_\infty` norm ball, dual norm :math:`L_1`).
+    DIAMOND : str
+        Diamond / cross-polytope uncertainty set (:math:`L_1` norm ball, dual norm
+        :math:`L_\infty`).
+    """
+
+    ELLIPSOIDAL = auto()
+    BOX = auto()
+    DIAMOND = auto()
+
+    @property
+    def norm(self) -> float:
+        """Norm :math:`p` defining the canonical uncertainty ball."""
+        if self is UncertaintySetShape.ELLIPSOIDAL:
+            return 2.0
+        if self is UncertaintySetShape.BOX:
+            return float(np.inf)
+        return 1.0
 
 
 # frozen=True with eq=False will lead to an id-based hashing which is needed for

@@ -23,8 +23,9 @@ from skfolio.typing import ArrayLike
 from skfolio.uncertainty_set._base import (
     BaseCovarianceUncertaintySet,
     BaseMuUncertaintySet,
+    _compute_mu_uncertainty_radius_and_norm,
 )
-from skfolio.uncertainty_set._model import UncertaintySet
+from skfolio.uncertainty_set._model import UncertaintySet, UncertaintySetShape
 from skfolio.utils.bootstrap import _stationary_bootstrap_indices
 from skfolio.utils.tools import check_estimator
 
@@ -80,6 +81,20 @@ class BootstrapMuUncertaintySet(BaseMuUncertaintySet):
     seed : int, optional
         Random seed used to initialize the pseudo-random number generator.
 
+    shape : UncertaintySetShape, default=UncertaintySetShape.ELLIPSOIDAL
+        Canonical shape of the uncertainty ball:
+
+        * `UncertaintySetShape.ELLIPSOIDAL`: :math:`L_2` ball
+          (:math:`\kappa = \sqrt{\chi^2_{n_{\text{assets}}}(\beta)}`, dual norm 2).
+        * `UncertaintySetShape.BOX`: :math:`L_\infty` ball calibrated with the joint
+          Šidák quantile
+          (:math:`\kappa = \Phi^{-1}((1 + \beta^{1 / n_{\text{assets}}}) / 2)`,
+          dual norm 1) [1]_.
+        * `UncertaintySetShape.DIAMOND`: :math:`L_1` ball calibrated to the
+          distribution of :math:`\sum_i |Z_i|` (exact half-normal quantile for one
+          asset and moment-matched Gamma approximation for multiple assets, dual norm
+          :math:`\infty`) [5]_.
+
     Attributes
     ----------
     uncertainty_set_ : UncertaintySet
@@ -103,6 +118,10 @@ class BootstrapMuUncertaintySet(BaseMuUncertaintySet):
     .. [4] "Correction to Automatic Block-Length Selection for the Dependent
         Bootstrap",
         Patton, Politis & White (2009).
+
+    .. [5] "Solving High-Order Portfolios via Successive Convex Approximation
+        Algorithms", IEEE Transactions on Signal Processing,
+        Zhou & Palomar (2020).
     """
 
     def __init__(
@@ -113,6 +132,7 @@ class BootstrapMuUncertaintySet(BaseMuUncertaintySet):
         n_bootstrap_samples: int = 1000,
         block_size: float | None = None,
         seed: int | None = None,
+        shape: UncertaintySetShape = UncertaintySetShape.ELLIPSOIDAL,
     ) -> None:
         super().__init__(prior_estimator=prior_estimator)
         self.confidence_level = confidence_level
@@ -120,6 +140,7 @@ class BootstrapMuUncertaintySet(BaseMuUncertaintySet):
         self.n_bootstrap_samples = n_bootstrap_samples
         self.block_size = block_size
         self.seed = seed
+        self.shape = shape
 
     def fit(
         self, X: ArrayLike, y: ArrayLike | None = None, **fit_params: Any
@@ -159,7 +180,11 @@ class BootstrapMuUncertaintySet(BaseMuUncertaintySet):
         mu = self.prior_estimator_.return_distribution_.mu
         returns = self.prior_estimator_.return_distribution_.returns
         n_assets = returns.shape[1]
-        radius = np.sqrt(st.chi2.ppf(q=self.confidence_level, df=n_assets))
+        radius, norm = _compute_mu_uncertainty_radius_and_norm(
+            shape=self.shape,
+            confidence_level=self.confidence_level,
+            n_assets=n_assets,
+        )
         indices = _stationary_bootstrap_indices(
             returns=returns,
             block_size=self.block_size,
@@ -175,7 +200,9 @@ class BootstrapMuUncertaintySet(BaseMuUncertaintySet):
         else:
             geometry = sla.sqrtm(np.cov(deviations, rowvar=False)).real
 
-        self.uncertainty_set_ = UncertaintySet(radius=radius, geometry=geometry, norm=2)
+        self.uncertainty_set_ = UncertaintySet(
+            radius=radius, geometry=geometry, norm=norm
+        )
         return self
 
 
