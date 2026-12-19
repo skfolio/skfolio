@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 from skfolio.optimization.convex import MeanRisk, ObjectiveFunction
+from skfolio.optimization.online import ExponentiatedGradient, regret
 from skfolio.optimization.online._regret import (
     _log_wealth_expr,
     _solve_best_constant_weights,
@@ -66,3 +67,65 @@ def test_best_constant_matches_independent_log_wealth_program():
 def test_best_constant_preserves_invalid_return_rejection(relatives):
     with pytest.raises(ValueError):
         _solve_best_constant_weights(np.array(relatives))
+
+
+@pytest.mark.parametrize(
+    "returns,optimal_returns",
+    [
+        pytest.param(
+            [[0.10, 0.0], [0.20, 0.0], [0.05, 0.0]],
+            [0.10, 0.20, 0.05],
+            id="zero-return-cash-asset",
+        ),
+        pytest.param(
+            [[0.01, 0.02], [-0.01, 0.02], [0.0, 0.02]],
+            [0.02, 0.02, 0.02],
+            id="constant-best-asset",
+        ),
+        pytest.param(
+            [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0]],
+            [0.0, 0.0, 0.0],
+            id="all-zero-returns",
+        ),
+        pytest.param([[0.10, 0.20]], [0.20], id="single-observation"),
+        pytest.param(
+            [[0.10, -0.05], [0.20, -0.01], [0.05, 0.01]],
+            [0.10, 0.20, 0.05],
+            id="varying-dominant-asset-control",
+        ),
+        pytest.param(
+            [[0.20, -0.10], [-0.10, 0.20]],
+            [0.05, 0.05],
+            id="symmetric-interior-optimum-control",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "options",
+    [
+        pytest.param({}, id="static"),
+        pytest.param(
+            {
+                "regret_type": "dynamic_universal",
+                "dynamic_config": {"path_length": 0},
+            },
+            id="zero-path-dynamic",
+        ),
+    ],
+)
+def test_static_and_zero_path_regret_match_known_optimum(
+    returns, optimal_returns, options
+):
+    returns = np.asarray(returns)
+    # These optima are analytic: the dominant asset, any allocation when all
+    # returns are zero, or equal weights for the symmetric opposing returns.
+    # Both comparator modes must recover the same log-wealth trajectory.
+    online_returns = ExponentiatedGradient().fit_predict(returns).returns
+    expected = np.cumsum(np.log1p(optimal_returns) - np.log1p(online_returns))
+
+    actual = regret(ExponentiatedGradient(), returns, **options)
+
+    # Solver objectives converge more tightly than individual weights. Allow
+    # small differences in prefix wealth for the symmetric interior optimum.
+    np.testing.assert_allclose(actual, expected, atol=1e-5, rtol=0)
+    assert actual[-1] == pytest.approx(expected[-1], abs=1e-8)

@@ -5,6 +5,11 @@ import pandas as pd
 import pytest
 from numpy.testing import assert_allclose
 
+from skfolio.model_selection import online_predict
+from skfolio.optimization.online import (
+    ExponentiatedGradient,
+    PassiveAggressiveMeanReversion,
+)
 from skfolio.optimization.online._loser import FollowTheLoser
 from skfolio.optimization.online._winner import FollowTheWinner
 
@@ -42,3 +47,54 @@ def test_named_bounds_and_groups_are_aligned():
     ).fit(pd.DataFrame([[0.9, 0.1, 0.01]], columns=["a", "b", "c"]))
     assert estimator.weights_[0] <= 0.3 + 1e-7
     assert estimator.weights_[:2].sum() <= 0.6 + 1e-7
+
+
+@pytest.fixture(
+    params=[ExponentiatedGradient, PassiveAggressiveMeanReversion], ids=["eg", "pamr"]
+)
+def estimator_cls(request):
+    return request.param
+
+
+@pytest.fixture(params=["online_predict", "predict_online"])
+def evaluation_method(request):
+    return request.param
+
+
+@pytest.fixture
+def returns():
+    return np.array(
+        [[0.01, 0.02], [-0.02, 0.03], [0.03, -0.01], [0.01, 0.02], [-0.01, 0.03]]
+    )
+
+
+def _evaluate(estimator_cls, evaluation_method, returns):
+    # Keep both assets invested, including in the mean-reversion strategy.
+    model = estimator_cls(min_weights=0.1)
+    if evaluation_method == "online_predict":
+        return online_predict(model, returns, warmup_size=2, test_size=1)
+    model.fit(returns[:2])
+    return model.predict_online(returns[2:])
+
+
+def test_evaluation_accepts_valid_observations(
+    estimator_cls, evaluation_method, returns
+):
+    portfolio = _evaluate(estimator_cls, evaluation_method, returns)
+    assert portfolio.returns.shape == (3,)
+    assert np.isfinite(portfolio.returns).all()
+
+
+@pytest.mark.parametrize("position", [2, 3, 4], ids=["first", "middle", "last"])
+@pytest.mark.parametrize(
+    "invalid_return",
+    [np.nan, -1.0, -1.01],
+    ids=["missing", "bankrupt", "below-minus-one"],
+)
+def test_evaluation_rejects_invalid_observations_at_every_position(
+    estimator_cls, evaluation_method, returns, position, invalid_return
+):
+    """The last observation must be checked even when it is never learned."""
+    returns[position, 0] = invalid_return
+    with pytest.raises(ValueError):
+        _evaluate(estimator_cls, evaluation_method, returns)

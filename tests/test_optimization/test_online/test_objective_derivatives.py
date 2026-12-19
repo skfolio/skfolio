@@ -3,8 +3,18 @@
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose
+from tests.test_optimization.test_online.objective_utils import (
+    finite_difference_gradient,
+)
 
+from skfolio.measures import (
+    RiskMeasure,
+    cvar,
+    first_lower_partial_moment,
+    semi_variance,
+)
 from skfolio.optimization.online._autograd_objectives import (
+    MeasureObjective,
     _drawdowns_and_derivatives,
     _wealth_and_dwealth,
     create_mean_reversion_objective,
@@ -78,3 +88,57 @@ def test_reversion_objective_matches_scalar_loss_and_derivative(kind, epsilon):
 def test_unknown_reversion_objective_rejected():
     with pytest.raises(ValueError, match="Unknown mean-reversion objective"):
         create_mean_reversion_objective("unknown", epsilon=1.0)
+
+
+@pytest.mark.parametrize(
+    "measure,reference,constructor_options,measure_options",
+    [
+        pytest.param(
+            RiskMeasure.CVAR,
+            cvar,
+            {"cvar_beta": 0.5},
+            {"beta": 0.5},
+            id="cvar-confidence",
+        ),
+        pytest.param(
+            RiskMeasure.SEMI_VARIANCE,
+            semi_variance,
+            {"min_acceptable_return": 0.1},
+            {"min_acceptable_return": 0.1},
+            id="semi-variance-threshold",
+        ),
+        pytest.param(
+            RiskMeasure.FIRST_LOWER_PARTIAL_MOMENT,
+            first_lower_partial_moment,
+            {"min_acceptable_return": 0.1},
+            {"min_acceptable_return": 0.1},
+            id="lower-partial-moment-threshold",
+        ),
+    ],
+)
+@pytest.mark.parametrize("configure_at", ["constructor", "method-control"])
+@pytest.mark.parametrize("quantity", ["loss", "gradient"])
+def test_objective_configuration_matches_shared_measure(
+    measure, reference, constructor_options, measure_options, configure_at, quantity
+):
+    returns = np.array([[-0.1, -0.2], [-0.2, 0.1], [0.3, 0.01], [0.4, 0.02]])
+    weights = np.array([0.5, 0.5])
+    objective = MeasureObjective(
+        measure=measure,
+        use_autograd=False,
+        **(constructor_options if configure_at == "constructor" else {}),
+    )
+    # Call-time parameters are a passing control for the same measure kernels.
+    call_options = measure_options if configure_at == "method-control" else {}
+
+    def reference_loss(w):
+        return reference(returns @ w, **measure_options)
+
+    if quantity == "loss":
+        actual = objective.loss(weights, returns, **call_options)
+        expected = reference_loss(weights)
+    else:
+        actual = objective.grad(weights, returns, **call_options)
+        expected = finite_difference_gradient(reference_loss, weights)
+
+    np.testing.assert_allclose(actual, expected, atol=1e-9, rtol=0)
