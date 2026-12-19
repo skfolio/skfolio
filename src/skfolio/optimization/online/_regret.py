@@ -11,12 +11,15 @@ import cvxpy as cp
 import numpy as np
 import plotly.graph_objects as go
 from numpy.typing import ArrayLike
+from sklearn.utils.validation import validate_data
 
 from skfolio.exceptions import ConvexOptimizationError
+from skfolio.measures import RiskMeasure
 from skfolio.optimization._base import BaseOptimization
 from skfolio.optimization.convex import MeanRisk, ObjectiveFunction
 from skfolio.optimization.online._base import BaseOnlineOptimization
 from skfolio.optimization.online._utils import relatives_to_net
+from skfolio.prior import BasePrior, ReturnDistribution
 from skfolio.utils.tools import AutoEnum
 
 
@@ -161,6 +164,31 @@ def _log_wealth_expr(w: cp.Variable, estimator: MeanRisk) -> cp.Expression:
     return cp.sum(cp.log(1.0 + returns @ w))
 
 
+class _EmpiricalLogWealthPrior(BasePrior):
+    """Preserve empirical scenarios, including deterministic assets and histories.
+
+    The hindsight log-wealth objective needs observed returns, not a positive
+    definite covariance estimate. Keep the actual empirical moments without
+    regularization or asset filtering. A single observed scenario has zero
+    dispersion; its covariance is unused by this comparator.
+    """
+
+    def __init__(self) -> None:
+        pass
+
+    def fit(self, X: ArrayLike, y: None = None) -> "_EmpiricalLogWealthPrior":
+        """Store finite scenarios and their empirical moments without shrinkage."""
+        returns = validate_data(self, X, dtype=float, copy=True)
+        mu = returns.mean(axis=0)
+        centered = returns - mu
+        self.return_distribution_ = ReturnDistribution(
+            mu=mu,
+            covariance=centered.T @ centered / max(len(returns) - 1, 1),
+            returns=returns,
+        )
+        return self
+
+
 def _solve_best_constant_weights(
     relatives: np.ndarray,
     *,
@@ -179,6 +207,12 @@ def _solve_best_constant_weights(
     comparator = MeanRisk(
         objective_function=ObjectiveFunction.MAXIMIZE_RETURN,
         overwrite_expected_return=_log_wealth_expr,
+        prior_estimator=_EmpiricalLogWealthPrior(),
+        # MeanRisk also constructs a reporting risk. Use a scenario-based one
+        # with no limit or penalty, so singular covariance needs no Cholesky.
+        risk_measure=RiskMeasure.WORST_REALIZATION,
+        scale_objective=1.0,
+        scale_constraints=1.0,
         min_weights=0.0,
         max_weights=1.0,
         budget=1.0,

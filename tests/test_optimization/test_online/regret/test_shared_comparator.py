@@ -24,8 +24,16 @@ def test_regret_comparator_matches_direct_fit():
     np.testing.assert_allclose(actual, direct.weights_, atol=1e-7)
 
 
-def test_zero_path_forwards_options_and_solver_errors():
-    relatives = np.array([[1.01, 0.99], [0.99, 1.01]])
+@pytest.mark.parametrize(
+    "relatives",
+    [
+        pytest.param([[1.01, 0.99], [0.99, 1.01]], id="varying-returns"),
+        pytest.param([[1.0, 1.0], [1.0, 1.0]], id="all-zero-returns"),
+        pytest.param([[1.1, 1.2]], id="single-observation"),
+    ],
+)
+def test_zero_path_forwards_options_and_solver_errors(relatives):
+    relatives = np.asarray(relatives)
     with pytest.raises(ValueError, match=r"solver|Solver"):
         _universal_dynamic_weights(relatives, path_length=0, solver="NOT_A_SOLVER")
     with pytest.raises(TypeError, match=r"invalid|unrecognized"):
