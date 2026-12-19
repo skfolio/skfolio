@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 
 import numpy as np
@@ -13,6 +14,7 @@ import pandas as pd
 import scipy.optimize as sco
 import sklearn as sk
 import sklearn.utils.validation as skv
+from sklearn.exceptions import ConvergenceWarning
 
 import skfolio.typing as skt
 from skfolio._constants import _BENCHMARK_WEIGHTS, _MARKET_CAP
@@ -795,6 +797,17 @@ class ParametricPortfolioPolicy(BaseOptimization):
         if not np.isfinite(result.fun):
             raise ValueError(
                 f"The solver failed to find a feasible policy: {result.message}"
+            )
+        if not result.success:
+            warnings.warn(
+                f"The solver did not report convergence ({result.message}); the "
+                "coefficients may not be optimal. Inspect `solver_result_`, increase "
+                "`max_iter`, adjust `tol` or `solver_params`, or choose another "
+                "`solver`. With `long_only=True` or `transaction_costs > 0` the "
+                "objective has kinks, and gradient-based solvers can stop at a kink "
+                "with this flag set even when it is the optimum.",
+                ConvergenceWarning,
+                stacklevel=3,
             )
         result.benchmark_utility = benchmark_utility
         return np.asarray(result.x, dtype=float), result

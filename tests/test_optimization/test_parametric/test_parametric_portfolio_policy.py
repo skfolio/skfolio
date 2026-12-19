@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import pandas as pd
 import pytest
+from sklearn.exceptions import ConvergenceWarning
 
 from skfolio import Portfolio
 from skfolio.containers import AssetPanel
@@ -177,7 +180,8 @@ class TestFit:
     def test_higher_risk_aversion_shrinks_tilt(self):
         panel, X = _signal_panel()
         coefs = []
-        for gamma in (1.0, 5.0, 20.0):
+        # The signal is nearly noise-free, so below gamma = 3 the optimum is unbounded
+        for gamma in (3.0, 5.0, 20.0):
             model = ParametricPortfolioPolicy(
                 characteristics_exposures=_signal_exposure(), risk_aversion=gamma
             ).fit(X, characteristics=panel)
@@ -618,3 +622,20 @@ class TestSolver:
         )
         assert np.all(1.0 + path > 0)
         assert np.isfinite(model.utility_)
+
+    def test_unconverged_solver_warns(self):
+        panel, X = _signal_panel()
+        model = ParametricPortfolioPolicy(
+            characteristics_exposures=_signal_exposure(), max_iter=1
+        )
+        with pytest.warns(ConvergenceWarning, match="did not report convergence"):
+            model.fit(X, characteristics=panel)
+        assert not model.solver_result_.success
+
+    def test_converged_solver_does_not_warn(self):
+        panel, X = _signal_panel()
+        model = ParametricPortfolioPolicy(characteristics_exposures=_signal_exposure())
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", ConvergenceWarning)
+            model.fit(X, characteristics=panel)
+        assert model.solver_result_.success
