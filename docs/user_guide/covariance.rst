@@ -30,6 +30,7 @@ Available estimators are:
     * :class:`OAS`
     * :class:`ShrunkCovariance`
     * :class:`GeodesicShrinkageCovariance`
+    * :class:`NonlinearShrinkageCovariance`
     * :class:`GraphicalLassoCV`
     * :class:`ImpliedCovariance`
 
