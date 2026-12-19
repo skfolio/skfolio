@@ -724,3 +724,15 @@ def test_black_litterman_view_confidences_out_of_range(X, view_confidences):
         ValueError, match="all values of view_confidences must be between 0 and 1"
     ):
         model.fit(X)
+
+
+def test_black_litterman_group_view_is_average(X):
+    # A group view sets the equally weighted average of the group, not its sum.
+    groups = [["Equity"] * 3 + ["Other"] * (X.shape[1] - 3)]
+    model = BlackLitterman(
+        views=["Equity == 0.001"], groups=groups, view_confidences=[1.0]
+    ).fit(X)
+    np.testing.assert_allclose(model.picking_matrix_[0, :3], 1 / 3)
+    np.testing.assert_allclose(model.picking_matrix_[0, 3:], 0)
+    mu = model.return_distribution_.mu
+    np.testing.assert_allclose(mu[:3].mean(), 0.001, rtol=1e-6)
