@@ -15,6 +15,7 @@ import numpy as np
 import sklearn.utils.metadata_routing as skm
 import sklearn.utils.validation as skv
 
+import skfolio.typing as skt
 from skfolio.moments import EquilibriumMu
 from skfolio.prior._base import BasePrior
 from skfolio.prior._empirical import EmpiricalPrior
@@ -23,9 +24,14 @@ from skfolio.typing import ArrayLike, FloatArray, StrArray
 from skfolio.utils.equations import equations_to_matrix
 from skfolio.utils.tools import check_estimator, input_to_array
 
+# Zero confidence implies infinite view uncertainty: alpha = 1 / confidence - 1.
+# Approximating zero confidence with 1e-16 keeps the uncertainty finite
+# while giving the view negligible influence on the posterior.
+_ZERO_CONFIDENCE_EPSILON = 1e-16
+
 
 class BlackLitterman(BasePrior):
-    """Black & Litterman estimator.
+    r"""Black & Litterman estimator.
 
     The Black & Litterman model [1]_ takes a Bayesian approach by using a prior estimate
     of the expected asset returns and covariance matrix, which are updated using the
@@ -66,15 +72,17 @@ class BlackLitterman(BasePrior):
     prior_estimator : BasePrior, optional
         The assets' :ref:`prior estimator <prior>`. It is used to estimate
         the :class:`~skfolio.prior.ReturnDistribution` containing estimates of
-        expected asset returns, covariance matrix, returns and Cholesky decomposition.
+        expected asset returns, covariance matrix, returns, and optional sample
+        weights.
         The default (`None`) is to use `EmpiricalPrior(mu_estimator=EquilibriumMu())`.
 
     tau : float, default=0.05
-        Tau controls the degree of uncertainty given to the analyst views. A low value
-        means high uncertainty and will put less weight on the analyst views compared to
-        the prior returns. The default value is `0.05`.
-        Other common values used in the literature are `1.0` or the inverse of the
-        number of observations.
+        Scaling factor :math:`\tau > 0` for the uncertainty of the prior expected
+        returns (:math:`\tau \Sigma`). It scales the estimation uncertainty added to
+        the prior covariance matrix and leaves the posterior expected returns
+        unchanged. Use `view_confidences` to control view weights. The default value
+        is `0.05`. Other common values in the literature are `1.0` or
+        `1 / n_observations`.
 
     view_confidences : array-like of floats of shape (n_views,), optional
         Instead of using a diagonal uncertainty matrix (Omega) proportional to the prior
@@ -89,8 +97,12 @@ class BlackLitterman(BasePrior):
     ----------
     return_distribution_ : ReturnDistribution
         Fitted :class:`~skfolio.prior.ReturnDistribution` to be used by the optimization
-        estimators, containing the asset returns distribution and posterior Black &
-        Litterman moments estimation.
+        estimators. `mu` and `covariance` contain the posterior Black & Litterman
+        moments, while `returns` and `sample_weight` are forwarded unchanged from
+        `prior_estimator_`. Risk measures computed from `returns` (such as CVaR, EVaR,
+        or CDaR) therefore depend on the prior distribution rather than `views`. To
+        apply views to scenario-based risk measures, use
+        :class:`~skfolio.prior.EntropyPooling`.
 
     groups_ : ndarray of shape(n_groups, n_assets)
         Assets names and groups converted to an 2D array.
@@ -126,7 +138,7 @@ class BlackLitterman(BasePrior):
     groups_: StrArray
     views_: FloatArray
     picking_matrix_: FloatArray
-    prior_estimator_: BasePrior
+    prior_estimator_: skt.Estimator[BasePrior]
     n_features_in_: int
     feature_names_in_: StrArray
 
@@ -134,7 +146,7 @@ class BlackLitterman(BasePrior):
         self,
         views: ArrayLike,
         groups: dict[str, list[str]] | ArrayLike | None = None,
-        prior_estimator: BasePrior | None = None,
+        prior_estimator: skt.Estimator[BasePrior] | None = None,
         tau: float = 0.05,
         view_confidences: ArrayLike | None = None,
         risk_free_rate: float = 0,
@@ -195,9 +207,10 @@ class BlackLitterman(BasePrior):
         # fitting prior estimator
         self.prior_estimator_.fit(X, y, **routed_params.prior_estimator.fit)
 
-        prior_mu = self.prior_estimator_.return_distribution_.mu
-        prior_covariance = self.prior_estimator_.return_distribution_.covariance
-        prior_returns = self.prior_estimator_.return_distribution_.returns
+        prior_dist = self.prior_estimator_.return_distribution_
+        prior_mu = prior_dist.mu
+        prior_covariance = prior_dist.covariance
+        prior_returns = prior_dist.returns
 
         # we validate after all models have been fitted to keep features names
         # information.
@@ -249,12 +262,14 @@ class BlackLitterman(BasePrior):
             )
         else:
             # Idzorek's method using Jay Walters closed form solution
-            view_confidences = np.asarray(self.view_confidences)
+            view_confidences = np.asarray(self.view_confidences, dtype=float)
             if np.any(view_confidences < 0) or np.any(view_confidences > 1):
                 raise ValueError(
                     "all values of view_confidences must be between 0 and 1"
                 )
-            view_confidences[view_confidences == 0] = 1e-16
+            view_confidences = np.where(
+                view_confidences == 0, _ZERO_CONFIDENCE_EPSILON, view_confidences
+            )
             alphas = 1 / view_confidences - 1
             omega = np.diag(
                 np.diag(
@@ -277,6 +292,9 @@ class BlackLitterman(BasePrior):
             - _v @ np.linalg.solve(_a, _v.T)
         )
         self.return_distribution_ = ReturnDistribution(
-            mu=posterior_mu, covariance=posterior_covariance, returns=prior_returns
+            mu=posterior_mu,
+            covariance=posterior_covariance,
+            returns=prior_returns,
+            sample_weight=prior_dist.sample_weight,
         )
         return self

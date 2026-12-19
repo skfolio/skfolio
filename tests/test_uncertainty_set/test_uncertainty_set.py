@@ -57,6 +57,8 @@ def test_compact_covariance_uncertainty_set_converts_inputs():
     ("kwargs", "match"),
     [
         ({"radius": -1}, "radius.*non-negative"),
+        ({"radius": np.nan}, "radius.*finite"),
+        ({"radius": np.inf}, "radius.*finite"),
         ({"metric_sqrt": [[1, 2]]}, "metric_sqrt.*1D"),
         ({"metric_sqrt": [1, -1]}, "finite non-negative"),
         ({"metric_sqrt": [1, np.inf]}, "finite non-negative"),

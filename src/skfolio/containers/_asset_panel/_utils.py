@@ -22,6 +22,7 @@ from skfolio.containers._asset_panel._fields import (
     FieldCategorical,
     InactivePolicy,
 )
+from skfolio.containers._utils import _try_as_contiguous_slice
 from skfolio.typing import AnyArray, ArrayLike, BoolArray, IntArray, StrArray
 
 if TYPE_CHECKING:
@@ -112,6 +113,20 @@ def _slice_field_values(
     return field.values[observation_selector, :][:, asset_selector]
 
 
+def _validate_field_shape(
+    *,
+    name: str,
+    field: BaseField,
+    expected_shape: tuple[int, int],
+) -> None:
+    """Validate field axes without reading numerical buffers."""
+    if field.values.shape[:2] != expected_shape:
+        raise ValueError(
+            f"Field '{name}' has shape {field.values.shape}; expected observations and assets "
+            f"({expected_shape[0]}, {expected_shape[1]}, ...)."
+        )
+
+
 def _validate_field_against_axes(
     *,
     name: str,
@@ -120,11 +135,7 @@ def _validate_field_against_axes(
     active_mask: BoolArray,
 ) -> None:
     """Validate a field against panel axes and active-mask invariants."""
-    if field.values.shape[:2] != expected_shape:
-        raise ValueError(
-            f"Field '{name}' has shape {field.values.shape}; expected "
-            f"({expected_shape[0]}, {expected_shape[1]}, ...)."
-        )
+    _validate_field_shape(name=name, field=field, expected_shape=expected_shape)
     if field.inactive_policy == InactivePolicy.IGNORE:
         return
 
@@ -178,53 +189,15 @@ def _validate_field_against_axes(
         )
 
 
-def _normalize_positional_selector(
-    length: int, selector: slice | ArrayLike | None
-) -> slice | IntArray:
-    """Normalize a positional selector to a slice or integer positions."""
-    if selector is None:
-        return slice(None)
-    if isinstance(selector, slice):
-        return selector
-    if isinstance(selector, (int, np.integer)):
-        index = int(selector)
-        if index < 0:
-            index += length
-        if index < 0 or index >= length:
-            raise IndexError(
-                f"Positional index {selector} is out of bounds for axis with "
-                f"length {length}."
-            )
-        return slice(index, index + 1)
-
-    selector_arr = np.asarray(selector)
-    if selector_arr.ndim != 1:
-        raise ValueError("Selector must be 1D.")
-    if selector_arr.dtype == np.bool_:
-        if selector_arr.shape != (length,):
-            raise ValueError(f"Boolean selector must have shape ({length},).")
-        return np.flatnonzero(selector_arr)
-    if not np.issubdtype(selector_arr.dtype, np.integer):
-        raise TypeError("Positional selector must contain integers or booleans.")
-    selector_arr = selector_arr.astype(np.intp, copy=False)
-    selector_arr = np.where(selector_arr < 0, selector_arr + length, selector_arr)
-    if ((selector_arr < 0) | (selector_arr >= length)).any():
-        raise IndexError(
-            "Positional selector contains index out of bounds for axis with "
-            f"length {length}."
-        )
-    contiguous = _try_as_contiguous_slice(selector_arr)
-    return contiguous if contiguous is not None else selector_arr
-
-
 def _positions_from_unique_labels(labels: AnyArray, selected: Any) -> slice | IntArray:  # noqa: ANN401  # any label selector
     """Resolve unique-label selectors to positional selectors."""
     index = pd.Index(labels)
     if isinstance(selected, slice):
         return index.slice_indexer(selected.start, selected.stop, selected.step)
-    if isinstance(selected, (str, bytes)) or np.isscalar(selected):
+    if pd.api.types.is_scalar(selected):
         loc = index.get_loc(selected)
-        return slice(int(loc), int(loc) + 1)
+        # Exact lookups on unique asset labels return an integer position.
+        return slice(int(loc), int(loc) + 1)  # ty: ignore[invalid-argument-type]
 
     positions = []
     missing = []
@@ -234,7 +207,7 @@ def _positions_from_unique_labels(labels: AnyArray, selected: Any) -> slice | In
         except KeyError:
             missing.append(label)
             continue
-        positions.append(int(loc))
+        positions.append(int(loc))  # ty: ignore[invalid-argument-type]
     if missing:
         raise KeyError(f"Labels not found: {missing}")
     return np.asarray(positions, dtype=np.intp)
@@ -245,12 +218,12 @@ def _positions_from_labels(labels: AnyArray, selected: Any) -> slice | IntArray:
     index = pd.Index(labels)
     if isinstance(selected, slice):
         return index.slice_indexer(selected.start, selected.stop, selected.step)
-    if isinstance(selected, (str, bytes)) or np.isscalar(selected):
+    if pd.api.types.is_scalar(selected):
         loc = index.get_loc(selected)
         if isinstance(loc, slice):
             return loc
         if isinstance(loc, np.ndarray):
-            return np.flatnonzero(loc) if loc.dtype == np.bool_ else loc
+            return np.flatnonzero(loc) if loc.dtype == np.bool_ else loc  # ty: ignore[invalid-explicit-return]
         return slice(int(loc), int(loc) + 1)
 
     positions = []
@@ -270,20 +243,6 @@ def _positions_from_labels(labels: AnyArray, selected: Any) -> slice | IntArray:
     if missing:
         raise KeyError(f"Labels not found: {missing}")
     return np.asarray(positions, dtype=np.intp)
-
-
-def _try_as_contiguous_slice(indices: IntArray) -> slice | None:
-    """Return an equivalent slice when integer positions are contiguous."""
-    if indices.ndim != 1:
-        return None
-    if indices.size == 0:
-        return slice(0, 0)
-    if indices.size == 1:
-        start = int(indices[0])
-        return slice(start, start + 1)
-    if np.all(np.diff(indices) == 1):
-        return slice(int(indices[0]), int(indices[-1]) + 1)
-    return None
 
 
 def _materialize_selector(length: int, selector: slice | IntArray) -> IntArray:
@@ -478,6 +437,10 @@ def _to_long_dataframe(
             values = field.decode()[:, asset_selector]
         columns[name] = values.ravel()
 
+    if "estimation_mask" in columns:
+        raise ValueError(
+            "Field 'estimation_mask' conflicts with the generated mask column."
+        )
     active_mask = panel.active_mask[:, asset_selector]
     estimation_mask = panel.estimation_mask[:, asset_selector]
     columns["estimation_mask"] = estimation_mask.ravel()
@@ -495,6 +458,7 @@ def _to_wide_dataframe(
 ) -> pd.DataFrame:
     """Convert fields and masks to wide format with `(field, asset)` columns."""
     frames = []
+    mask_names = ("active_mask", "estimation_mask")
     for name in field_names:
         field = panel.get_field(name)
         if isinstance(field, Field3D):
@@ -504,6 +468,10 @@ def _to_wide_dataframe(
                 stacklevel=3,
             )
             continue
+        if len(selected_assets) and name in mask_names:
+            raise ValueError(
+                f"Field '{name}' conflicts with the generated mask columns."
+            )
         values = field.values[:, asset_selector]
         if decode_categoricals and isinstance(field, FieldCategorical):
             values = field.decode()[:, asset_selector]
@@ -511,7 +479,7 @@ def _to_wide_dataframe(
         frame.columns = pd.MultiIndex.from_product([[name], selected_assets])
         frames.append(frame)
 
-    for mask_name in ("active_mask", "estimation_mask"):
+    for mask_name in mask_names:
         values = getattr(panel, mask_name)[:, asset_selector]
         frame = pd.DataFrame(values, columns=selected_assets)
         frame.columns = pd.MultiIndex.from_product([[mask_name], selected_assets])

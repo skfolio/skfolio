@@ -8,6 +8,7 @@ from datetime import date
 import numpy as np
 import pandas as pd
 import pytest
+from sklearn.utils import _safe_indexing
 
 from skfolio.containers import (
     MISSING_CATEGORY_CODE,
@@ -23,6 +24,8 @@ from skfolio.containers._asset_panel._utils import (
     _compose_observation_selectors,
     _fill_2d,
     _format_observation_range,
+)
+from skfolio.containers._utils import (
     _normalize_positional_selector,
     _try_as_contiguous_slice,
 )
@@ -343,6 +346,46 @@ class TestFields:
 
 
 class TestPanelConstruction:
+    @pytest.mark.parametrize(
+        "asset_names",
+        [
+            [101, 102],
+            np.array([101, 102], dtype=object),
+            [101, "B"],
+            ["A", None],
+            ["A", np.nan],
+            pd.Index(["A", pd.NA], dtype="string"),
+        ],
+    )
+    @pytest.mark.parametrize("validate_on_init", [False, True])
+    def test_invalid_asset_names(self, asset_names, validate_on_init):
+        with pytest.raises(ValueError, match="assets must contain only strings"):
+            AssetPanel(
+                fields={"x": np.ones((2, 2))},
+                observations=np.arange(2),
+                asset_names=asset_names,
+                _validate_on_init=validate_on_init,
+            )
+
+    @pytest.mark.parametrize(
+        "asset_names",
+        [
+            ["00101", "101"],
+            np.array(["00101", "101"]),
+            np.array(["00101", "101"], dtype=object),
+            pd.Index(["00101", "101"], dtype="string"),
+            np.array([np.str_("00101"), np.str_("101")], dtype=object),
+        ],
+    )
+    def test_string_asset_names_preserve_identifiers(self, asset_names):
+        panel = AssetPanel(
+            fields={"x": np.ones((2, 2))},
+            observations=np.arange(2),
+            asset_names=asset_names,
+        )
+        np.testing.assert_array_equal(panel.asset_names, ["00101", "101"])
+        assert panel.asset_names.dtype.kind == "U"
+
     def test_integer_object_observations_are_converted(self):
         observations = np.array([1, np.int64(2)], dtype=object)
 
@@ -354,6 +397,29 @@ class TestPanelConstruction:
 
         assert panel.observations.dtype != object
         np.testing.assert_array_equal(panel.observations, [1, 2])
+
+    @pytest.mark.parametrize(
+        "observations",
+        [
+            np.array([1.0, np.nan]),
+            np.array(["2024-01-01", "NaT"], dtype="datetime64[D]"),
+            np.array([2**63, 2**63 + 1], dtype=np.uint64),
+            np.array(["first", "second"]),
+        ],
+    )
+    def test_observation_uniqueness(self, observations):
+        panel = AssetPanel(
+            fields={"x": np.ones((2, 1))},
+            observations=observations,
+            asset_names=["A"],
+        )
+        np.testing.assert_array_equal(panel.observations, observations)
+        with pytest.raises(ValueError, match="observations must be unique"):
+            AssetPanel(
+                fields={"x": np.ones((2, 1))},
+                observations=observations[[1, 1]],
+                asset_names=["A"],
+            )
 
     def test_custom_object_observations_are_rejected(self):
         with pytest.raises(ValueError, match="object dtype must contain"):
@@ -1420,6 +1486,138 @@ class TestMasksAndUniverse:
 
 
 class TestFill:
+    @pytest.mark.parametrize("method", ["ffill", "bfill"])
+    @pytest.mark.parametrize("limit", [None, 1])
+    @pytest.mark.parametrize("inplace", [False, True])
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    def test_fill_preserves_inactive_values_for_each_policy(
+        self, method, limit, inplace, dtype
+    ):
+        """Fill active gaps without changing inactive values under any policy."""
+        active = np.array(
+            [
+                [False, True, True],
+                [True, True, True],
+                [True, True, True],
+                [False, True, False],
+                [True, True, True],
+                [True, True, True],
+                [True, True, True],
+                [True, False, True],
+            ]
+        )
+        values = np.array(
+            [
+                [np.nan, 1, np.nan],
+                [np.nan, np.nan, 10],
+                [2, np.nan, np.nan],
+                [np.nan, 4, np.nan],
+                [np.nan, np.nan, np.nan],
+                [np.nan, 6, 40],
+                [7, np.nan, np.nan],
+                [np.nan, np.nan, 80],
+            ],
+            dtype=dtype,
+        )
+        # Literal expectations keep inactive entry/exit and internal gaps as barriers.
+        expected = np.array(
+            {
+                "ffill": [
+                    [np.nan, 1, np.nan],
+                    [np.nan, 1, 10],
+                    [2, 1, 10],
+                    [np.nan, 4, np.nan],
+                    [np.nan, 4, np.nan],
+                    [np.nan, 6, 40],
+                    [7, 6, 40],
+                    [7, np.nan, 80],
+                ],
+                "bfill": [
+                    [np.nan, 1, 10],
+                    [2, 4, 10],
+                    [2, 4, np.nan],
+                    [np.nan, 4, np.nan],
+                    [7, 6, 40],
+                    [7, 6, 40],
+                    [7, np.nan, 80],
+                    [np.nan, np.nan, 80],
+                ],
+            }[method],
+            dtype=dtype,
+        )
+        if limit == 1:
+            if method == "ffill":
+                expected[2, 1] = np.nan
+            else:
+                expected[4, 0] = expected[1, 1] = np.nan
+
+        fields = {}
+        for policy in InactivePolicy:
+            payload = values.copy()
+            if policy is InactivePolicy.ZERO:
+                payload[~active] = 0
+            elif policy is InactivePolicy.IGNORE:
+                payload[~active] = [101, np.nan, np.inf, -np.inf]
+            else:
+                # MISSING validation also accepts infinities; filling must preserve
+                # these inactive values as well.
+                payload[~active] = [np.nan, np.inf, -np.inf, np.nan]
+            payload.setflags(write=False)
+            fields[policy.name] = Field2D(payload, inactive_policy=policy)
+        untouched = np.arange(24, dtype=dtype).reshape(8, 3)
+        untouched.setflags(write=False)
+        fields["untouched"] = Field2D(untouched, inactive_policy=InactivePolicy.IGNORE)
+        estimation = active.copy()
+        estimation[2, 0] = False
+        panel = AssetPanel(
+            fields=fields,
+            observations=np.arange(8),
+            asset_names=["C", "A", "B"],
+            active_mask=active.copy(),
+            estimation_mask=estimation.copy(),
+        )
+        originals = {name: field.values for name, field in panel.fields.items()}
+        snapshots = {name: array.copy() for name, array in originals.items()}
+
+        result = getattr(panel, method)(
+            [policy.name for policy in InactivePolicy], limit=limit, inplace=inplace
+        )
+
+        assert (result is panel) == inplace
+        for policy in InactivePolicy:
+            wanted = expected.copy()
+            wanted[~active] = snapshots[policy.name][~active]
+            np.testing.assert_array_equal(result[policy.name], wanted)
+            assert result[policy.name].dtype == np.dtype(dtype)
+            assert result.fields[policy.name].inactive_policy is policy
+            assert not np.shares_memory(result[policy.name], originals[policy.name])
+        # Even inplace fill replaces selected buffers instead of modifying the caller's
+        # read-only arrays; unselected values retain their existing sharing behavior.
+        for name, array in originals.items():
+            np.testing.assert_array_equal(array, snapshots[name])
+            assert not array.flags.writeable
+            if not inplace:
+                assert panel[name] is array
+        assert result["untouched"] is untouched
+        np.testing.assert_array_equal(result.observations, np.arange(8))
+        np.testing.assert_array_equal(result.asset_names, ["C", "A", "B"])
+        np.testing.assert_array_equal(result.active_mask, active)
+        np.testing.assert_array_equal(result.estimation_mask, estimation)
+        assert not result.active_mask.flags.writeable
+        assert not result.estimation_mask.flags.writeable
+        # Reconstruct through normal public validation, rather than copy(), which
+        # deliberately skips revalidating existing field values.
+        rebuilt = AssetPanel(
+            fields={
+                name: field.copy(deep=True) for name, field in result.fields.items()
+            },
+            observations=result.observations.copy(),
+            asset_names=result.asset_names.copy(),
+            active_mask=result.active_mask.copy(),
+            estimation_mask=result.estimation_mask.copy(),
+        )
+        _assert_panels_equal(result, rebuilt)
+
     def test_ffill_and_bfill_modify_in_place_by_default(self):
         panel = _make_panel(
             fields={
@@ -1467,6 +1665,110 @@ class TestFill:
 
         assert not np.isnan(panel["a"]).any()
         assert not np.isnan(panel["b"]).any()
+
+    @pytest.mark.parametrize("method", ["ffill", "bfill"])
+    @pytest.mark.parametrize("inplace", [False, True])
+    @pytest.mark.parametrize("invalid", ["missing", "categorical", "tensor", "integer"])
+    def test_fill_rejected_selection_preserves_fields(self, method, inplace, invalid):
+        """A corrected retry must not extend a partially filled gap."""
+        values = np.array([[1.0], [np.nan], [np.nan], [np.nan]])
+        expected = np.array([[1.0], [1.0], [np.nan], [np.nan]])
+        if method == "bfill":
+            values = values[::-1].copy()
+            expected = expected[::-1].copy()
+        panel = _make_panel(
+            fields={
+                "x": values.copy(),
+                "y": values.copy(),
+                "categorical": FieldCategorical(
+                    np.zeros((4, 1), dtype=int), levels=np.array(["A"])
+                ),
+                "tensor": Field3D(
+                    np.ones((4, 1, 1)),
+                    third_axis_name="factor",
+                    third_axis_labels=np.array(["value"]),
+                ),
+                "integer": np.ones((4, 1), dtype=int),
+            },
+            observations=np.arange(4),
+            assets=np.array(["A"]),
+        )
+        original_fields = panel.fields.copy()
+        original_values = {
+            name: field.values.copy() for name, field in panel.fields.items()
+        }
+        error = KeyError if invalid == "missing" else TypeError
+        with pytest.raises(error):
+            getattr(panel, method)(["x", "y", invalid], limit=1, inplace=inplace)
+
+        for name, field in original_fields.items():
+            assert panel.fields[name] is field
+            np.testing.assert_array_equal(field.values, original_values[name])
+        # Retrying from the original data fills exactly one cell, not two.
+        result = getattr(panel, method)("x", limit=1, inplace=inplace)
+        np.testing.assert_array_equal(result["x"], expected)
+
+    @pytest.mark.parametrize("method", ["ffill", "bfill"])
+    def test_fill_preparation_failure_preserves_fields(self, method, monkeypatch):
+        """Delegate errors must occur before any prepared field is installed."""
+        panel = _make_panel(
+            fields={"x": np.array([[1.0], [np.nan]]), "y": np.ones((2, 1))},
+            observations=np.arange(2),
+            assets=np.array(["A"]),
+        )
+        original_fields = panel.fields.copy()
+        original_values = {
+            name: field.values.copy() for name, field in panel.fields.items()
+        }
+        fill = _fill_2d
+        calls = 0
+
+        def fail_second_fill(*args, **kwargs):
+            """Reject a later field after the first result has been prepared."""
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise ValueError("later field cannot be filled")
+            return fill(*args, **kwargs)
+
+        monkeypatch.setattr(
+            "skfolio.containers._asset_panel._panel._fill_2d", fail_second_fill
+        )
+        with pytest.raises(ValueError, match="later field cannot be filled"):
+            getattr(panel, method)(["x", "y"])
+        assert calls == 2
+        for name, field in original_fields.items():
+            assert panel.fields[name] is field
+            np.testing.assert_array_equal(field.values, original_values[name])
+
+    @pytest.mark.parametrize("method", ["ffill", "bfill"])
+    @pytest.mark.parametrize("inplace", [False, True])
+    def test_fill_duplicate_selection_preserves_sequential_limits(
+        self, method, inplace
+    ):
+        """Repeated field names apply the limit separately in selection order."""
+        values = np.array([[1.0], [np.nan], [np.nan], [np.nan]])
+        expected = np.array([[1.0], [1.0], [1.0], [np.nan]])
+        if method == "bfill":
+            values = values[::-1].copy()
+            expected = expected[::-1].copy()
+        values.flags.writeable = False
+        original_values = values.copy()
+        panel = _make_panel(
+            fields={"x": values, "untouched": np.ones((4, 1))},
+            observations=np.arange(4),
+            assets=np.array(["A"]),
+        )
+        untouched = panel["untouched"]
+        # A generator also proves selection is materialized once, without deduplication.
+        result = getattr(panel, method)(
+            (name for name in ["x", "x"]), limit=1, inplace=inplace
+        )
+        assert (result is panel) == inplace
+        np.testing.assert_array_equal(result["x"], expected)
+        assert result["untouched"] is untouched
+        assert not np.shares_memory(result["x"], values)
+        np.testing.assert_array_equal(values, original_values)
 
     def test_fill_rejects_non_numeric_2d_fields(self):
         panel = _make_panel()
@@ -1649,6 +1951,45 @@ class TestDataFrameDescribeInfo:
 
         with pytest.raises(ValueError, match="output_format"):
             panel.to_dataframe(output_format="invalid")
+
+    @pytest.mark.parametrize(
+        ("output_format", "name"),
+        [
+            ("long", "estimation_mask"),
+            ("wide", "estimation_mask"),
+            ("wide", "active_mask"),
+        ],
+    )
+    def test_to_dataframe_rejects_mask_field_collision(self, output_format, name):
+        panel = _make_panel()
+        panel[name] = panel["x"] + 42
+        with pytest.raises(ValueError, match=name):
+            panel.to_dataframe(output_format=output_format)
+
+        # The single-field export has no generated mask columns.
+        np.testing.assert_array_equal(panel.to_dataframe(fields=name), panel["x"] + 42)
+
+    def test_to_dataframe_view_mask_namespace(self):
+        panel = _make_panel()
+        view = panel[1:4]
+        view["active_mask"] = view["x"] + 42
+        assets = ASSETS[[2, 0]]
+        long = view.to_dataframe(fields=["active_mask"], assets=assets)
+        expected = pd.DataFrame(
+            {
+                "active_mask": (panel["x"][1:4, [2, 0]] + 42).ravel(),
+                "estimation_mask": True,
+            },
+            index=pd.MultiIndex.from_product(
+                [OBSERVATIONS[1:4], assets], names=["observation", "asset"]
+            ),
+        )
+        pd.testing.assert_frame_equal(long, expected)
+        with pytest.raises(ValueError, match="active_mask"):
+            view.to_dataframe(
+                fields=iter(["active_mask"]), assets=assets, output_format="wide"
+            )
+        assert view.to_dataframe(assets=[], output_format="wide").shape == (3, 0)
 
     def test_to_dataframe_unknown_field_and_asset_raise(self):
         panel = _make_panel()
@@ -2023,6 +2364,8 @@ class TestCopy:
         assert copied is not panel
         assert copied.fields is not panel.fields
         assert copied.fields["x"].values is panel.fields["x"].values
+        assert copied.asset_names is panel.asset_names
+        assert copied.observations is panel.observations
         assert copied.active_mask is not panel.active_mask
         with copied.edit_masks():
             copied.active_mask[0, 0] = False
@@ -2223,6 +2566,105 @@ class TestConcat:
 
 
 class TestPersistence:
+    @pytest.mark.parametrize("mmap_mode", [None, "r"])
+    def test_numeric_asset_names_require_migration(self, tmp_path, mmap_mode):
+        panel = _make_panel()
+        path = tmp_path / "panel"
+        panel.save(path)
+        numeric_names = np.arange(panel.n_assets)
+        # Reproduce the asset labels of a panel saved by an earlier version.
+        np.save(path / "assets.npy", numeric_names)
+        with pytest.raises(ValueError, match="assets must contain only strings"):
+            AssetPanel.load(path, mmap_mode=mmap_mode)
+
+        np.save(path / "assets.npy", numeric_names.astype(str))
+        restored = AssetPanel.load(path, mmap_mode=mmap_mode)
+        np.testing.assert_array_equal(restored.asset_names, numeric_names.astype(str))
+        np.testing.assert_array_equal(restored["x"], panel["x"])
+
+    @pytest.mark.parametrize("field_name", ["momentum", "sector", "exposures"])
+    @pytest.mark.parametrize("overwrite", [False, True])
+    def test_save_rejects_case_colliding_fields(self, tmp_path, field_name, overwrite):
+        """Reject ambiguous payload and metadata paths before changing the destination."""
+        panel = _make_full_panel()
+        other = panel.fields[field_name].copy(deep=True)
+        # Distinct payloads or category labels expose both data and metadata aliases.
+        if isinstance(other, FieldCategorical):
+            other.levels = other.levels[::-1].copy()
+        else:
+            other.values += 1
+        panel[field_name.upper()] = other
+        original = panel.copy(deep=True)
+        path = tmp_path / "parent" / "panel"
+        previous = _make_full_panel()
+        before = {}
+        if overwrite:
+            previous.save(path)
+            before = {
+                file.relative_to(path): file.read_bytes()
+                for file in path.rglob("*")
+                if file.is_file()
+            }
+
+        with pytest.raises(ValueError, match="unique ignoring case") as error:
+            panel.save(path, overwrite=overwrite)
+
+        assert repr(field_name) in str(error.value)
+        assert repr(field_name.upper()) in str(error.value)
+        _assert_panels_equal(panel, original)
+        if overwrite:
+            after = {
+                file.relative_to(path): file.read_bytes()
+                for file in path.rglob("*")
+                if file.is_file()
+            }
+            assert after == before
+            _assert_panels_equal(AssetPanel.load(path), previous)
+        else:
+            assert not path.parent.exists()
+
+    @pytest.mark.parametrize("mmap_mode", [None, "r"])
+    @pytest.mark.parametrize("overwrite", [False, True])
+    def test_save_keeps_distinct_case_prefixed_fields(
+        self, tmp_path, mmap_mode, overwrite
+    ):
+        """Keep distinct filenames and typed metadata on both save paths."""
+        panel = _make_full_panel().rename(
+            {
+                "momentum": "Price",
+                "sector": "price.levels",
+                "exposures": "PRICE_exposures",
+            }
+        )
+        path = tmp_path / "panel"
+        if overwrite:
+            _make_panel().save(path)
+
+        panel.save(path, overwrite=overwrite)
+
+        _assert_panels_equal(AssetPanel.load(path, mmap_mode=mmap_mode), panel)
+
+    @pytest.mark.parametrize("destination", ["file", "directory", "saved_panel"])
+    def test_case_colliding_fields_preserve_destination_errors(
+        self, tmp_path, destination
+    ):
+        """Keep existing destination errors ahead of field-name validation."""
+        path = tmp_path / "panel"
+        if destination == "file":
+            path.write_text("keep this file")
+            expected_error, message = ValueError, "is a file"
+        elif destination == "directory":
+            path.mkdir()
+            expected_error, message = ValueError, "not a saved AssetPanel"
+        else:
+            _make_panel().save(path)
+            expected_error, message = FileExistsError, "overwrite=True"
+        panel = _make_panel()
+        panel["X"] = panel["x"].copy()
+
+        with pytest.raises(expected_error, match=message):
+            panel.save(path)
+
     def test_round_trip_preserves_values_and_metadata(self, tmp_path):
         observations = np.datetime64("2024-01-01") + np.arange(N_OBS)
         panel = _make_full_panel(observations=observations)
@@ -2581,7 +3023,7 @@ class TestEdgeCases:
         _make_panel().save(tmp_path / "panel")
         metadata_path = tmp_path / "panel" / "_metadata.json"
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-        metadata["version"] += 1
+        metadata["version"] = 3
         metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
 
         with pytest.raises(
@@ -2700,7 +3142,7 @@ class TestEdgeCases:
         assert composed == slice(6, 7)
 
     def test_normalize_positional_selector_none_selects_all(self):
-        assert _normalize_positional_selector(5, None) == slice(None)
+        assert _normalize_positional_selector(length=5, selector=None) == slice(None)
 
     def test_fill_2d_without_mask_matches_pandas(self):
         values = np.array([[np.nan, 1.0], [2.0, np.nan], [np.nan, np.nan]])
@@ -2712,3 +3154,68 @@ class TestEdgeCases:
         np.testing.assert_array_equal(
             bfilled, pd.DataFrame(values).bfill(limit=1).to_numpy()
         )
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
+def test_align_active_mask_uses_all_field3d_components(bad):
+    values = np.ones((4, 2, 3))
+    values[:2, 0, 1] = bad
+    # Later missing data must not remove an already-active observation.
+    values[3, 0, 0] = bad
+    panel = AssetPanel(
+        fields={
+            "f": Field3D(
+                values, third_axis_name="factor", third_axis_labels=["x", "y", "z"]
+            )
+        },
+        observations=np.arange(4),
+        asset_names=["A", "B"],
+    )
+    assert panel.align_active_mask_to("f") == 2
+    np.testing.assert_array_equal(panel.active_mask[:, 0], [False, False, True, True])
+    assert panel.active_mask[:, 1].all()
+
+
+def test_load_rejects_misaligned_array_fields(tmp_path):
+    panel = AssetPanel(
+        fields={"x": np.ones((4, 1)), "y": np.ones((4, 1))},
+        observations=np.arange(4),
+        asset_names=["A"],
+    )
+    panel.save(tmp_path / "panel")
+    path = tmp_path / "panel" / "fields" / "y.npy"
+    np.save(path, np.load(path, allow_pickle=False)[:2], allow_pickle=False)
+    with pytest.raises(ValueError, match="observations"):
+        AssetPanel.load(tmp_path / "panel", mmap_mode="r")
+
+
+def test_panel_sklearn_indexing():
+    panel = _make_panel()
+    for source in [panel, panel[:10]]:
+        selected = _safe_indexing(source, [2, 0, 2])
+        np.testing.assert_array_equal(
+            selected.observations, source.observations[[2, 0, 2]]
+        )
+        np.testing.assert_array_equal(
+            source[1, ...].observations, source.observations[1:2]
+        )
+        for rows in [
+            None,
+            (None, ...),
+            (slice(None), slice(None)),
+            (..., [0]),
+            ([0], ..., ...),
+        ]:
+            with pytest.raises(TypeError):
+                source[rows]
+
+
+def test_unsigned_positional_indices_do_not_wrap():
+    panel = _make_panel()
+    for source in [panel, panel[:10]]:
+        selected = source[np.array([2, 0], dtype=np.uint64)]
+        np.testing.assert_array_equal(
+            selected.observations, source.observations[[2, 0]]
+        )
+        with pytest.raises(IndexError, match="out of bounds"):
+            source[np.array([np.iinfo(np.uint64).max], dtype=np.uint64)]

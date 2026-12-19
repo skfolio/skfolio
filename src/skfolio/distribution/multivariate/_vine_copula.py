@@ -28,7 +28,6 @@
 from __future__ import annotations
 
 import contextlib
-import numbers
 import warnings
 from collections import deque
 from collections.abc import Generator
@@ -69,7 +68,12 @@ from skfolio.distribution.univariate import (
 )
 from skfolio.typing import ArrayLike, BoolArray, FloatArray, IntArray, StrArray
 from skfolio.utils.figure import kde_trace
-from skfolio.utils.tools import default_asset_names, input_to_array, validate_input_list
+from skfolio.utils.tools import (
+    _is_real_number,
+    default_asset_names,
+    input_to_array,
+    validate_input_list,
+)
 
 _UNIFORM_SAMPLE_EPSILON = 1e-14
 
@@ -349,7 +353,7 @@ class VineCopula(BaseMultivariateDist):
                 dim=1,
                 assets_names=getattr(self, "feature_names_in_", None),
                 name="log_transform",
-            )
+            ).astype(bool, copy=False)
 
         if np.any(self._log_transform):
             X = np.where(self._log_transform, np.log1p(X), X)
@@ -489,8 +493,12 @@ class VineCopula(BaseMultivariateDist):
         X = skv.validate_data(self, X, dtype=np.float64, reset=False)
         self.clear_cache()
 
+        log_det_jacobian = None
         if np.any(self._log_transform):
             X = np.where(self._log_transform, np.log1p(X), X)
+            # Change of variables y = log1p(x): the density of x carries
+            # the jacobian term -sum(log1p(x)).
+            log_det_jacobian = -np.sum(X[:, self._log_transform], axis=1)
 
         if not self.fit_marginals:
             score_samples = np.zeros(len(X))
@@ -519,6 +527,9 @@ class VineCopula(BaseMultivariateDist):
             for edge in tree.edges:
                 score_samples += edge.copula.score_samples(X=edge.get_X())
         self.clear_cache()
+
+        if log_det_jacobian is not None:
+            score_samples += log_det_jacobian
 
         return score_samples
 
@@ -792,6 +803,12 @@ class VineCopula(BaseMultivariateDist):
                 if max_value is None:
                     max_value = np.inf
 
+                if not _is_real_number(min_value) or not _is_real_number(max_value):
+                    raise ValueError(
+                        "Conditioning bounds must be real numbers or None."
+                    )
+                min_value, max_value = float(min_value), float(max_value)
+
                 if min_value >= max_value:
                     raise ValueError(
                         "The conditioning tuple lower bound must be lower than "
@@ -817,7 +834,7 @@ class VineCopula(BaseMultivariateDist):
                 samples = rng.uniform(low=u_min, high=u_max, size=n_samples)
 
             elif np.isscalar(value):
-                if not isinstance(value, numbers.Real):
+                if not _is_real_number(value):
                     raise ValueError(
                         f"Conditioning values should be numbers, got {value}"
                     )
@@ -1240,8 +1257,10 @@ def _propagate_samples(
                 x = np.stack([node.u, node2.pseudo_values]).T
                 node1.pseudo_values = _inverse_partial_derivative(edge, x, is_count)
             else:
-                x = np.stack([node.v, node1.pseudo_values]).T
-                node2.pseudo_values = _inverse_partial_derivative(edge, x, is_count)
+                x = np.stack([node1.pseudo_values, node.v]).T
+                node2.pseudo_values = _inverse_partial_derivative(
+                    edge, x, is_count, first_margin=True
+                )
         elif isinstance(node1, ChildNode) and isinstance(node2, ChildNode):
             is_left1, is_left2 = node1.ref.shared_node_is_left(node2.ref)
             if is_left:
@@ -1253,8 +1272,8 @@ def _propagate_samples(
                     node1.u = u
                 queue.appendleft((node1, not is_left1))
             else:
-                x = np.stack([node.v, node1.v if is_left1 else node1.u]).T
-                u = _inverse_partial_derivative(edge, x, is_count)
+                x = np.stack([node1.v if is_left1 else node1.u, node.v]).T
+                u = _inverse_partial_derivative(edge, x, is_count, first_margin=True)
                 if is_left2:
                     node2.v = u
                 else:
@@ -1263,9 +1282,9 @@ def _propagate_samples(
 
 
 def _inverse_partial_derivative(
-    edge: Edge, X: FloatArray, is_count: bool
+    edge: Edge, X: FloatArray, is_count: bool, *, first_margin: bool = False
 ) -> FloatArray:
     """Inverse partial derivative of an Edge copula."""
     if is_count:
         return np.array([np.nan])
-    return edge.copula.inverse_partial_derivative(X)
+    return edge.copula.inverse_partial_derivative(X, first_margin=first_margin)

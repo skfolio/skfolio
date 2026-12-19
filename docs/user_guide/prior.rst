@@ -203,7 +203,7 @@ Tutorials:
    
     # Load historical prices and convert them to returns
     prices = load_sp500_dataset()
-    X = prices_to_returns(prices, factors)
+    X = prices_to_returns(prices)
    
     # Instantiate the SyntheticData model and fit it
     model = SyntheticData()
@@ -212,13 +212,13 @@ Tutorials:
 
     # Minimum CVaR optimization on synthetic returns
     vine = VineCopula(log_transform=True, n_jobs=-1)
-    prior = =SyntheticData(distribution_estimator=vine, n_samples=2000)
+    prior = SyntheticData(distribution_estimator=vine, n_samples=2000)
     model = MeanRisk(risk_measure=RiskMeasure.CVAR, prior_estimator=prior)
     model.fit(X)
     print(model.weights_)
 
     # Stress Test
-    vine = VineCopula(log_transform=True, central_assets=["BAC"]  n_jobs=-1)
+    vine = VineCopula(log_transform=True, central_assets=["BAC"], n_jobs=-1)
     vine.fit(X)
     X_stressed = vine.sample(n_samples=10000, conditioning = {"BAC": -0.2})
     ptf_stressed = model.predict(X_stressed)
@@ -367,10 +367,17 @@ Tutorials:
     
     print(opinion_pooling.return_distribution_.sample_weight)
     
-    # CVaR Risk Parity optimization on opinion Pooling
+We use SCS (`pip install scs`) for CVaR risk parity because concentrated scenario
+probabilities can cause numerical difficulties for CLARABEL. See the
+:ref:`solver fallback example <sphx_glr_auto_examples_mean_risk_plot_17_failure_and_fallbacks.py>`
+to keep CLARABEL as the primary solver and fall back to SCS on failure.
+
+.. code-block:: python
+
     model = RiskBudgeting(
         risk_measure=RiskMeasure.CVAR,
-        prior_estimator=opinion_pooling
+        prior_estimator=opinion_pooling,
+        solver="SCS",
     )
     model.fit(X)
     print(model.weights_)
@@ -491,7 +498,7 @@ This can be achieved by combining :class:`EntropyPooling` with :class:`Synthetic
 
     # Entropy Pooling by imposing a CVaR-95% of 10% on Apple
     entropy_pooling = EntropyPooling(
-        prior_estimator=factor_synth,
+        prior_estimator=synth,
         cvar_views=["AAPL == 0.10"],
     )
 
@@ -534,3 +541,27 @@ and with :class:`TimeSeriesFactorModel`:
 
     factor_model = TimeSeriesFactorModel(factor_prior_estimator=factor_entropy_pooling)
     factor_model.fit(X, factors=factors)
+
+Reusing a fitted estimator
+**************************
+
+Some estimators can take time to fit, such as a :class:`CharacteristicsFactorModel`
+on a large panel of asset characteristics. When several optimizers need the same
+prior, you can fit it once, wrap it in :class:`sklearn.frozen.FrozenEstimator`
+and pass it to each optimizer as `prior_estimator`.
+
+.. code-block:: python
+
+    from sklearn.frozen import FrozenEstimator
+    from skfolio.datasets import load_sp500_dataset
+    from skfolio.optimization import MeanRisk, RiskBudgeting
+    from skfolio.preprocessing import prices_to_returns
+    from skfolio.prior import EmpiricalPrior
+
+    X = prices_to_returns(load_sp500_dataset())
+    prior = FrozenEstimator(EmpiricalPrior().fit(X))
+
+    mean_risk = MeanRisk(prior_estimator=prior).fit(X)
+    risk_budgeting = RiskBudgeting(prior_estimator=prior).fit(X)
+
+Use the same assets in the same order for each optimizer.

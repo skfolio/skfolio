@@ -13,10 +13,18 @@ import warnings
 import numpy as np
 import scipy.optimize as sco
 import scipy.special as scs
+import scipy.stats as st
 
 from skfolio.typing import ArrayLike, FloatArray
 from skfolio.utils.stats import safe_divide
-from skfolio.utils.tools import _normalize_sample_weight, _validate_sample_weight
+from skfolio.utils.tools import (
+    _normalize_sample_weight,
+    _validate_non_negative_real,
+    _validate_positive_real,
+    _validate_sample_weight,
+    _validate_unit_interval,
+    _weighted_variance_correction,
+)
 
 
 def mean(
@@ -559,7 +567,7 @@ def worst_realization(returns: ArrayLike) -> float | FloatArray:
     with warnings.catch_warnings():
         # all-NaN slice warning
         warnings.simplefilter("ignore", category=RuntimeWarning)
-        return -np.nanmin(returns, axis=0)
+        return _normalize_zero(-np.nanmin(returns, axis=0))
 
 
 def value_at_risk(
@@ -621,9 +629,11 @@ def value_at_risk(
     .. [2] "Quantitative Risk Management: Concepts, Techniques and Tools",
         Princeton University Press, McNeil, Frey & Embrechts (2015)
     """
-    return _tail_risk(
+    _validate_unit_interval(beta, "beta")
+    risk = _tail_risk(
         returns, beta=beta, sample_weight=sample_weight, conditional=False
     )
+    return _normalize_zero(risk)
 
 
 def cvar(
@@ -662,7 +672,9 @@ def cvar(
     weights are rescaled to sum to one. The result is NaN if no observations
     or no positive weight remain.
     """
-    return _tail_risk(returns, beta=beta, sample_weight=sample_weight, conditional=True)
+    _validate_unit_interval(beta, "beta")
+    risk = _tail_risk(returns, beta=beta, sample_weight=sample_weight, conditional=True)
+    return _normalize_zero(risk)
 
 
 def entropic_risk_measure(
@@ -706,15 +718,33 @@ def entropic_risk_measure(
     weights are rescaled to sum to one. The result is NaN if no observations
     or no positive weight remain.
     """
-    returns = np.asarray(returns)
-    return theta * np.log(
-        mean(np.exp(-returns / theta), sample_weight=sample_weight) / (1 - beta)
+    _validate_unit_interval(beta, "beta")
+    returns = np.asarray(returns, dtype=float)
+    if sample_weight is None:
+        sample_weight = np.ones(returns.shape[0])
+    else:
+        sample_weight = _validate_sample_weight(
+            sample_weight, n_observations=returns.shape[0]
+        )
+    returns, sample_weight = _prepare_weighted_returns(
+        returns, sample_weight=sample_weight
     )
+    if returns.shape[0] == 0:
+        return np.full(returns.shape[1:], np.nan)[()]
+    if returns.ndim == 2 and sample_weight.ndim == 1:
+        sample_weight = sample_weight[:, None]
+    log_sample_weight = np.log(
+        sample_weight,
+        out=np.full_like(sample_weight, -np.inf),
+        where=sample_weight != 0,
+    )
+    log_mean = scs.logsumexp(-returns / theta + log_sample_weight, axis=0)
+    return theta * (log_mean - np.log1p(-beta))
 
 
 def evar(
     returns: ArrayLike, beta: float = 0.95, sample_weight: FloatArray | None = None
-) -> float:
+) -> float | FloatArray:
     r"""Compute the EVaR (entropic value at risk).
 
     The EVaR is a coherent risk measure which is an upper bound for the VaR and the
@@ -723,8 +753,8 @@ def evar(
 
     Parameters
     ----------
-    returns : ndarray of shape (n_observations,)
-        Vector of returns.
+    returns : ndarray of shape (n_observations,) or (n_observations, n_assets)
+        Array of return values.
 
     beta : float, default=0.95
         The EVaR confidence level. Must be between 0 and 1.
@@ -735,8 +765,10 @@ def evar(
 
     Returns
     -------
-    value : float
+    value : float or ndarray of shape (n_assets,)
         EVaR.
+        If `returns` is a 1D-array, the result is a float.
+        If `returns` is a 2D-array, the result is a ndarray of shape (n_assets,).
 
     Notes
     -----
@@ -760,7 +792,15 @@ def evar(
     .. [1] "Entropic Value-at-Risk: A New Coherent Risk Measure",
         Journal of Optimization Theory and Applications, Ahmadi-Javid (2012)
     """
+    _validate_unit_interval(beta, "beta")
     returns = np.asarray(returns, dtype=float)
+    if returns.ndim == 2:
+        return np.array(
+            [
+                evar(column, beta=beta, sample_weight=sample_weight)
+                for column in returns.T
+            ]
+        )
     valid = ~np.isnan(returns)
     log_probabilities = None
     if sample_weight is not None:
@@ -791,13 +831,16 @@ def evar(
     else:
         # The EVaR is translation equivariant and positively homogeneous.
         scaled_losses = (losses - max_loss) / spread
+        if log_probabilities is None and beta < np.sqrt(np.finfo(float).eps):
+            # Near zero, adding log(1 - beta) to log(n) loses precision.
+            # The weighted calculation keeps these terms separate.
+            log_probabilities = np.full(losses.size, -np.log(losses.size))
         if log_probabilities is None:
             scaled_evar = _unweighted_evar(scaled_losses, beta)
         else:
             scaled_evar = _weighted_evar(scaled_losses, beta, log_probabilities)
         value = max_loss + spread * scaled_evar
-    # Adding 0.0 maps a negative zero to 0.0.
-    return value + 0.0
+    return _normalize_zero(value)
 
 
 def get_cumulative_returns(
@@ -988,7 +1031,7 @@ def average_drawdown(
         If `drawdowns` is a 1D-array, the result is a float.
         If `drawdowns` is a 2D-array, the result is a ndarray of shape (n_assets,).
     """
-    return -mean(drawdowns, sample_weight=sample_weight)
+    return _normalize_zero(-mean(drawdowns, sample_weight=sample_weight))
 
 
 def cdar(
@@ -1025,7 +1068,7 @@ def cdar(
 
 def edar(
     drawdowns: FloatArray, beta: float = 0.95, sample_weight: FloatArray | None = None
-) -> float:
+) -> float | FloatArray:
     """Compute the EDaR (entropic drawdown at risk).
 
     The EDaR is a coherent risk measure which is an upper bound for the DaR and the
@@ -1034,7 +1077,7 @@ def edar(
 
     Parameters
     ----------
-    drawdowns : ndarray of shape (n_observations,)
+    drawdowns : ndarray of shape (n_observations,) or (n_observations, n_assets)
         Nonpositive drawdowns computed from the full return path, including
         dates with zero sample weight.
 
@@ -1049,8 +1092,10 @@ def edar(
 
     Returns
     -------
-    value : float
+    value : float or ndarray of shape (n_assets,)
         EDaR.
+        If `drawdowns` is a 1D-array, the result is a float.
+        If `drawdowns` is a 2D-array, the result is a ndarray of shape (n_assets,).
     """
     return evar(returns=drawdowns, beta=beta, sample_weight=sample_weight)
 
@@ -1100,28 +1145,45 @@ def owa_gmd_weights(n_observations: int) -> FloatArray:
     )
 
 
-def gini_mean_difference(returns: ArrayLike) -> float | FloatArray:
-    """Compute the Gini mean difference (GMD).
+def gini_mean_difference(
+    returns: ArrayLike, sample_weight: FloatArray | None = None
+) -> float | FloatArray:
+    r"""Compute the Gini mean difference (GMD).
 
-    The GMD is the expected absolute difference between two realisations.
-    The GMD is a superior measure of variability  for non-normal distribution than the
-    variance.
-    It can be used to form necessary conditions for second-degree stochastic dominance,
-    while the variance cannot.
+    The GMD measures dispersion as the weighted mean absolute difference between pairs
+    of distinct observations. It is translation invariant and positively homogeneous.
 
     Parameters
     ----------
     returns : ndarray of shape (n_observations,) or (n_observations, n_assets)
         Array of return values.
 
+    sample_weight : ndarray of shape (n_observations,), optional
+        Relative observation weights. Must be finite and nonnegative. If None,
+        equal weights are assumed.
+
     Returns
     -------
     value : float or ndarray of shape (n_assets,)
         Gini mean difference.
         If `returns` is a 1D-array, the result is a float.
-        If `returns` is a 2D-array, the result is a ndarray of shape (n_assets,).
+        If `returns` is a 2D-array, the result is an ndarray of shape (n_assets,).
+
+    Notes
+    -----
+    The weight of each pair is the product of the two observation weights.
+    For returns :math:`r_i` and weights :math:`w_i`, the GMD is
+
+    .. math::
+
+        \frac{\sum_{i < j} w_i w_j |r_i - r_j|}{\sum_{i < j} w_i w_j}.
+
+    NaN returns and observations with zero weight are excluded separately for each
+    asset. The weighted GMD is NaN if fewer than two observations remain.
     """
     returns = np.asarray(returns, dtype=float)
+    if sample_weight is not None:
+        return _weighted_gini_mean_difference(returns, sample_weight=sample_weight)
 
     # No NaNs
     if not np.isnan(returns).any():
@@ -1148,6 +1210,59 @@ def gini_mean_difference(returns: ArrayLike) -> float | FloatArray:
         w = owa_gmd_weights(v.size)
         out[j] = w @ np.sort(v)
     return out
+
+
+def _weighted_gini_mean_difference(
+    returns: FloatArray, *, sample_weight: FloatArray
+) -> float | FloatArray:
+    """Compute the weighted Gini mean difference.
+
+    Observations with a missing return or zero weight are excluded from each return
+    series. The remaining weights are rescaled to sum to one.
+
+    Parameters
+    ----------
+    returns : ndarray of shape (n_observations,) or (n_observations, n_assets)
+        Return values, possibly containing NaNs.
+
+    sample_weight : ndarray of shape (n_observations,)
+        Non-negative observation weights.
+
+    Returns
+    -------
+    value : float or ndarray of shape (n_assets,)
+        Weighted GMD for each return series. If fewer than two observations remain in a
+        series, its GMD is NaN.
+    """
+    sample_weight = _validate_sample_weight(
+        sample_weight, n_observations=returns.shape[0]
+    )
+    returns, sample_weight = _prepare_weighted_returns(
+        returns, sample_weight=sample_weight
+    )
+    if len(returns) < 2:
+        return np.full(returns.shape[1:], np.nan)[()]
+
+    order = np.argsort(returns, axis=0)
+    gaps = np.diff(np.take_along_axis(returns, order, axis=0), axis=0)
+    sorted_weights = (
+        sample_weight[order]
+        if sample_weight.ndim == 1
+        else np.take_along_axis(sample_weight, order, axis=0)
+    )
+
+    # Each observation pairs with all observations to its left. This counts every pair
+    # once and gives the total weight of all distinct pairs.
+    gap_weights = np.cumsum(sorted_weights[:-1], axis=0)
+    pair_weight = _weighted_sum(gap_weights, sample_weight=sorted_weights[1:])
+
+    # Each gap contributes to every pair that spans it. We sum from the right directly
+    # to preserve small weights when one observation dominates.
+    gap_weights *= np.cumsum(sorted_weights[:0:-1], axis=0)[::-1]
+
+    # Normalizing before multiplying by the gaps avoids underflow for tiny weights.
+    gap_weights /= np.where(pair_weight > 0, pair_weight, np.nan)
+    return _weighted_sum(gaps, sample_weight=gap_weights)
 
 
 def effective_number_assets(weights: FloatArray) -> float:
@@ -1203,9 +1318,268 @@ def correlation(X: ArrayLike, sample_weight: FloatArray | None = None) -> FloatA
         if not sample_weight.any():
             return np.full((n_assets, n_assets), np.nan)
         sample_weight = _normalize_sample_weight(sample_weight)
-    cov = np.cov(X, rowvar=False, aweights=sample_weight)
+    cov = np.atleast_2d(np.cov(X.T, aweights=sample_weight))
     std = np.sqrt(np.diag(cov))
     return cov / np.outer(std, std)
+
+
+def expected_max_sharpe_ratio(
+    n_trials: float,
+    trial_sharpe_ratio_std: float,
+    trial_sharpe_ratio_mean: float = 0.0,
+) -> float:
+    r"""Approximate the expected maximum Sharpe ratio across independent trials.
+
+    When a strategy is selected as the best of several trials, its Sharpe ratio is
+    the maximum of a sample and is therefore inflated by the selection itself.
+
+    The formula below approximates this expected maximum. It assumes that the
+    trial Sharpe ratios are independent and follow the same normal distribution:
+
+    .. math::
+
+        SR_0 = \mu + \sigma \left[(1 - \gamma) \, Z^{-1}\left(1 -
+        \frac{1}{N}\right) + \gamma \, Z^{-1}\left(1 - \frac{1}{N e}\right)\right]
+
+    with :math:`N` the number of trials, :math:`\mu` and :math:`\sigma` the mean
+    and standard deviation of the trial Sharpe ratios, :math:`\gamma` the
+    Euler-Mascheroni constant, :math:`e` Euler's number and :math:`Z^{-1}` the
+    inverse standard normal CDF.
+
+    The Deflated Sharpe Ratio uses this benchmark with :math:`\mu = 0`,
+    representing trials whose true Sharpe ratios are zero.
+
+    Parameters
+    ----------
+    n_trials : float
+        Number of independent trials :math:`N`, which can be fractional when
+        estimated as an effective trial count. Must be finite and at least 1.
+
+    trial_sharpe_ratio_std : float
+        Standard deviation :math:`\sigma` of the trial Sharpe ratios, measuring
+        how much they vary from one trial to another. Must be finite and
+        non-negative.
+
+    trial_sharpe_ratio_mean : float, default=0.0
+        Mean :math:`\mu` of the Sharpe ratios across the trials.
+
+    Returns
+    -------
+    value : float
+        Approximate expected maximum Sharpe ratio, in the same per-period terms
+        as `trial_sharpe_ratio_std` and `trial_sharpe_ratio_mean`.
+
+    Raises
+    ------
+    ValueError
+        If `n_trials` is not a finite real number greater than or equal to 1, or
+        `trial_sharpe_ratio_std` is not a finite, non-negative real number.
+
+    Notes
+    -----
+    With a single trial or without dispersion across trials, there is no selection
+    to correct for and `trial_sharpe_ratio_mean` is returned.
+
+    The calculation treats all `n_trials` trials as independent. Similar parameter
+    settings can produce correlated Sharpe ratios, so counting every setting as an
+    independent trial can overestimate the expected maximum. An estimated effective
+    number of independent trials can be passed as `n_trials`.
+
+    See Also
+    --------
+    probabilistic_sharpe_ratio
+    deflated_sharpe_ratio
+
+    References
+    ----------
+    .. [1] "The Deflated Sharpe Ratio: Correcting for Selection Bias, Backtest
+        Overfitting, and Non-Normality".
+        Bailey, D. and Lopez de Prado, M. (2014)
+    """
+    _validate_positive_real(n_trials, "n_trials")
+    if n_trials < 1:
+        raise ValueError(f"n_trials must be at least 1, got {n_trials!r}")
+    _validate_non_negative_real(trial_sharpe_ratio_std, "trial_sharpe_ratio_std")
+    if n_trials == 1 or trial_sharpe_ratio_std == 0:
+        return trial_sharpe_ratio_mean
+    tail_probability = 1 / n_trials
+    return trial_sharpe_ratio_mean + trial_sharpe_ratio_std * (
+        (1 - np.euler_gamma) * st.norm.isf(tail_probability)
+        + np.euler_gamma * st.norm.isf(tail_probability / np.e)
+    )
+
+
+def probabilistic_sharpe_ratio(
+    returns: ArrayLike,
+    benchmark_sharpe_ratio: float = 0.0,
+    risk_free_rate: float = 0.0,
+) -> float | FloatArray:
+    r"""Compute the Probabilistic Sharpe Ratio (PSR).
+
+    The PSR estimates the probability that the true Sharpe ratio of a return series
+    exceeds a benchmark, given the length of the series and the non-normality of
+    its returns:
+
+    .. math::
+
+        PSR(SR^*) = Z\left[\frac{\left(\hat{SR} - SR^*\right)\sqrt{T - 1}}
+        {\sqrt{1 - \gamma_3 \hat{SR} + \frac{\gamma_4 - 1}{4} \hat{SR}^2}}\right]
+
+    with :math:`\hat{SR}` the observed Sharpe ratio, :math:`SR^*` the benchmark,
+    :math:`T` the number of observations, :math:`\gamma_3` the skew,
+    :math:`\gamma_4` the kurtosis and :math:`Z` the standard normal CDF.
+
+    Parameters
+    ----------
+    returns : ndarray of shape (n_observations,) or (n_observations, n_assets)
+        Array of return values.
+
+    benchmark_sharpe_ratio : float, default=0.0
+        Benchmark Sharpe ratio :math:`SR^*`.
+
+    risk_free_rate : float, default=0.0
+        Risk-free rate used to compute the excess mean of `returns`.
+
+    Returns
+    -------
+    value : float or ndarray of shape (n_assets,)
+        Estimated probability that the true Sharpe ratio exceeds
+        `benchmark_sharpe_ratio`.
+        If `returns` is a 1D-array, the result is a float.
+        If `returns` is a 2D-array, the result is a ndarray of shape (n_assets,).
+
+    Notes
+    -----
+    All quantities are per-period: `returns`, `risk_free_rate` and
+    `benchmark_sharpe_ratio` must share the same frequency, and none of them is
+    annualized.
+
+    NaN handling: NaNs are ignored. A series with fewer than three observations,
+    with no dispersion, or with a non-positive variance adjustment yields NaN.
+
+    See Also
+    --------
+    expected_max_sharpe_ratio
+    deflated_sharpe_ratio
+
+    References
+    ----------
+    .. [1] "The Sharpe Ratio Efficient Frontier".
+        Bailey, D. and Lopez de Prado, M. (2012)
+    """
+    returns = np.asarray(returns, dtype=float)
+    n_observations = np.sum(~np.isnan(returns), axis=0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        sr = safe_divide(
+            mean(returns) - risk_free_rate,
+            standard_deviation(returns),
+            fill_value=np.nan,
+        )
+        variance_adj = 1 - skew(returns) * sr + (kurtosis(returns) - 1) / 4 * sr**2
+        value = st.norm.cdf(
+            (sr - benchmark_sharpe_ratio)
+            * np.sqrt(n_observations - 1)
+            / np.sqrt(variance_adj)
+        )
+
+    value = np.where(
+        (n_observations < 3) | np.logical_not(variance_adj > 0),
+        np.nan,
+        value,
+    )
+    return value if returns.ndim > 1 else float(value)
+
+
+def deflated_sharpe_ratio(
+    returns: ArrayLike,
+    trial_sharpe_ratios: ArrayLike,
+    risk_free_rate: float = 0.0,
+) -> float | FloatArray:
+    r"""Compute the Deflated Sharpe Ratio (DSR).
+
+    The DSR estimates the probability that the true Sharpe ratio of a strategy
+    selected as the best of several trials is greater than zero, once the number and
+    dispersion of those trials and the non-normality of the selected returns are
+    accounted for. It is the Probabilistic Sharpe Ratio benchmarked against the
+    expected maximum Sharpe ratio of the search:
+
+    .. math::
+
+        DSR = PSR\left(SR_0\right)
+
+    with :math:`SR_0` computed by :func:`expected_max_sharpe_ratio` using
+    `trial_sharpe_ratio_mean=0.0`. The selected strategy meets a 95% confidence
+    requirement when :math:`DSR \geq 0.95`.
+
+    Parameters
+    ----------
+    returns : ndarray of shape (n_observations,) or (n_observations, n_assets)
+        Return series of the selected trial. For a 2D-array, each column is
+        assessed against the same benchmark derived from `trial_sharpe_ratios`.
+
+    trial_sharpe_ratios : ndarray of shape (n_trials,)
+        Sharpe ratios of every trial evaluated by the search, not only the
+        selected one, since their count and dispersion set the benchmark. They
+        must use the same risk-free rate as `returns`.
+
+    risk_free_rate : float, default=0.0
+        Risk-free rate used to compute the excess mean of `returns`.
+
+    Returns
+    -------
+    value : float or ndarray of shape (n_assets,)
+        Estimated probability that the true Sharpe ratio of the selected trial
+        is greater than zero after accounting for selection across trials.
+        If `returns` is a 1D-array, the result is a float.
+        If `returns` is a 2D-array, the result is a ndarray of shape (n_assets,).
+
+    Raises
+    ------
+    ValueError
+        If `trial_sharpe_ratios` is not a 1D-array, is empty after dropping NaNs,
+        or contains infinite values.
+
+    Notes
+    -----
+    All quantities are per-period, not annualized, and `trial_sharpe_ratios` must
+    share the frequency of `returns`.
+
+    The benchmark assumes independent, normally distributed trial Sharpe ratios
+    and uses the number of non-NaN trials as the independent trial count. Positively
+    correlated trials, such as a dense grid of similar parameter combinations,
+    may therefore lead to an overly conservative adjustment.
+
+    See Also
+    --------
+    expected_max_sharpe_ratio
+    probabilistic_sharpe_ratio
+
+    References
+    ----------
+    .. [1] "The Deflated Sharpe Ratio: Correcting for Selection Bias, Backtest
+        Overfitting, and Non-Normality".
+        Bailey, D. and Lopez de Prado, M. (2014)
+    """
+    trial_sharpe_ratios = np.asarray(trial_sharpe_ratios, dtype=float)
+    if trial_sharpe_ratios.ndim != 1:
+        raise ValueError("trial_sharpe_ratios must be a 1D array")
+    if np.isinf(trial_sharpe_ratios).any():
+        raise ValueError("trial_sharpe_ratios must not contain infinite values")
+    trial_sharpe_ratios = trial_sharpe_ratios[~np.isnan(trial_sharpe_ratios)]
+    n_trials = len(trial_sharpe_ratios)
+    if n_trials == 0:
+        raise ValueError("trial_sharpe_ratios must contain at least one finite value")
+    benchmark_sharpe_ratio = expected_max_sharpe_ratio(
+        n_trials=n_trials,
+        trial_sharpe_ratio_std=(
+            float(standard_deviation(trial_sharpe_ratios)) if n_trials > 1 else 0.0
+        ),
+    )
+    return probabilistic_sharpe_ratio(
+        returns,
+        benchmark_sharpe_ratio=benchmark_sharpe_ratio,
+        risk_free_rate=risk_free_rate,
+    )
 
 
 def _prepare_weighted_returns(
@@ -1449,17 +1823,55 @@ def _weighted_variance(
     )
     if len(returns) == 0:
         return np.full(returns.shape[1:], np.nan)[()]
+    correction = None if biased else _weighted_variance_correction(sample_weight)
     if min_acceptable_return is None:
-        min_acceptable_return = _weighted_sum(returns, sample_weight=sample_weight)
-    deviations = returns - min_acceptable_return
+        if correction is not None and np.any(correction < np.sqrt(np.finfo(float).eps)):
+            # Subtracting the dominant-weight observation before centering prevents
+            # rounding error in near-unit weights from being amplified by a tiny
+            # variance correction.
+            if sample_weight.ndim == 1:
+                dominant_return = returns[int(np.argmax(sample_weight))]
+            else:
+                dominant_return = returns[
+                    np.argmax(sample_weight, axis=0), np.arange(returns.shape[1])
+                ]
+            shifted_returns = returns - dominant_return
+            deviations = shifted_returns - _weighted_sum(
+                shifted_returns, sample_weight=sample_weight
+            )
+        else:
+            deviations = returns - _weighted_sum(returns, sample_weight=sample_weight)
+    else:
+        deviations = returns - min_acceptable_return
     if downside:
         np.minimum(deviations, 0.0, out=deviations)
     np.square(deviations, out=deviations)
     result = _weighted_sum(deviations, sample_weight=sample_weight)
     if biased:
         return result
-    correction = 1.0 - _weighted_sum(sample_weight, sample_weight=sample_weight)
     return result / np.where(correction == 0, np.nan, correction)
+
+
+def _normalize_zero(value: float | FloatArray) -> float | FloatArray:
+    """Convert negative zero to positive zero.
+
+    In NumPy, dividing a positive excess return by `-0.0` produces negative infinity,
+    which gives the risk-adjusted ratio the wrong sign.
+
+    Parameters
+    ----------
+    value : float or ndarray of shape (n_assets,)
+        The risk measure for a single return series or one value per asset.
+
+    Returns
+    -------
+    normalized : float or ndarray of shape (n_assets,)
+        The input with each `-0.0` replaced by `+0.0`. All other values remain
+        unchanged.
+    """
+    # We use integer zero because adding 0.0 can round large integers and raises
+    # TypeError for Decimal values.
+    return value + 0
 
 
 def _tail_risk(
@@ -1673,7 +2085,7 @@ def _weighted_evar(
     probabilities = _normalize_sample_weight(np.exp(log_probabilities))
     risk_tolerance = 1e-12
     if np.sqrt(-0.5 * log_tail) <= risk_tolerance:
-        return probabilities @ losses
+        return float(probabilities @ losses)
 
     def evaluate(log_inverse_temperature: float) -> tuple[float, float]:
         """Return the EVaR objective and a value with its derivative's sign."""

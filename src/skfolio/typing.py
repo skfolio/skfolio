@@ -7,12 +7,15 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, Literal, TypeAlias, Union
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypeVar, Union
 
 import cvxpy as cp
 import numpy as np
 import numpy.typing as npt
 import plotly.graph_objects as go
+import scipy.sparse as sps
+from sklearn.base import BaseEstimator
+from sklearn.frozen import FrozenEstimator
 
 if TYPE_CHECKING:
     from skfolio.measures import (
@@ -28,9 +31,11 @@ __all__ = [
     "AnyArray",
     "ArrayLike",
     "BoolArray",
+    "CSRArray",
     "CSTransformer",
     "ConstraintFunction",
     "CvxMeasure",
+    "Estimator",
     "ExpressionFunction",
     "Factor",
     "Fallback",
@@ -47,6 +52,7 @@ __all__ = [
     "Result",
     "RiskResult",
     "Scoring",
+    "SparseArray",
     "StrArray",
     "Tags",
     "Target",
@@ -61,7 +67,15 @@ ObjArray: TypeAlias = npt.NDArray[np.object_]
 StrArray: TypeAlias = npt.NDArray[np.str_]
 AnyArray: TypeAlias = npt.NDArray[Any]
 
+# Scipy
+SparseArray: TypeAlias = sps.sparray
+CSRArray: TypeAlias = sps.csr_array
+
 # Skfolio
+_EstimatorT = TypeVar("_EstimatorT", bound=BaseEstimator)
+# Estimator[T] accepts an instance of T directly or wrapped in a FrozenEstimator.
+Estimator: TypeAlias = _EstimatorT | FrozenEstimator
+
 Measure: TypeAlias = Union[
     "PerfMeasure", "RiskMeasure", "ExtraRiskMeasure", "RatioMeasure"
 ]

@@ -13,6 +13,7 @@ import sklearn.base as skb
 import sklearn.utils.metadata_routing as skm
 import sklearn.utils.validation as skv
 
+import skfolio.typing as skt
 from skfolio.prior import BasePrior
 from skfolio.typing import ArrayLike, FloatArray
 from skfolio.uncertainty_set._model import (
@@ -32,10 +33,10 @@ class BaseMuUncertaintySet(skb.BaseEstimator, ABC):
     """
 
     uncertainty_set_: UncertaintySet
-    prior_estimator_: BasePrior
+    prior_estimator_: skt.Estimator[BasePrior]
 
     @abstractmethod
-    def __init__(self, prior_estimator: BasePrior | None = None) -> None:
+    def __init__(self, prior_estimator: skt.Estimator[BasePrior] | None = None) -> None:
         self.prior_estimator = prior_estimator
 
     def get_metadata_routing(self) -> skm.MetadataRouter:
@@ -95,10 +96,10 @@ class BaseCovarianceUncertaintySet(skb.BaseEstimator, ABC):
     """
 
     uncertainty_set_: UncertaintySet | CompactCovarianceUncertaintySet
-    prior_estimator_: BasePrior
+    prior_estimator_: skt.Estimator[BasePrior]
 
     @abstractmethod
-    def __init__(self, prior_estimator: BasePrior | None = None) -> None:
+    def __init__(self, prior_estimator: skt.Estimator[BasePrior] | None = None) -> None:
         self.prior_estimator = prior_estimator
 
     def _validate_X_y(

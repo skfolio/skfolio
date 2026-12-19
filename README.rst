@@ -21,7 +21,7 @@
 .. |CI/CD| image:: https://img.shields.io/github/actions/workflow/status/skfolio/skfolio/release.yml.svg?logo=github
    :target: https://github.com/skfolio/skfolio/actions
 
-.. |Downloads| image:: https://static.pepy.tech/badge/skfolio
+.. |Downloads| image:: https://img.shields.io/pepy/dt/skfolio?color=blue
    :target: https://pepy.tech/project/skfolio
 
 .. |Ruff| image:: https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json
@@ -39,7 +39,7 @@
 .. |Discord| image:: https://img.shields.io/badge/Discord-Join%20Chat-5865F2?logo=discord&logoColor=white
    :target: https://discord.gg/Bu7EtNYugS
 
-.. |DOI| image:: https://zenodo.org/badge/731792488.svg
+.. |DOI| image:: https://img.shields.io/badge/DOI-10.5281%2Fzenodo.16148630-blue.svg
    :target: https://doi.org/10.5281/zenodo.16148630
 
 
@@ -53,10 +53,9 @@
 
 .. skfolio-shared-introduction-start
 
-**skfolio** is a Python library for portfolio optimization, factor model construction,
-and risk management built on top of scikit-learn. It offers a unified interface and
-tools compatible with scikit-learn to build, fine-tune, cross-validate, and stress-test
-portfolio models.
+**skfolio** is a Python library for portfolio optimization and risk models, built on
+scikit-learn. It offers a unified interface and tools compatible with scikit-learn to
+build, fine-tune, cross-validate, and stress-test portfolio and factor models.
 
 It is distributed under the open-source 3-Clause BSD license.
 
@@ -134,7 +133,7 @@ MVO out-of-sample (DeMiguel, 2007).
 Numerous approaches have been developed to alleviate these shortcomings (shrinkage,
 additional constraints, regularization, uncertainty set, higher moments, Bayesian
 approaches, coherent risk measures, left-tail risk optimization, distributionally robust
-optimization, factor model, risk-parity, hierarchical clustering, ensemble methods,
+optimization, factor model, risk-parity, hierarchical allocation, ensemble methods,
 pre-selection, etc.).
 
 Given the large number of methods, and the fact that they can be combined, there is a
@@ -158,7 +157,7 @@ Available models
         * Maximum Diversification
         * Distributionally Robust CVaR
         * Benchmark Tracker
-    * Clustering:
+    * Hierarchical Allocation:
         * Hierarchical Risk Parity
         * Hierarchical Equal Risk Contribution
         * Schur Complementary Allocation
@@ -530,7 +529,7 @@ Grid Search on Embedded Parameters
 
     gs = GridSearchCV(
         estimator=model,
-        cv=KFold(n_splits=5, shuffle=False),
+        cv=WalkForward(train_size=252, test_size=60),
         n_jobs=-1,
         param_grid={
             "risk_measure": [
@@ -541,11 +540,14 @@ Grid Search on Embedded Parameters
             "prior_estimator__mu_estimator__half_life": [10, 20, 30, 40],
         },
     )
-    gs.fit(X)
+    gs.fit(X_train)
 
     best_model = gs.best_estimator_
 
     print(best_model.weights_)
+
+    portfolio = best_model.predict(X_test)
+    print(portfolio.summary())
 
 
 Black & Litterman Model
@@ -744,9 +746,9 @@ Combinatorial Purged Cross-Validation
 
     cv = CombinatorialPurgedCV(n_folds=10, n_test_folds=2)
 
-    print(cv.summary(X_train))
+    print(cv.summary(X_test))
 
-    population = cross_val_predict(model, X_train, cv=cv)
+    population = cross_val_predict(model, X_test, cv=cv)
 
     population.plot_distribution(
         measure_list=[RatioMeasure.SHARPE_RATIO, RatioMeasure.SORTINO_RATIO]
@@ -910,31 +912,40 @@ If you use `skfolio` in a scientific publication, we would appreciate citations:
         @software{skfolio,
           title     = {skfolio},
           author    = {Delatte, Hugo and Nicolini, Carlo and Manzi, Matteo},
-          version   = {1.0.0},
           year      = {2026},
           doi       = {10.5281/zenodo.16148630},
           url       = {https://doi.org/10.5281/zenodo.16148630}
         }
 
-The above uses the concept DOI, which always resolves to the latest release.
-If you need precise reproducibility, especially for journals or conferences that require
-it, you can cite the version-specific DOI for the exact release you used. To find it,
-go to our `Zenodo project page <https://doi.org/10.5281/zenodo.16148630>`_, locate the
-release you wish to reference (e.g. "v1.0.0"), and copy the DOI listed next to that
-version.
+The citation above refers to skfolio across all versions. Its concept DOI resolves
+to the latest version archived on Zenodo.
+
+For reproducible research, we recommend citing the specific release you used. Visit
+the `Zenodo project page <https://doi.org/10.5281/zenodo.16148630>`_, select that
+release, and use its citation so that the DOI, version, and publication date
+correspond to the same release.
 
 **The paper:**
 
 .. code-block:: bibtex
 
-        @article{nicolini2025skfolio,
-          title         = {skfolio: Portfolio Optimization in Python},
-          author        = {Nicolini, Carlo and Manzi, Matteo and Delatte, Hugo},
-          journal       = {arXiv preprint arXiv:2507.04176},
-          year          = {2025},
-          eprint        = {2507.04176},
-          archivePrefix = {arXiv},
-          url           = {https://arxiv.org/abs/2507.04176}
+        @inproceedings{nicolini2025skfolio,
+          title     = {{skfolio}: Portfolio Optimization in {Python}},
+          author    = {Nicolini, Carlo and Manzi, Matteo and Delatte, Hugo},
+          booktitle = {Proceedings of the International Research and Industry Symposium on {AI} ({IRIS-AI} 25)},
+          editor    = {Knorozova, Nadezda Alexandrovna and Ronca, Alessandro},
+          publisher = {Associazione Culturale IRIS-AI},
+          year      = {2025},
+          pages     = {35--41},
+          doi       = {10.65236/iris-ai/proceedings/2025/article/3},
+          url       = {https://iris-ai.org/proceedings/2025/article/3}
         }
 
 .. skfolio-shared-body-end
+
+Repository mirror
+~~~~~~~~~~~~~~~~~
+
+The project is also mirrored on `AtomGit <https://gitcode.com/skfolio/skfolio>`_.
+`GitHub <https://github.com/skfolio/skfolio>`_ remains the primary repository for
+development and contributions.

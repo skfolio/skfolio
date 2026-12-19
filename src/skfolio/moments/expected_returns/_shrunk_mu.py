@@ -17,6 +17,7 @@ import numpy as np
 import sklearn.utils.metadata_routing as skm
 import sklearn.utils.validation as skv
 
+import skfolio.typing as skt
 from skfolio.moments.covariance import BaseCovariance, EmpiricalCovariance
 from skfolio.moments.expected_returns._base import BaseMu
 from skfolio.typing import ArrayLike, FloatArray
@@ -69,6 +70,9 @@ class ShrunkMu(BaseMu):
         * James-Stein
         * Bayes-Stein
         * Bodnar Okhrin Parolya
+
+    For James-Stein, we clip the shrinkage weight :math:`\beta` to :math:`[0, 1]`
+    following Meucci [1]_.
 
     Parameters
     ----------
@@ -129,14 +133,14 @@ class ShrunkMu(BaseMu):
         Bodnar, Okhrin and Parolya (2019)
     """
 
-    covariance_estimator_: BaseCovariance
+    covariance_estimator_: skt.Estimator[BaseCovariance]
     mu_target_: FloatArray
     alpha_: float
     beta_: float
 
     def __init__(
         self,
-        covariance_estimator: BaseCovariance | None = None,
+        covariance_estimator: skt.Estimator[BaseCovariance] | None = None,
         vol_weighted_target: bool = False,
         method: ShrunkMuMethods = ShrunkMuMethods.JAMES_STEIN,
     ) -> None:
@@ -219,12 +223,18 @@ class ShrunkMu(BaseMu):
         # Calculate Estimators
         match self.method:
             case ShrunkMuMethods.JAMES_STEIN:
-                eigenvalues = np.linalg.eigvalsh(covariance)
-                self.beta_ = (
-                    (np.sum(eigenvalues) - 2 * np.max(eigenvalues))
-                    / np.sum((sample_mu - self.mu_target_) ** 2)
-                    / n_observations
-                )
+                squared_distance = np.sum((sample_mu - self.mu_target_) ** 2)
+                if squared_distance == 0:
+                    # Any weight gives the same estimate when the means coincide.
+                    self.beta_ = 0.0
+                else:
+                    eigenvalues = np.linalg.eigvalsh(covariance)
+                    beta = (
+                        (np.sum(eigenvalues) - 2 * np.max(eigenvalues))
+                        / squared_distance
+                        / n_observations
+                    )
+                    self.beta_ = float(np.clip(beta, 0.0, 1.0))
                 self.alpha_ = 1 - self.beta_
             case ShrunkMuMethods.BAYES_STEIN:
                 if cov_inv is None:
@@ -246,7 +256,7 @@ class ShrunkMu(BaseMu):
                 self.alpha_ = (
                     (u - n_assets / (n_observations - n_assets)) * w - v**2
                 ) / (u * w - v**2)
-                self.beta_ = (1 - self.alpha_) * v / u
+                self.beta_ = (1 - self.alpha_) * v / w
             # The type check above and the exhaustive enum cases cover all inputs.
             case _:  # pragma: no cover
                 raise ValueError(f"method {self.method} is not valid")

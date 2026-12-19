@@ -9,8 +9,10 @@ from __future__ import annotations
 from typing import ClassVar
 
 import numpy as np
+import pandas as pd
 import pytest
 from sklearn import config_context
+from sklearn.model_selection import GridSearchCV, TimeSeriesSplit
 
 from skfolio._constants import (
     _BENCHMARK_WEIGHTS,
@@ -19,9 +21,15 @@ from skfolio._constants import (
     _IDIO_VARIANCES,
     _REGRESSION_WEIGHTS,
 )
-from skfolio.distance import CovarianceDistance
+from skfolio.containers import Graph, GraphSeries
+from skfolio.descriptor import EWMarketBeta
+from skfolio.distance import CovarianceDistance, GraphDistance
 from skfolio.exceptions import DuplicateGroupsError
-from skfolio.factor_exposure import BaseFactorExposure, DerivedFactor
+from skfolio.factor_exposure import (
+    BaseFactorExposure,
+    DerivedFactor,
+    FixedWeightedFactor,
+)
 from skfolio.linear_model import CSLinearRegression
 from skfolio.moments import EWCovariance
 from skfolio.moments.variance import BaseVariance, EWVariance
@@ -35,6 +43,141 @@ from skfolio.prior._characteristics_factor_model import (
 from skfolio.utils._factor_tools import _resolve_factor_name
 
 from .conftest import make_panel, passthrough_factor
+
+
+@pytest.mark.parametrize("initially_identifiable", [False, True])
+def test_unidentifiable_beta_factor_diagnostics(initially_identifiable):
+    returns = np.full((120, 5), 0.01)
+    if initially_identifiable:
+        returns[:20] = np.random.default_rng(18).normal(0, 0.01, (20, 5))
+    panel, X = make_panel(returns)
+    factor = FixedWeightedFactor(
+        descriptors=[("beta", EWMarketBeta(half_life=0.5, min_periods=3))],
+        outlier_transformer="passthrough",
+        scoring_transformer="passthrough",
+    )
+    model = CharacteristicsFactorModel(
+        factors=[("market_beta", factor)], min_regression_assets=3
+    )
+    with pytest.raises(ValueError) as error:
+        model.fit(X, characteristics=panel)
+    message = str(error.value)
+    assert "market_beta" in message
+    if initially_identifiable:
+        assert "after warmup have fewer than" in message
+        assert "top NaN-exposure factors" in message
+    else:
+        assert "Factors with no finite exposures" in message
+
+
+@pytest.mark.parametrize(
+    "columns",
+    [
+        [1, 2, 3, 4],
+        ["A", "B", "C", 4],
+        ["A", "B", "C", None],
+        pd.Index(["A", "B", "C", pd.NA], dtype="string"),
+    ],
+)
+def test_invalid_investment_asset_names(columns):
+    panel, X = make_panel(np.random.default_rng(3).normal(size=(40, 4)))
+    X.columns = columns
+    model = CharacteristicsFactorModel(factors=[])
+    with pytest.raises((TypeError, ValueError), match="string"):
+        model.fit(X, characteristics=panel)
+
+
+def test_empty_investment_universe():
+    panel, X = make_panel(np.random.default_rng(3).normal(size=(40, 4)))
+    model = CharacteristicsFactorModel(factors=[])
+    with pytest.raises(ValueError):
+        model.fit(X.iloc[:, :0], characteristics=panel)
+
+
+@pytest.mark.parametrize("with_X", [False, True])
+def test_coverage_and_investment_names(with_X):
+    names = np.array(["101", "102", "103", "104"])
+    panel, X = make_panel(
+        np.random.default_rng(3).normal(size=(40, 4)), asset_names=names
+    )
+    X = X.iloc[:, [2, 0]]
+    X.columns = pd.Index(X.columns, dtype="string")
+    original_columns = X.columns
+    model = CharacteristicsFactorModel(factors=[])
+    model._validate_data(
+        X=X if with_X else None,
+        characteristics=panel,
+        currency_excess_returns=None,
+        first_call=True,
+    )
+    np.testing.assert_array_equal(model.asset_names_, names)
+    np.testing.assert_array_equal(
+        model.feature_names_in_, names[[2, 0]] if with_X else names
+    )
+    assert X.columns is original_columns
+    if with_X:
+        np.testing.assert_array_equal(model._investment_idx_in_coverage, [2, 0])
+        with pytest.raises(ValueError, match="same order"):
+            model._validate_data(
+                X=X.iloc[:, ::-1],
+                characteristics=panel,
+                currency_excess_returns=None,
+                first_call=False,
+            )
+        with pytest.warns(UserWarning, match="does not have valid feature names"):
+            model._validate_data(
+                X=X.set_axis([0, 1], axis=1),
+                characteristics=panel,
+                currency_excess_returns=None,
+                first_call=False,
+            )
+        np.testing.assert_array_equal(model.feature_names_in_, names[[2, 0]])
+    else:
+        assert model._investment_idx_in_coverage is None
+
+
+def test_panel_observation_counts_and_duplicate_targets():
+    panel, X = make_panel(np.random.default_rng(3).normal(size=(40, 4)))
+    model = CharacteristicsFactorModel(factors=[], exposure_lag=0)
+    with pytest.raises(ValueError, match="inconsistent numbers of samples"):
+        model.fit(X[:20], characteristics=panel)
+    with pytest.raises(ValueError, match="unique"):
+        model.fit(X.iloc[:, [0, 0]], characteristics=panel)
+
+
+@pytest.mark.parametrize("graph_distance", [False, True])
+def test_panel_grid_search_routing(graph_distance):
+    rng = np.random.default_rng(18)
+    beta = np.broadcast_to(np.linspace(0.5, 1.5, 8), (120, 8)).copy()
+    returns = beta * rng.normal(0, 0.01, (120, 1)) + rng.normal(0, 0.01, beta.shape)
+    panel, X = make_panel(returns, extra_fields={"beta": beta})
+    prior = CharacteristicsFactorModel(
+        factors=[("beta", passthrough_factor("beta", family="market"))],
+        benchmark_mcap_power=0,
+        regression_mcap_power=0,
+        min_regression_assets=4,
+        factor_prior_estimator=EmpiricalPrior(),
+        idio_variance_estimator=EWVariance(min_observations=10),
+    )
+    distance = None
+    if graph_distance:
+        graph = Graph(np.eye(8), nodes=panel.asset_names)
+        graphs = GraphSeries([graph] * len(panel), observations=panel.observations)
+        distance = GraphDistance()
+    with config_context(enable_metadata_routing=True):
+        model = HierarchicalRiskParity(
+            prior_estimator=prior, distance_estimator=distance
+        )
+        search = GridSearchCV(
+            model, {}, cv=TimeSeriesSplit(2), refit=False, error_score="raise"
+        )
+        metadata = {"characteristics": panel}
+        if graph_distance:
+            metadata["graphs"] = graphs
+            with pytest.raises(ValueError, match="same number of observations"):
+                model.fit(X, characteristics=panel, graphs=graphs[:20])
+        search.fit(X, **metadata)
+    assert np.isfinite(search.cv_results_["mean_test_score"]).all()
 
 
 class WeightedEmpiricalPrior(EmpiricalPrior):
@@ -532,94 +675,43 @@ class TestNeutralizeExposureValidation:
         valid_size[3, 1] = False
         assert np.all(np.isfinite(exp[:, :, 1][valid_size]))
 
-    def test_overlap_self_neutralization_raises(self):
-        """`{'momentum': ['momentum']}` is direct self-neutralization."""
+    @pytest.mark.parametrize(
+        "neutralize_against,match",
+        [
+            pytest.param(
+                {"momentum": ["momentum"]},
+                "overlap",
+                id="overlap_self_neutralization_raises",
+            ),
+            pytest.param(
+                {"style": ["style"]},
+                "overlap",
+                id="overlap_family_self_neutralization_raises",
+            ),
+            pytest.param(
+                {"style": ["momentum"]}, "overlap", id="overlap_family_vs_member_raises"
+            ),
+            pytest.param(
+                {"style": ["style", "industry"]},
+                "overlap",
+                id="overlap_mixed_family_and_factor_raises",
+            ),
+            pytest.param(
+                {"nonexistent": ["industry"]}, "'nonexistent'", id="unknown_key_raises"
+            ),
+            pytest.param(
+                {"style": ["nonexistent"]}, "'nonexistent'", id="unknown_target_raises"
+            ),
+        ],
+    )
+    def test_invalid_neutralization(self, neutralize_against, match):
         rng = np.random.default_rng(42)
         exp = self._make_exposures(rng, self.N_OBS, self.N_ASSETS, 5)
         wt = self._make_weights(self.N_OBS, self.N_ASSETS)
-
-        with pytest.raises(ValueError, match="overlap"):
+        with pytest.raises(ValueError, match=match):
             _neutralize_exposures(
                 cs_regressor=self._regressor(),
-                neutralize_against={"momentum": ["momentum"]},
-                exposures=exp,
-                benchmark_weights=wt,
-                factor_names=self.FACTOR_NAMES,
-                factor_families=self.FACTOR_FAMILIES,
-            )
-
-    def test_overlap_family_self_neutralization_raises(self):
-        """`{'style': ['style']}` is family-level self-neutralization."""
-        rng = np.random.default_rng(42)
-        exp = self._make_exposures(rng, self.N_OBS, self.N_ASSETS, 5)
-        wt = self._make_weights(self.N_OBS, self.N_ASSETS)
-
-        with pytest.raises(ValueError, match="overlap"):
-            _neutralize_exposures(
-                cs_regressor=self._regressor(),
-                neutralize_against={"style": ["style"]},
-                exposures=exp,
-                benchmark_weights=wt,
-                factor_names=self.FACTOR_NAMES,
-                factor_families=self.FACTOR_FAMILIES,
-            )
-
-    def test_overlap_family_vs_member_raises(self):
-        """`{'style': ['momentum']}` overlaps because momentum is in style."""
-        rng = np.random.default_rng(42)
-        exp = self._make_exposures(rng, self.N_OBS, self.N_ASSETS, 5)
-        wt = self._make_weights(self.N_OBS, self.N_ASSETS)
-
-        with pytest.raises(ValueError, match="overlap"):
-            _neutralize_exposures(
-                cs_regressor=self._regressor(),
-                neutralize_against={"style": ["momentum"]},
-                exposures=exp,
-                benchmark_weights=wt,
-                factor_names=self.FACTOR_NAMES,
-                factor_families=self.FACTOR_FAMILIES,
-            )
-
-    def test_overlap_mixed_family_and_factor_raises(self):
-        """`{'style': ['style', 'industry']}` overlaps on style members."""
-        rng = np.random.default_rng(42)
-        exp = self._make_exposures(rng, self.N_OBS, self.N_ASSETS, 5)
-        wt = self._make_weights(self.N_OBS, self.N_ASSETS)
-
-        with pytest.raises(ValueError, match="overlap"):
-            _neutralize_exposures(
-                cs_regressor=self._regressor(),
-                neutralize_against={"style": ["style", "industry"]},
-                exposures=exp,
-                benchmark_weights=wt,
-                factor_names=self.FACTOR_NAMES,
-                factor_families=self.FACTOR_FAMILIES,
-            )
-
-    def test_unknown_key_raises(self):
-        rng = np.random.default_rng(42)
-        exp = self._make_exposures(rng, self.N_OBS, self.N_ASSETS, 5)
-        wt = self._make_weights(self.N_OBS, self.N_ASSETS)
-
-        with pytest.raises(ValueError, match="'nonexistent'"):
-            _neutralize_exposures(
-                cs_regressor=self._regressor(),
-                neutralize_against={"nonexistent": ["industry"]},
-                exposures=exp,
-                benchmark_weights=wt,
-                factor_names=self.FACTOR_NAMES,
-                factor_families=self.FACTOR_FAMILIES,
-            )
-
-    def test_unknown_target_raises(self):
-        rng = np.random.default_rng(42)
-        exp = self._make_exposures(rng, self.N_OBS, self.N_ASSETS, 5)
-        wt = self._make_weights(self.N_OBS, self.N_ASSETS)
-
-        with pytest.raises(ValueError, match="'nonexistent'"):
-            _neutralize_exposures(
-                cs_regressor=self._regressor(),
-                neutralize_against={"style": ["nonexistent"]},
+                neutralize_against=neutralize_against,
                 exposures=exp,
                 benchmark_weights=wt,
                 factor_names=self.FACTOR_NAMES,

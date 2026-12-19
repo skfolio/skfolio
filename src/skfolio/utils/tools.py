@@ -15,6 +15,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from enum import Enum
 from functools import wraps
 from inspect import signature
+from itertools import compress
 from numbers import Integral, Real
 from types import FunctionType, MethodType
 from typing import Any, Literal, TypeGuard
@@ -24,6 +25,7 @@ import pandas as pd
 import scipy.sparse as sp
 import sklearn as sk
 import sklearn.base as skb
+from sklearn.frozen import FrozenEstimator
 from sklearn.utils import Bunch
 
 from skfolio._constants import _PASSTHROUGH
@@ -164,6 +166,65 @@ def _make_key(args: tuple, kwds: dict[str, Any]) -> int:
     return hash(key)
 
 
+def _is_arraylike(value: Any) -> bool:  # noqa: ANN401  # array or sequence protocol
+    """Return whether a value exposes an array or sequence interface.
+
+    Parameters
+    ----------
+    value : object
+        Value to inspect.
+
+    Returns
+    -------
+    is_arraylike : bool
+        Whether `value` has a `__len__`, `shape`, or `__array__` attribute.
+        This includes sparse matrices and sparse arrays.
+    """
+    return (
+        hasattr(value, "__len__")
+        or hasattr(value, "shape")
+        or hasattr(value, "__array__")
+    )
+
+
+def _num_samples(value: Any) -> int:  # noqa: ANN401  # sparse, pandas or array-like
+    """Return the number of observations in an array-like value.
+
+    Parameters
+    ----------
+    value : array-like or sparse matrix
+        Input whose first dimension represents observations. Values exposing only the
+        `__array__` interface are converted to a NumPy array.
+
+    Returns
+    -------
+    n_samples : int
+        Size of the first dimension when `shape[0]` is an integer, or the length of
+        `value` otherwise.
+
+    Raises
+    ------
+    TypeError
+        If `value` has a callable `fit` method, is zero-dimensional, or has no valid
+        length.
+    """
+    if callable(getattr(value, "fit", None)):
+        # An estimator's length can count its components rather than observations.
+        raise TypeError("Expected an array-like value, not an estimator")
+
+    if not hasattr(value, "__len__") and not hasattr(value, "shape"):
+        value = np.asarray(value)
+
+    shape = getattr(value, "shape", None)
+    if shape is not None:
+        if len(shape) == 0:
+            raise TypeError("Input must have at least one dimension")
+        if isinstance(shape[0], Integral):
+            return int(shape[0])
+
+    return len(value)
+
+
 def _make_indexable(iterable: Any) -> Any:  # noqa: ANN401  # sparse, pandas or array-like
     """Ensure iterable supports indexing or convert to an indexable variant.
 
@@ -198,33 +259,54 @@ def _check_method_params(
         Data array.
 
     params : dict
-        Dictionary containing the parameters passed to the method.
+        Dictionary containing the parameters passed to the method. Array-like or
+        sparse values with one entry per observation are sliced with `X`. Other
+        values are passed through unchanged for the receiving method to validate.
 
-    indices : ndarray, slice,, optional
+    indices : ndarray, slice, optional
         Indices or slice to be selected if the parameter has the same size as `X`.
 
     axis : int, default=0
         The axis along which `X` will be sub-sampled. `axis=0` will select rows while
-        `axis=1` will select columns.
+        `axis=1` will select columns. With `axis=1`, one-dimensional metadata has one
+        value per observation and is returned unchanged. Ragged observation
+        sequences are also preserved because they have no shared asset axis.
+        Rectangular metadata with more dimensions must have one column per asset.
 
     Returns
     -------
     method_params_validated : dict
-        Validated parameters. We ensure that the values support indexing.
+        Parameters with sample-aligned values made indexable and sliced.
     """
-    n_observations = X.shape[0]
-    method_params_validated = {}
+    n_observations = _num_samples(X)
+    method_params_validated = params.copy()
     for param_key, param_value in params.items():
-        if param_value.shape[0] != n_observations:
-            raise ValueError(
-                f"param_key has wrong number of observations, "
-                f"received={param_value.shape[0]}, "
-                f"expected={n_observations}"
-            )
-        method_params_validated[param_key] = _make_indexable(param_value)
+        if (
+            not _is_arraylike(param_value)
+            or _num_samples(param_value) != n_observations
+        ):
+            continue
+
+        param_value = _make_indexable(param_value)
+        method_params_validated[param_key] = param_value
+
+        if indices is None:
+            continue
+
+        if axis == 1:
+            if not hasattr(param_value, "shape"):
+                try:
+                    param_value = np.asarray(param_value)
+                except ValueError:
+                    # Ragged observation payloads have no shared asset axis.
+                    continue
+            if param_value.ndim < 2:
+                continue
+
         method_params_validated[param_key] = safe_indexing(
-            X=method_params_validated[param_key], indices=indices, axis=axis
+            param_value, indices=indices, axis=axis
         )
+
     return method_params_validated
 
 
@@ -238,10 +320,12 @@ def safe_indexing(
     Parameters
     ----------
     X : array-like, sparse matrix, DataFrame or AssetPanel
-        Data from which to sample rows.
+        Data from which to sample rows or columns. Lists and tuples support row
+        indexing.
 
-    indices : array-like, slice, or None
-        Indices, slice, or None. When `None`, the entire data is returned.
+    indices : int, array-like, slice, or None
+        An integer, integer indices, a boolean mask, slice, or None.
+        When `None`, the entire data is returned.
         When a `slice`, standard Python slicing is used (zero-copy for
         NumPy arrays and :class:`~skfolio.containers.AssetPanel`).
 
@@ -252,18 +336,36 @@ def safe_indexing(
     Returns
     -------
     subset :
-        Subset of X on axis 0.
+        Subset of X along the selected axis.
     """
     if indices is None:
         return X
+
     if isinstance(indices, slice):
         if axis == 0:
             return X[indices]
+        if hasattr(X, "iloc"):
+            return X.iloc[:, indices]
         return X[:, indices]
+
     if hasattr(X, "iloc"):
-        return X.take(indices, axis=axis)
+        if not np.isscalar(indices):
+            indices_array = np.asarray(indices)
+            # Nullable boolean arrays become object arrays during conversion.
+            if getattr(indices, "dtype", indices_array.dtype).kind != "b":
+                return X.take(indices_array, axis=axis)
+            indices = indices_array
+        return X.iloc[indices] if axis == 0 else X.iloc[:, indices]
+
     if axis == 0:
-        return X[indices]
+        if hasattr(X, "shape") or np.isscalar(indices):
+            return X[indices]
+        # Sequence indexing preserves ragged values and mixed element types.
+        indices_array = np.asarray(indices)
+        if getattr(indices, "dtype", indices_array.dtype).kind == "b":
+            return list(compress(X, indices_array))
+        return [X[index] for index in indices_array]
+
     return X[:, indices]
 
 
@@ -311,6 +413,10 @@ def safe_split(
 
 def cache_method(cache_name: str) -> Callable:
     """Decorator that caches class method results into a class dictionary.
+
+    Cache keys are built from the raw positional and keyword arguments, so
+    cached methods should use positional-only parameters (`/`) when callers
+    could otherwise mix positional and keyword forms.
 
     Parameters
     ----------
@@ -563,36 +669,98 @@ def _normalize_sample_weight(weights: FloatArray) -> FloatArray:
         return weights / total
 
 
+def _weighted_variance_correction(sample_weight: FloatArray) -> float | FloatArray:
+    """Return the unbiased variance correction for normalized observation weights.
+
+    Parameters
+    ----------
+    sample_weight : ndarray of shape (n_observations,) or (n_observations, n_assets)
+        Observation weights summing to one, separately for each column.
+
+    Returns
+    -------
+    correction : float or ndarray of shape (n_assets,)
+        One minus the sum of squared weights. A single positive weight gives zero.
+    """
+    correction = 1.0 - np.einsum("i...,i...->...", sample_weight, sample_weight)
+    if np.any(correction < np.sqrt(np.finfo(float).eps)):
+        # When one weight is close to one, the subtraction loses precision.
+        # The same correction is twice the sum of products of distinct pairs.
+        preceding = np.cumsum(sample_weight[:-1], axis=0)
+        return 2 * np.einsum("i...,i...->...", preceding, sample_weight[1:])
+    return correction
+
+
+def _unwrap_frozen_estimator(estimator: object) -> object:
+    """Return the underlying estimator for inspection.
+
+    Parameters
+    ----------
+    estimator : object
+        Estimator to inspect. `FrozenEstimator` wrappers can be nested.
+
+    Returns
+    -------
+    object
+        The object inside the innermost frozen wrapper, or `estimator` itself
+        for an unwrapped input. For a frozen pipeline, this is the pipeline itself.
+    """
+    while isinstance(estimator, FrozenEstimator):
+        estimator = estimator.estimator
+    return estimator
+
+
 def check_estimator(
     estimator: skb.BaseEstimator | Literal["passthrough"] | None,
     default: skb.BaseEstimator | Literal["passthrough"] | None,
     check_type: type | tuple[type, ...],
+    *,
+    allow_frozen: bool = True,
 ) -> Any:  # noqa: ANN401  # instance of check_type
     """Check the estimator type and return its cloned version if provided, otherwise
     return the default estimator.
 
     Parameters
     ----------
-    estimator : BaseEstimator | "passthrough", optional
-        Estimator.
+    estimator : BaseEstimator, "passthrough" or None
+        Estimator to validate.
 
-    default : BaseEstimator | "passthrough", optional
+    default : BaseEstimator, "passthrough" or None
         Default estimator to return when `estimator` is `None`.
 
     check_type : type or tuple of type
-        Expected type of the estimator to check against.
+        Accepted estimator types. For a `FrozenEstimator`, we check the type
+        of the wrapped estimator.
+
+    allow_frozen : bool, default=True
+        Whether to accept a `FrozenEstimator`.
 
     Returns
     -------
-    estimator : Estimator | "passthrough"
-        The checked estimator or the default.
+    estimator : BaseEstimator, "passthrough" or None
+        A clone of the estimator, the string `"passthrough"`, or `default`. Cloning a
+        `FrozenEstimator` returns the same wrapper.
+
+    Raises
+    ------
+    TypeError
+        If the estimator has an unexpected type or a frozen estimator is supplied when
+        `allow_frozen=False`.
     """
     if estimator is None:
         return default
+
     if estimator == _PASSTHROUGH:
         return _PASSTHROUGH
-    if not isinstance(estimator, check_type):
-        raise TypeError(f"Expected type {check_type}, got {type(estimator)}")
+
+    inner = _unwrap_frozen_estimator(estimator)
+    if not isinstance(inner, check_type):
+        raise TypeError(f"Expected type {check_type}, got {type(inner)}")
+
+    if not allow_frozen and isinstance(estimator, FrozenEstimator):
+        raise TypeError(
+            f"This parameter does not accept a frozen {type(inner).__name__}."
+        )
     return sk.clone(estimator)
 
 
@@ -907,10 +1075,11 @@ def format_measure(x: float, percent: bool = False) -> str:
     Returns
     -------
     formatted : str
-        Formatted string.
+        Formatted string. NaN and infinite values are returned as `"nan"`, `"inf"`
+        or `"-inf"`.
     """
-    if np.isnan(x):
-        return str(x)
+    if not np.isfinite(x):
+        return str(float(x))
     if percent:
         xn = x * 100
         f = "%"
@@ -935,9 +1104,9 @@ def optimal_rounding_decimals(x: float) -> int:
     Returns
     -------
     n : int
-        Rounding decimal number.
+        Rounding decimal number. Zero and non-finite values use 2 decimals.
     """
-    if np.isclose(x, 0.0):
+    if not np.isfinite(x) or np.isclose(x, 0.0):
         return 2
     return min(6, max(int(-np.log10(abs(x))) + 2, 2))
 
@@ -1067,7 +1236,7 @@ def fit_and_predict(
 
     X, y = safe_split(X, y, indices=column_indices, axis=1)
     X_train, y_train = safe_split(X, y, indices=train, axis=0)
-    if y_train is None:
+    if y_train is None and not isinstance(estimator, FrozenEstimator):
         estimator.fit(X_train, **fit_params)
     else:
         estimator.fit(X_train, y_train, **fit_params)
@@ -1104,6 +1273,9 @@ def default_asset_names(n_assets: int) -> StrArray:
 def deduplicate_names(names: Iterable[str]) -> list[str]:
     """Rename duplicated names by appending "_{duplicate_nb}" at the end.
 
+    Preserve the first occurrence of each name. Suffixes start at 1 and skip
+    names present anywhere in the input or already generated for a duplicate.
+
     This function is inspired by the pandas function `_maybe_dedup_names`.
 
     Parameters
@@ -1114,14 +1286,18 @@ def deduplicate_names(names: Iterable[str]) -> list[str]:
     Returns
     -------
     names : list[str]
-        Deduplicate names.
+        Unique names in the original order.
     """
     names = list(names)
+    taken = set(names)
     counts = {}
     for i, col in enumerate(names):
         cur_count = counts.get(col, 0)
         if cur_count > 0:
+            while f"{col}_{cur_count}" in taken:
+                cur_count += 1
             names[i] = f"{col}_{cur_count}"
+            taken.add(names[i])
         counts[col] = cur_count + 1
     return names
 
@@ -1202,22 +1378,33 @@ def half_life_to_decay_factor(half_life: float) -> float:
     ----------
     half_life : float
         Half-life in number of observations. This is the number of observations
-        for the weight to decay to 50%. Must be positive.
+        for the weight to decay to 50%. Must be finite and positive.
 
     Returns
     -------
     decay_factor : float
         The exponential decay factor (:math:`\lambda`), satisfying
-        :math:`0 < \lambda < 1`.
+        :math:`0 \leq \lambda < 1`. Very small half-lives can round to zero,
+        assigning all weight to the latest observation.
+
+    Raises
+    ------
+    ValueError
+        If `half_life` is not finite and positive, or is so large that the decay
+        rounds to one and new observations receive zero weight.
 
     Examples
     --------
     >>> half_life_to_decay_factor(40)
     0.9828...
     """
-    if half_life <= 0:
-        raise ValueError(f"half_life must be positive, got {half_life}")
-    return 2.0 ** (-1.0 / half_life)
+    _validate_positive_real(half_life, "half_life")
+    decay = 2.0 ** (-1.0 / half_life)
+    if decay == 1:
+        raise ValueError(
+            "half_life is too large: its new observation weight rounds to zero."
+        )
+    return decay
 
 
 def apply_window_size(X: AnyArray, window_size: int | None) -> AnyArray:

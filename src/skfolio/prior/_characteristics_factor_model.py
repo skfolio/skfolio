@@ -16,7 +16,9 @@ import sklearn.utils as sku
 import sklearn.utils.metadata_routing as skm
 import sklearn.utils.parallel as skp
 import sklearn.utils.validation as skv
+from sklearn.frozen import FrozenEstimator
 
+import skfolio.typing as skt
 from skfolio._constants import (
     _BENCHMARK_WEIGHTS,
     _CURRENCY,
@@ -71,7 +73,7 @@ from skfolio.utils.tools import (
     call_asset_panel_transform,
     check_estimator,
 )
-from skfolio.utils.validation import validate_asset_panel
+from skfolio.utils.validation import _asset_positions, validate_asset_panel
 
 _FITTED_ATTR = "factor_model_"
 
@@ -746,22 +748,22 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
     >>> fm = model.factor_model_
     >>> fm.summary().head(3)
                  annualized_mean  annualized_vol  ...  coverage  stability
-    market              0.250...        0.188...  ...       1.0        1.0
-    Real Estate        -0.000...        0.083...  ...       1.0        1.0
+    market              0.251...        0.189...  ...       1.0        1.0
+    Real Estate        -0.000...        0.082...  ...       1.0        1.0
     Software           -0.107...        0.118...  ...       1.0        1.0
     <BLANKLINE>
     [3 rows x 9 columns]
     >>> fm.idio_calibration_summary()
     mean_cs_std                0.997...
-    median_cs_std              0.988...
-    mean_cs_excess_kurtosis    0.116...
-    mean_cs_skewness           0.012...
+    median_cs_std              0.986...
+    mean_cs_excess_kurtosis    0.117...
+    mean_cs_skewness           0.011...
     mean_tail_rate_3sigma      0.003...
     Name: idio_calibration, dtype: float64
     >>> fm.idio_vol_ic.tail(3)
-    2016-12-02    0.418...
-    2016-12-05    0.496...
-    2016-12-06    0.488...
+    2016-12-02    0.411...
+    2016-12-05    0.490...
+    2016-12-06    0.495...
     Name: Idio Vol IC (Spearman), dtype: float64
     >>> fm.idio_tail_rate().tail(3)
     2016-12-02    0.000000
@@ -800,7 +802,7 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
 
     factor_model_: FactorModel
     return_distribution_: ReturnDistribution
-    factor_estimators_: dict[str, BaseFactorExposure]
+    named_factor_estimators_: dict[str, BaseFactorExposure]
     currency_factor_estimator_: BaseFactorExposure
 
     # Coverage universe from `characteristics`
@@ -824,12 +826,12 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
         regression_mcap_power: float = 0.5,
         inv_idio_variance_weight_shrinkage: float = 0.0,
         inv_idio_variance_max_weight_ratio: float = 20.0,
-        factor_prior_estimator: BasePrior | None = None,
-        alpha_estimator: BaseAlpha | None = None,
+        factor_prior_estimator: skt.Estimator[BasePrior] | None = None,
+        alpha_estimator: skt.Estimator[BaseAlpha] | None = None,
         spanned_alpha_shrinkage: float = 1.0,
         orthogonal_alpha_confidence: float = 1.0,
         idio_variance_estimator: BaseVariance | None = None,
-        idio_corr_estimator: BaseCovariance | None = None,
+        idio_corr_estimator: skt.Estimator[BaseCovariance] | None = None,
         idio_corr_threshold: float = 0.0,
         max_history: int | None = None,
         min_regression_assets: int | None = None,
@@ -888,10 +890,11 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
 
         characteristics : AssetPanel
             Point-in-time :class:`~skfolio.containers.AssetPanel` for the coverage
-            universe. Must include `"returns"` and, when market-cap weighting is used,
-            `"market_cap"`. The panel's `active_mask` identifies active
-            asset-observation pairs within the coverage universe and `estimation_mask`
-            identifies which active pairs contribute to estimation. For more details see
+            universe, aligned with the observations in `X`. Must include `"returns"` and,
+            when market-cap weighting is used, `"market_cap"`. The panel's `active_mask`
+            identifies active asset-observation pairs within the coverage universe and
+            `estimation_mask` identifies which active pairs contribute to estimation.
+            For more details see
             :ref:`Asset Data Representation <asset_data_representation>`.
 
         currency_excess_returns : DataFrame, optional
@@ -950,7 +953,8 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
         X : DataFrame of shape (n_observations, n_assets), optional
             Asset returns whose columns define the investment universe, following the
             standard skfolio estimator API. In this estimator, `X.columns` define the
-            assets returned in `return_distribution_` and `factor_model_`.
+            assets returned in `return_distribution_` and `factor_model_`. Column names
+            must be unique strings.
 
             Factor estimation uses the `"returns"` field of `characteristics`, which can
             cover a broader point-in-time universe than `X`. This keeps the estimator
@@ -963,10 +967,11 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
 
         characteristics : AssetPanel
             Point-in-time :class:`~skfolio.containers.AssetPanel` for the coverage
-            universe. Must include `"returns"` and, when market-cap weighting is used,
-            `"market_cap"`. The panel's `active_mask` identifies active
-            asset-observation pairs within the coverage universe and `estimation_mask`
-            identifies which active pairs contribute to estimation. For more details see
+            universe, aligned with the observations in `X`. Must include `"returns"` and,
+            when market-cap weighting is used, `"market_cap"`. The panel's `active_mask`
+            identifies active asset-observation pairs within the coverage universe and
+            `estimation_mask` identifies which active pairs contribute to estimation.
+            For more details see
             :ref:`Asset Data Representation <asset_data_representation>`.
 
         currency_excess_returns : DataFrame, optional
@@ -1079,6 +1084,7 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
             asset_returns=asset_returns,
             exposures=exposures,
             estimation_mask=estimation_mask,
+            factor_names=factor_names,
         )
 
         if warmup_end > 0:
@@ -1246,7 +1252,7 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
 
         if ccy_exposures is not None:
             _validate_finite_currency_returns(currency_excess_returns)  # ty: ignore[invalid-argument-type]
-            ccy_factor_returns = currency_excess_returns.to_numpy(dtype=float)  # ty: ignore[unresolved-attribute]
+            ccy_factor_returns = currency_excess_returns.to_numpy(dtype=float)  # ty: ignore[missing-union-attribute]
             factor_returns_reduced_with_ccy = np.concatenate(
                 [factor_returns_reduced, ccy_factor_returns], axis=1
             )
@@ -1394,7 +1400,7 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
             # @ factor_returns(t) + idio_returns(t) reproduces asset returns exactly.
             # Factor mu and covariance describe the next period (forcast) and use the
             # current loading matrix with the current (unlagged) ratios.
-            factor_returns = lagged_basis_with_ccy.expand_factor_returns(  # ty: ignore[unresolved-attribute]
+            factor_returns = lagged_basis_with_ccy.expand_factor_returns(  # ty: ignore[missing-union-attribute]
                 factor_returns_reduced_with_ccy
             )
             factor_mu = basis_with_ccy.expand_factor_mu(factor_mu_reduced_with_ccy)
@@ -1430,7 +1436,7 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
         history = self._get_history()
 
         if self.constrained_families is not None:
-            accumulated_basis = self._family_constraint_basis.with_constraint_ratios(  # ty: ignore[unresolved-attribute]
+            accumulated_basis = self._family_constraint_basis.with_constraint_ratios(  # ty: ignore[missing-union-attribute]
                 history["family_constraint_ratios"]
             )
             if ccy_exposures is not None:
@@ -1714,18 +1720,16 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
             )
 
         if X is not None:
+            skv.check_consistent_length(X, characteristics)
             skv.validate_data(self, X, reset=first_call, ensure_all_finite=False)
             if first_call:
-                asset_idx = {v: i for i, v in enumerate(self.asset_names_)}
-                try:
-                    self._investment_idx_in_coverage = np.array(
-                        [asset_idx[x] for x in X.columns], dtype=int
-                    )
-                except KeyError as e:
-                    raise ValueError(
-                        f"Asset {e.args[0]!r} from `X` is missing from"
-                        f" `characteristics`."
-                    ) from e
+                if not hasattr(self, "feature_names_in_"):
+                    raise ValueError("X must have string column names.")
+                self._investment_idx_in_coverage = _asset_positions(
+                    names=self.feature_names_in_,
+                    coverage=self.asset_names_,
+                    source="characteristics",
+                )
         else:
             if first_call:
                 self.n_features_in_ = characteristics.n_assets
@@ -1781,6 +1785,14 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
                 " of (string, factor) tuples."
             )
         names, factors = zip(*self.factors, strict=True)
+        if any(
+            isinstance(factor, FrozenEstimator)
+            for factor in (*factors, self.currency_factor)
+        ):
+            raise TypeError(
+                "A frozen factor exposure cannot be used in `factors` or "
+                "`currency_factor`. Factor exposures must support `fit_transform`."
+            )
 
         self._validate_names(names)
 
@@ -1803,6 +1815,7 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
         asset_returns: FloatArray,
         exposures: FloatArray,
         estimation_mask: BoolArray,
+        factor_names: StrArray,
     ) -> int:
         """Validate descriptor warmup and return the number of leading cold
         observations.
@@ -1828,11 +1841,17 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
 
         is_cold = n_eligible_assets == 0
         if is_cold.all():
+            missing_factors = factor_names[~np.isfinite(exposures).any(axis=(0, 1))]
+            diagnostic = (
+                f" Factors with no finite exposures: {missing_factors.tolist()}."
+                if missing_factors.size
+                else ""
+            )
             raise ValueError(
                 "Not enough observations to estimate the factor model. All observations"
                 " were consumed by descriptor warmup and/or exposure lag. Provide more"
                 " observations, reduce descriptor warmup parameters, or reduce"
-                " `exposure_lag`."
+                " `exposure_lag`." + diagnostic
             )
 
         warmup_end = int((~is_cold).argmax())
@@ -1974,6 +1993,7 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
             self.cs_regressor,
             default=CSLinearRegression(),
             check_type=BaseCSLinearModel,
+            allow_frozen=False,
         )
         if getattr(self.cs_regressor_, "fit_intercept", False):
             raise ValueError("`cs_regressor.fit_intercept` must be set to `False`.")
@@ -1995,6 +2015,7 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
             self.idio_variance_estimator,
             default=RegimeAdjustedEWVariance(),
             check_type=BaseVariance,
+            allow_frozen=False,
         )
         if not hasattr(self.idio_variance_estimator_, "partial_fit"):
             raise TypeError(
@@ -2099,8 +2120,8 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
         if self._history is None:
             raise AttributeError("History has not been initialized.")
         if isinstance(next(iter(self._history.values())), _ArrayBuffer):
-            return {k: v.array for k, v in self._history.items()}  # ty: ignore[invalid-return-type, unresolved-attribute]
-        return self._history  # ty: ignore[invalid-return-type]
+            return {k: v.array for k, v in self._history.items()}  # ty: ignore[invalid-explicit-return, missing-union-attribute]
+        return self._history  # ty: ignore[invalid-explicit-return]
 
     def _get_dependency_layers(self) -> list[list[str]]:
         """Return factors grouped by dependency layer for ordered fitting when the
@@ -2484,7 +2505,7 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
 
         if first_call:
             self.factor_prior_estimator_.fit(
-                factor_returns_df, **routed_params.factor_prior_estimator.fit
+                factor_returns_df, None, **routed_params.factor_prior_estimator.fit
             )
         else:
             if not hasattr(self.factor_prior_estimator_, "partial_fit"):
@@ -2627,6 +2648,7 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
         if first_call:
             self.idio_corr_estimator_.fit(
                 idio_returns_standardized,
+                None,
                 **corr_kwargs,
                 **routed_params.idio_corr_estimator.fit,
             )
@@ -2778,7 +2800,7 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
 
         if first_call:
             self.alpha_estimator_.fit(
-                characteristics, **routed_params.alpha_estimator.fit
+                characteristics, None, **routed_params.alpha_estimator.fit
             )
         else:
             if not hasattr(self.alpha_estimator_, "partial_fit"):

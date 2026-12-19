@@ -14,6 +14,7 @@ import numpy as np
 import sklearn.utils.metadata_routing as skm
 import sklearn.utils.validation as skv
 
+import skfolio.typing as skt
 from skfolio.moments import BaseCovariance, BaseMu, EmpiricalCovariance, EmpiricalMu
 from skfolio.prior._base import BasePrior
 from skfolio.prior._model import ReturnDistribution
@@ -121,15 +122,15 @@ class EmpiricalPrior(BasePrior):
         Attilio Meucci (2010).
     """
 
-    mu_estimator_: BaseMu
-    covariance_estimator_: BaseCovariance
+    mu_estimator_: skt.Estimator[BaseMu]
+    covariance_estimator_: skt.Estimator[BaseCovariance]
     n_features_in_: int
     feature_names_in_: StrArray
 
     def __init__(
         self,
-        mu_estimator: BaseMu | None = None,
-        covariance_estimator: BaseCovariance | None = None,
+        mu_estimator: skt.Estimator[BaseMu] | None = None,
+        covariance_estimator: skt.Estimator[BaseCovariance] | None = None,
         is_log_normal: bool = False,
         investment_horizon: float | None = None,
         max_history: int | None = None,
@@ -298,8 +299,9 @@ class EmpiricalPrior(BasePrior):
 
         # Transform log moments to linear if needed
         if self.is_log_normal:
-            mu *= self.investment_horizon  # ty: ignore[unsupported-operator]
-            covariance *= self.investment_horizon  # ty: ignore[unsupported-operator]
+            # Scale copies so that the fitted sub-estimators keep the log moments.
+            mu = mu * self.investment_horizon  # ty: ignore[unsupported-operator]
+            covariance = covariance * self.investment_horizon  # ty: ignore[unsupported-operator]
 
             # Convert to linear returns distribution
             mu = np.exp(mu + 0.5 * np.diag(covariance))
@@ -327,7 +329,7 @@ class EmpiricalPrior(BasePrior):
         missing = np.isnan(returns) & investable
         if missing.any():
             self._warn_zero_fill(missing)
-            returns = returns.copy()  # ty: ignore[unresolved-attribute]
+            returns = returns.copy()  # ty: ignore[missing-union-attribute]
             returns[missing] = 0.0
 
         self.return_distribution_ = ReturnDistribution(

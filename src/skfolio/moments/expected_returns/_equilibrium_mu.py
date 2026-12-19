@@ -15,6 +15,7 @@ import numpy as np
 import sklearn.utils.metadata_routing as skm
 import sklearn.utils.validation as skv
 
+import skfolio.typing as skt
 from skfolio.moments.covariance import BaseCovariance, EmpiricalCovariance
 from skfolio.moments.expected_returns._base import BaseMu
 from skfolio.typing import ArrayLike, FloatArray
@@ -38,9 +39,20 @@ class EquilibriumMu(BaseMu):
         The default value is `1.0`.
 
     weights : array-like of shape (n_assets,), optional
-        Asset weights used to compute the Expected Return Equilibrium.
-        The default is to use the equal-weighted equilibrium (1/N).
-        For a Market Cap weighted equilibrium, you must provide the asset Market Caps.
+        Reference portfolio weights used to compute the implied excess returns.
+        Supplied weights are used as given, without normalization. They may
+        contain negative values and need not sum to one. Their scale is
+        preserved, so changing the portfolio exposure changes the estimated
+        returns.
+
+        For a market-cap-weighted equilibrium, provide normalized market
+        capitalizations: `market_caps / market_caps.sum()`.
+
+        Other weights define a reverse-optimization prior for the chosen
+        reference portfolio, which may be leveraged, long-short, or
+        market-neutral.
+
+        The default (`None`) is to use equal weights (1/N).
 
     covariance_estimator : BaseCovariance, optional
         :ref:`Covariance estimator <covariance_estimator>` used to estimate the
@@ -63,13 +75,13 @@ class EquilibriumMu(BaseMu):
         has assets names that are all strings.
     """
 
-    covariance_estimator_: BaseCovariance
+    covariance_estimator_: skt.Estimator[BaseCovariance]
 
     def __init__(
         self,
         risk_aversion: float = 1,
         weights: FloatArray | None = None,
-        covariance_estimator: BaseCovariance | None = None,
+        covariance_estimator: skt.Estimator[BaseCovariance] | None = None,
     ) -> None:
         self.risk_aversion = risk_aversion
         self.weights = weights

@@ -5,6 +5,20 @@ import pytest
 
 from skfolio.containers import AssetPanel
 from skfolio.descriptor import EWMacroSensitivity
+from tests.test_descriptor._ew_reference import regression_path
+
+
+def _partial_fit_in_chunks(estimator, X, reference_returns, chunk_size):
+    """Feed `X` to `partial_fit_transform` in chunks and stack the outputs."""
+    return np.vstack(
+        [
+            estimator.partial_fit_transform(
+                X[i : i + chunk_size],
+                reference_returns=reference_returns[i : i + chunk_size],
+            )
+            for i in range(0, X.n_observations, chunk_size)
+        ]
+    )
 
 
 @pytest.fixture
@@ -64,10 +78,13 @@ class TestBasic:
         )
 
     def test_default_min_periods(self, clean_panel_data, ref_returns):
-        half_life = 10.2
-        ms = EWMacroSensitivity(half_life=half_life, aggregation_period=1)
-        ms.fit_transform(clean_panel_data, reference_returns=ref_returns)
+        """`min_periods=None` defaults to ceil(half_life)."""
+        ms = EWMacroSensitivity(half_life=10.2)
+        result = ms.fit_transform(clean_panel_data, reference_returns=ref_returns)
+
         assert ms._min_periods == 11
+        assert np.isnan(result[:10]).all()
+        assert np.isfinite(result[10:]).all()
 
     def test_macro_sensitivity_fitted_attribute(self, clean_panel_data, ref_returns):
         ms = EWMacroSensitivity(half_life=10, min_periods=5, aggregation_period=1)
@@ -135,19 +152,29 @@ class TestAggregation:
                 )
 
     def test_buffer_persistence_across_partial_fit(self, clean_panel_data, ref_returns):
+        """An incomplete aggregation window carries over to the next call."""
+        expected = EWMacroSensitivity(
+            half_life=5, aggregation_period=5, min_periods=2
+        ).fit_transform(clean_panel_data, reference_returns=ref_returns)
+
         ms = EWMacroSensitivity(half_life=5, aggregation_period=5, min_periods=2)
+        # First chunk: 3 observations (incomplete window). Second chunk: 4
+        # observations (completes the window and starts the next one).
+        first = ms.partial_fit_transform(
+            clean_panel_data[:3], reference_returns=ref_returns[:3]
+        )
+        assert np.isnan(first).all()
 
-        # First chunk: 3 observations (incomplete window)
-        chunk1 = clean_panel_data[:3]
-        ref1 = ref_returns[:3]
-        ms.partial_fit_transform(chunk1, reference_returns=ref1)
-        assert ms._buffer_idx == 3
+        second = ms.partial_fit_transform(
+            clean_panel_data[3:7], reference_returns=ref_returns[3:7]
+        )
+        assert np.isnan(second).all()
 
-        # Second chunk: 4 observations (completes window + 2 more)
-        chunk2 = clean_panel_data[3:7]
-        ref2 = ref_returns[3:7]
-        ms.partial_fit_transform(chunk2, reference_returns=ref2)
-        assert ms._buffer_idx == 2
+        rest = ms.partial_fit_transform(
+            clean_panel_data[7:], reference_returns=ref_returns[7:]
+        )
+        result = np.vstack([first, second, rest])
+        np.testing.assert_array_equal(result, expected)
 
 
 # ---------------------------------------------------------------------------
@@ -173,40 +200,33 @@ class TestPartialFit:
 
     def test_partial_fit_chunked_matches_fit(self, clean_panel_data, ref_returns):
         ms_fit = EWMacroSensitivity(half_life=10, aggregation_period=1, min_periods=5)
-        ms_fit.fit_transform(clean_panel_data, reference_returns=ref_returns)
+        result_fit = ms_fit.fit_transform(
+            clean_panel_data, reference_returns=ref_returns
+        )
 
         ms_pf = EWMacroSensitivity(half_life=10, aggregation_period=1, min_periods=5)
-        n_obs = clean_panel_data.n_observations
-        chunk_size = 7
-        for i in range(0, n_obs, chunk_size):
-            end = min(i + chunk_size, n_obs)
-            chunk = clean_panel_data[i:end]
-            ref_chunk = ref_returns[i:end]
-            ms_pf.partial_fit_transform(chunk, reference_returns=ref_chunk)
+        result_pf = _partial_fit_in_chunks(
+            ms_pf, clean_panel_data, ref_returns, chunk_size=7
+        )
 
-        # Internal state must match exactly
-        assert ms_fit._t == ms_pf._t
-        np.testing.assert_array_equal(ms_fit._mu_assets, ms_pf._mu_assets)
-        np.testing.assert_array_equal(ms_fit._cov_assets_ref, ms_pf._cov_assets_ref)
-        np.testing.assert_equal(ms_fit._mu_ref, ms_pf._mu_ref)
-        np.testing.assert_equal(ms_fit._var_ref, ms_pf._var_ref)
-        np.testing.assert_equal(ms_fit._cov_market_ref, ms_pf._cov_market_ref)
+        np.testing.assert_array_equal(result_pf, result_fit)
+        np.testing.assert_array_equal(
+            ms_pf.macro_sensitivity_, ms_fit.macro_sensitivity_
+        )
 
     def test_partial_fit_aggregation_chunked(self, clean_panel_data, ref_returns):
         ms_fit = EWMacroSensitivity(half_life=3, aggregation_period=5, min_periods=2)
-        ms_fit.fit_transform(clean_panel_data, reference_returns=ref_returns)
+        result_fit = ms_fit.fit_transform(
+            clean_panel_data, reference_returns=ref_returns
+        )
 
         ms_pf = EWMacroSensitivity(half_life=3, aggregation_period=5, min_periods=2)
-        n_obs = clean_panel_data.n_observations
-        chunk_size = 3  # Not aligned with aggregation_period=5
-        for i in range(0, n_obs, chunk_size):
-            end = min(i + chunk_size, n_obs)
-            chunk = clean_panel_data[i:end]
-            ref_chunk = ref_returns[i:end]
-            ms_pf.partial_fit_transform(chunk, reference_returns=ref_chunk)
+        # Chunks of 3 do not align with the aggregation windows of 5.
+        result_pf = _partial_fit_in_chunks(
+            ms_pf, clean_panel_data, ref_returns, chunk_size=3
+        )
 
-        assert ms_fit._t == ms_pf._t
-        np.testing.assert_array_equal(ms_fit._ref_betas, ms_pf._ref_betas)
+        np.testing.assert_array_equal(result_pf, result_fit)
 
 
 # ---------------------------------------------------------------------------
@@ -237,112 +257,20 @@ class TestBetaValues:
         assert final[1] < 0, "Asset B ref beta should be negative"
         assert final[2] > 0, "Asset C ref beta should be positive"
 
-    def test_zero_reference_gives_zero_beta(self, clean_panel_data):
-        """A flat reference series should yield zero ref betas."""
-        n_obs = clean_panel_data.n_observations
-        zero_ref = np.zeros(n_obs)
-
-        ms = EWMacroSensitivity(half_life=10, aggregation_period=1, min_periods=5)
-        result = ms.fit_transform(clean_panel_data, reference_returns=zero_ref)
-
-        valid = result[~np.isnan(result)]
-        np.testing.assert_allclose(valid, 0.0, atol=1e-6)
-
-    def test_market_beta_state_populated(self, deterministic_panel):
-        """The controlled market beta state should also be computed."""
-        panel, ref_factor = deterministic_panel
-
-        ms = EWMacroSensitivity(half_life=8, aggregation_period=1, min_periods=5)
-        ms.fit_transform(panel, reference_returns=ref_factor)
-
-        assert not np.all(np.isnan(ms._market_betas))
-        assert ms._market_betas.shape == (3,)
-
-    def test_ref_betas_match_frisch_waugh_formula(self, deterministic_panel):
-        """Reference betas match the closed-form Frisch-Waugh decomposition."""
-        panel, ref_factor = deterministic_panel
-
-        half_life = 8
-        min_periods = 5
-        eps = 1e-12
-        batch = EWMacroSensitivity(
-            half_life=half_life, aggregation_period=1, min_periods=min_periods, eps=eps
+    def test_zero_reference_is_unidentifiable(self, clean_panel_data):
+        result = EWMacroSensitivity(half_life=5, min_periods=3).fit_transform(
+            clean_panel_data,
+            reference_returns=np.zeros(clean_panel_data.n_observations),
         )
-        batch_result = batch.fit_transform(panel, reference_returns=ref_factor)
+        assert np.isnan(result).all()
 
-        online = EWMacroSensitivity(
-            half_life=half_life, aggregation_period=1, min_periods=min_periods, eps=eps
+    def test_ref_betas_match_batch_regression(self, deterministic_panel):
+        panel, reference = deterministic_panel
+        result = EWMacroSensitivity(half_life=5, min_periods=3).fit_transform(
+            panel, reference_returns=reference
         )
-        online_chunks = []
-        for start in range(0, panel.n_observations, 7):
-            end = min(start + 7, panel.n_observations)
-            online_chunks.append(
-                online.partial_fit_transform(
-                    panel[start:end], reference_returns=ref_factor[start:end]
-                )
-            )
-        online_result = np.vstack(online_chunks)
-
-        returns = panel["returns"]
-        market_returns = np.mean(returns, axis=1)
-        decay = np.exp(-np.log(2) / half_life)
-
-        mu_market = 0.0
-        mu_ref = 0.0
-        mu_assets = np.zeros(panel.n_assets)
-        var_market = 0.0
-        var_ref = 0.0
-        cov_market_ref = 0.0
-        cov_assets_market = np.zeros(panel.n_assets)
-        cov_assets_ref = np.zeros(panel.n_assets)
-        n_valid_assets = np.zeros(panel.n_assets, dtype=int)
-
-        for t in range(panel.n_observations):
-            market_deviation = market_returns[t] - mu_market
-            ref_deviation = ref_factor[t] - mu_ref
-
-            mu_market = decay * mu_market + (1 - decay) * market_returns[t]
-            mu_ref = decay * mu_ref + (1 - decay) * ref_factor[t]
-
-            var_market = decay * var_market + (1 - decay) * (
-                market_deviation * market_deviation
-            )
-            var_ref = decay * var_ref + (1 - decay) * (ref_deviation * ref_deviation)
-            cov_market_ref = decay * cov_market_ref + (1 - decay) * (
-                market_deviation * ref_deviation
-            )
-
-            valid = np.isfinite(returns[t])
-            n_valid_assets[valid] += 1
-            asset_deviations = returns[t, valid] - mu_assets[valid]
-            mu_assets[valid] = (
-                decay * mu_assets[valid] + (1 - decay) * returns[t, valid]
-            )
-            cov_assets_market[valid] = (
-                decay * cov_assets_market[valid]
-                + (1 - decay) * asset_deviations * market_deviation
-            )
-            cov_assets_ref[valid] = (
-                decay * cov_assets_ref[valid]
-                + (1 - decay) * asset_deviations * ref_deviation
-            )
-
-        market_variance = var_market + eps
-        reference_residual_variance = (
-            var_ref - cov_market_ref**2 / market_variance + eps
-        )
-        expected = (
-            cov_assets_ref - cov_assets_market * cov_market_ref / market_variance
-        ) / reference_residual_variance
-
-        ready = n_valid_assets >= min_periods
-        expected = np.where(ready, expected, np.nan)
-
-        np.testing.assert_allclose(batch_result[-1], expected, equal_nan=True)
-        np.testing.assert_allclose(online_result[-1], expected, equal_nan=True)
-        np.testing.assert_allclose(batch.macro_sensitivity_, expected, equal_nan=True)
-        np.testing.assert_allclose(online.macro_sensitivity_, expected, equal_nan=True)
-        np.testing.assert_allclose(batch_result, online_result, equal_nan=True)
+        expected = regression_path(panel, 5, 3, reference=reference)
+        np.testing.assert_allclose(result, expected, rtol=1e-11, atol=1e-14)
 
 
 # ---------------------------------------------------------------------------
@@ -387,12 +315,17 @@ class TestNaNHandling:
         with pytest.raises(ValueError, match="Market return is undefined"):
             ms.fit_transform(X, reference_returns=ref_returns)
 
-    def test_nan_reference_date_freezes_state(self, clean_panel_data, ref_returns):
+    @pytest.mark.parametrize("min_periods", [3, 11])
+    def test_nan_reference_date_freezes_state(
+        self, clean_panel_data, ref_returns, min_periods
+    ):
         """A non-finite reference value should freeze state and keep last beta."""
         ref = ref_returns.copy()
         ref[10] = np.nan
 
-        ms = EWMacroSensitivity(half_life=5, aggregation_period=1, min_periods=3)
+        ms = EWMacroSensitivity(
+            half_life=5, aggregation_period=1, min_periods=min_periods
+        )
         result = ms.fit_transform(clean_panel_data, reference_returns=ref)
 
         np.testing.assert_array_equal(
@@ -400,7 +333,14 @@ class TestNaNHandling:
             result[9, :],
             err_msg="Betas should be held when reference return is non-finite",
         )
-        assert ms._t == clean_panel_data.n_observations - 1
+
+        # The frozen observation leaves no trace: the rest of the output matches a
+        # fit on the data without it.
+        keep = np.arange(clean_panel_data.n_observations) != 10
+        without = EWMacroSensitivity(
+            half_life=5, aggregation_period=1, min_periods=min_periods
+        ).fit_transform(clean_panel_data[keep], reference_returns=ref[keep])
+        np.testing.assert_array_equal(result[keep], without)
 
     def test_nan_return_does_not_increment_asset_min_periods(
         self, clean_panel_data, ref_returns
@@ -504,13 +444,15 @@ class TestEdgeCases:
         second = ms.fit_transform(clean_panel_data, reference_returns=ref_returns)
         np.testing.assert_array_equal(first, second)
 
-    def test_eps_prevents_inf(self, clean_panel_data, ref_returns):
-        ms = EWMacroSensitivity(
-            half_life=10, aggregation_period=1, min_periods=5, eps=1e-12
+    def test_eps_is_ignored_with_warning(self, clean_panel_data, ref_returns):
+        expected = EWMacroSensitivity(half_life=5, min_periods=3).fit_transform(
+            clean_panel_data, reference_returns=ref_returns
         )
-        result = ms.fit_transform(clean_panel_data, reference_returns=ref_returns)
-        valid = result[~np.isnan(result)]
-        assert not np.any(np.isinf(valid))
+        with pytest.warns(FutureWarning, match="eps is deprecated"):
+            result = EWMacroSensitivity(
+                half_life=5, min_periods=3, eps=0.1
+            ).fit_transform(clean_panel_data, reference_returns=ref_returns)
+        np.testing.assert_array_equal(result, expected)
 
 
 # ---------------------------------------------------------------------------
@@ -521,35 +463,22 @@ class TestEdgeCases:
 class TestRegression:
     """Regression tests with exact expected values."""
 
-    def test_exact_internal_state(self, deterministic_panel):
-        panel, ref_factor = deterministic_panel
-
-        ms = EWMacroSensitivity(half_life=5, aggregation_period=1, min_periods=5)
-        ms.fit_transform(panel, reference_returns=ref_factor)
-
-        assert ms._t == 30
-        assert ms._var_market > 0
-        assert ms._var_ref > 0
-
-    def test_partial_fit_exact_state_match(self, deterministic_panel):
+    def test_partial_fit_exact_output_match(self, deterministic_panel):
         panel, ref_factor = deterministic_panel
 
         ms_fit = EWMacroSensitivity(half_life=5, aggregation_period=1, min_periods=5)
-        ms_fit.fit_transform(panel, reference_returns=ref_factor)
+        result_fit = ms_fit.fit_transform(panel[:-5], reference_returns=ref_factor[:-5])
 
         ms_pf = EWMacroSensitivity(half_life=5, aggregation_period=1, min_periods=5)
-        n_obs = panel.n_observations
-        for i in range(0, n_obs, 7):
-            end = min(i + 7, n_obs)
-            chunk = panel[i:end]
-            ref_chunk = ref_factor[i:end]
-            ms_pf.partial_fit_transform(chunk, reference_returns=ref_chunk)
+        result_pf = _partial_fit_in_chunks(
+            ms_pf, panel[:-5], ref_factor[:-5], chunk_size=7
+        )
 
-        assert ms_fit._t == ms_pf._t
-        np.testing.assert_equal(ms_fit._mu_market, ms_pf._mu_market)
-        np.testing.assert_equal(ms_fit._var_market, ms_pf._var_market)
-        np.testing.assert_equal(ms_fit._mu_ref, ms_pf._mu_ref)
-        np.testing.assert_equal(ms_fit._var_ref, ms_pf._var_ref)
-        np.testing.assert_equal(ms_fit._cov_market_ref, ms_pf._cov_market_ref)
-        np.testing.assert_array_equal(ms_fit._ref_betas, ms_pf._ref_betas)
-        np.testing.assert_array_equal(ms_fit._market_betas, ms_pf._market_betas)
+        np.testing.assert_array_equal(result_pf, result_fit)
+        np.testing.assert_array_equal(
+            ms_pf.macro_sensitivity_, ms_fit.macro_sensitivity_
+        )
+        np.testing.assert_array_equal(
+            ms_pf.partial_fit_transform(panel[-5:], reference_returns=ref_factor[-5:]),
+            ms_fit.partial_fit_transform(panel[-5:], reference_returns=ref_factor[-5:]),
+        )

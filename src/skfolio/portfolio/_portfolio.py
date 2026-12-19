@@ -25,8 +25,14 @@ from skfolio._constants import (
     _TRANSACTION_COSTS,
 )
 from skfolio.attribution import Attribution
-from skfolio.measures import RiskMeasure, effective_number_assets, standard_deviation
+from skfolio.containers import Graph, GraphSeries
+from skfolio.measures import effective_number_assets, standard_deviation
 from skfolio.portfolio._base import _ZERO_THRESHOLD, BasePortfolio
+from skfolio.portfolio._utils import (
+    _align_weights,
+    _select_graph_observations,
+    dependency_exposure,
+)
 from skfolio.typing import AnyArray, ArrayLike, FloatArray, IntArray, StrArray
 from skfolio.utils.tools import (
     _get_liquidation_turnover_and_cost,
@@ -38,6 +44,9 @@ from skfolio.utils.tools import (
 
 if TYPE_CHECKING:
     from skfolio.prior import FactorModel
+
+
+_DEFAULT_CONTRIBUTION_SPACING = 1e-5
 
 
 class Portfolio(BasePortfolio):
@@ -81,7 +90,10 @@ class Portfolio(BasePortfolio):
         Portfolio weights.
         If a dictionary is provided, its (key/value) pair must be the
         (asset name/asset weight) and `X` must be a DataFrame with assets names
-        in columns.
+        in columns. Weights are aligned to the column order of `X`: keys absent
+        from `X` are ignored, and assets omitted from the dictionary have zero
+        weight. The remaining weights are not renormalized. This allows reusing
+        a full-universe dictionary, including `weights_dict`, on a subset of assets.
 
     transaction_costs : float | dict[str, float] | array-like of shape (n_assets, ), optional
         Linear transaction costs of the assets. The Portfolio total transaction cost
@@ -554,9 +566,9 @@ class Portfolio(BasePortfolio):
         observations = None
         if hasattr(X, "columns"):
             assets = np.asarray(X.columns, dtype=object)
-            observations = np.asarray(X.index)  # ty: ignore[unresolved-attribute]
+            observations = np.asarray(X.index)  # ty: ignore[missing-union-attribute]
 
-        shape = rets.shape if weights_provided else np.shape(X)  # ty: ignore[unresolved-attribute]
+        shape = rets.shape if weights_provided else np.shape(X)  # ty: ignore[missing-union-attribute]
         if len(shape) != 2:
             raise ValueError("`X` must be a 2D array-like")
 
@@ -590,6 +602,10 @@ class Portfolio(BasePortfolio):
 
         if previous_weights is None:
             previous_weights = np.zeros(n_assets)
+        elif np.isscalar(previous_weights):
+            if not np.isfinite(previous_weights):
+                raise ValueError("previous_weights must be finite.")
+            previous_weights = np.full(n_assets, previous_weights, dtype=float)
         else:
             previous_weights = input_to_array(
                 items=previous_weights,
@@ -641,7 +657,7 @@ class Portfolio(BasePortfolio):
         if np.isscalar(management_fees) and management_fees == 0:
             total_fee = 0
         else:
-            total_fee = (management_fees * weights).sum()  # ty: ignore[unresolved-attribute]
+            total_fee = (management_fees * weights).sum()  # ty: ignore[missing-union-attribute]
 
         ending_weights = weights.copy()
         if weights_provided:
@@ -715,7 +731,12 @@ class Portfolio(BasePortfolio):
 
     def _check_compatible_parameters(self, other: Portfolio) -> None:
         """Check that portfolios differ only in weights, name or tag."""
-        assets = set(self.assets)
+        for name in ("assets", "observations"):
+            if not _labels_equal(getattr(self, name), getattr(other, name)):
+                raise ValueError(
+                    f"Cannot combine two Portfolios with different `{name}`"
+                )
+
         for name in args_names(self.__init__):
             if name in ("weights", "name", "tag"):
                 continue
@@ -723,18 +744,21 @@ class Portfolio(BasePortfolio):
                 raise ValueError(
                     f"Cannot combine two Portfolios with different `{name}`"
                 )
-        # Aligned arrays do not include positions and rates outside X.
-        for name in (_PREVIOUS_WEIGHTS, _TRANSACTION_COSTS):
-            named = self._original_named_inputs.get(name, {})
-            other_named = other._original_named_inputs.get(name, {})
-            excluded_assets = (named.keys() | other_named.keys()) - assets
-            if any(
-                named.get(asset, 0) != other_named.get(asset, 0)
-                for asset in excluded_assets
-            ):
-                raise ValueError(
-                    f"Cannot combine two Portfolios with different `{name}`"
-                )
+
+        if self._original_named_inputs or other._original_named_inputs:
+            # Aligned arrays do not include positions and rates outside X.
+            assets = set(self.assets)
+            for name in (_PREVIOUS_WEIGHTS, _TRANSACTION_COSTS):
+                named = self._original_named_inputs.get(name, {})
+                other_named = other._original_named_inputs.get(name, {})
+                excluded_assets = (named.keys() | other_named.keys()) - assets
+                if any(
+                    named.get(asset, 0) != other_named.get(asset, 0)
+                    for asset in excluded_assets
+                ):
+                    raise ValueError(
+                        f"Cannot combine two Portfolios with different `{name}`"
+                    )
 
     def __neg__(self) -> Portfolio:
         if self._is_failed_portfolio:
@@ -856,10 +880,11 @@ class Portfolio(BasePortfolio):
         filtered out. Use `weights_dict` to access all weights, including zeros.
         """
         weights = self.weights[self.nonzero_assets_index]
-        df = pd.DataFrame({"asset": self.nonzero_assets, "weight": weights})
-        df.sort_values(by="weight", ascending=False, inplace=True)
-        df.rename(columns={"weight": self.name}, inplace=True)
-        df.set_index("asset", inplace=True)
+        df = pd.DataFrame(
+            {"weight": weights}, index=pd.Index(self.nonzero_assets, name="asset")
+        )
+        df = df.sort_values(by="weight", ascending=False)
+        df.columns = [self.name]
         return df
 
     @property
@@ -939,6 +964,19 @@ class Portfolio(BasePortfolio):
         self._weights_path = path
         return path
 
+    def _get_weights_per_observation(self) -> FloatArray:
+        """Asset weights at the start of each observation.
+
+        Returns
+        -------
+        weights : FloatArray of shape (n_observations, n_assets)
+            Weights for all assets, including small and zero positions, following
+            `weight_drift`. Missing allocations remain NaN.
+        """
+        if self.weight_drift:
+            return self._get_weights_path()
+        return np.broadcast_to(self.weights, (self.n_observations, self.n_assets))
+
     @property
     def weights_per_observation(self) -> pd.DataFrame:
         """DataFrame of asset weights at the start of each observation.
@@ -950,11 +988,8 @@ class Portfolio(BasePortfolio):
         """
         idx = self.nonzero_assets_index
         assets = self.assets[idx]
-        if self.weight_drift:
-            weights = self._get_weights_path()[:, idx]
-        else:
-            weights = np.ones((len(self.observations), len(assets))) * self.weights[idx]
-        df = pd.DataFrame(weights, index=self.observations, columns=assets)
+        weights = self._get_weights_per_observation()[:, idx]
+        df = pd.DataFrame(weights, index=self.observations, columns=assets, dtype=float)
         return df
 
     @property
@@ -1060,7 +1095,8 @@ class Portfolio(BasePortfolio):
 
         spacing : float, optional
             Spacing "h" of the finite difference:
-            :math:`contribution(wi)= \frac{measure(wi-h) - measure(wi+h)}{2h}`
+            :math:`contribution(w_i) = w_i \frac{measure(w_i + h) - measure(w_i - h)}{2h}`.
+            If `None`, uses `1e-5`.
 
         to_df : bool, default=False
             If set to True, a DataFrame with asset names in index is returned,
@@ -1078,15 +1114,7 @@ class Portfolio(BasePortfolio):
             contribution = np.full(len(assets), np.nan)
         else:
             if spacing is None:
-                if measure in [
-                    RiskMeasure.MAX_DRAWDOWN,
-                    RiskMeasure.AVERAGE_DRAWDOWN,
-                    RiskMeasure.CDAR,
-                    RiskMeasure.EDAR,
-                ]:
-                    spacing = 1e-1
-                else:
-                    spacing = 1e-5
+                spacing = _DEFAULT_CONTRIBUTION_SPACING
             args = self._get_init_params()
             args.pop("weights")
 
@@ -1102,8 +1130,68 @@ class Portfolio(BasePortfolio):
         if not to_df:
             return np.array(contribution)
         df = pd.DataFrame(contribution, index=assets, columns=[self.name])
-        df.sort_values(by=self.name, ascending=False, inplace=True)
+        df = df.sort_values(by=self.name, ascending=False)
         return df
+
+    def dependency_exposure(
+        self,
+        graph: Graph | GraphSeries,
+        *,
+        max_hops: int | None = None,
+        nodes: ArrayLike | None = None,
+    ) -> pd.DataFrame:
+        """Compute portfolio exposure to direct and indirect dependencies.
+
+        With a `Graph`, exposure is computed from the portfolio's initial weights.
+        With a `GraphSeries`, it is computed at each observation using the corresponding
+        graph and portfolio weights.
+
+        See :func:`~skfolio.portfolio.dependency_exposure` for the calculation.
+
+        Parameters
+        ----------
+        graph : Graph or GraphSeries
+            Dependency graph or graphs indexed by observation. For a `GraphSeries`,
+            graphs are matched to portfolio observations. The series must contain every
+            portfolio observation but can cover a longer period.
+
+        max_hops : int, optional
+            Maximum number of edges traversed when computing dependencies. Must be at
+            least 1. If None, all direct and indirect dependencies are included.
+
+        nodes : array-like of shape (n_nodes,), optional
+            Unique string node names for which exposure is returned. If None, all graph
+            nodes are included. Paths can pass through other nodes.
+
+        Returns
+        -------
+        exposure : DataFrame
+            Exposure with columns `weight`, `direct`, `indirect` and `total`. Rows are
+            indexed by `dependency` for a `Graph`, or by (`observation`, `dependency`)
+            for a `GraphSeries`. Missing graphs or portfolio weights give NaN exposure.
+
+        Raises
+        ------
+        ValueError
+            If an asset with a nonzero weight is missing from its graph, a requested
+            node is missing from all graphs, or graph observations cannot be matched
+            to portfolio observations.
+        """
+        weights = self.weights
+
+        if isinstance(graph, GraphSeries):
+            graph = _select_graph_observations(
+                graphs=graph, observations=self.observations
+            )
+            weights = self._get_weights_per_observation()
+
+        return dependency_exposure(
+            graph,
+            asset_names=self.assets,
+            weights=weights,
+            max_hops=max_hops,
+            nodes=nodes,
+        )
 
     def summary(self, formatted: bool = True) -> pd.Series:
         """Portfolio summary of all its measures.
@@ -1294,7 +1382,10 @@ class Portfolio(BasePortfolio):
         if self._is_failed_portfolio:
             raise ValueError("Cannot compute factor attribution on a failed portfolio.")
         aligned_weights = _align_weights(
-            self.weights, self.assets, factor_model.asset_names
+            weights=self.weights,
+            asset_names=self.assets,
+            target_asset_names=factor_model.asset_names,
+            source="the factor model",
         )
         return factor_model.predicted_attribution(
             weights=aligned_weights,
@@ -1456,6 +1547,20 @@ class Portfolio(BasePortfolio):
         )
 
 
+def _labels_equal(left: AnyArray, right: AnyArray) -> bool:
+    """Return whether two 1D label arrays match in value and order."""
+    if left is right:
+        return True
+    try:
+        if np.array_equal(left, right):
+            return True
+    except TypeError:
+        pass
+    # Fall back to pandas object Index equality for matching missing labels
+    # (NaN, None, pd.NA, NaT).
+    return bool(pd.Index(left, dtype=object).equals(pd.Index(right, dtype=object)))
+
+
 def _to_numpy_returns(X: ArrayLike) -> FloatArray:
     """Convert real numeric returns to float64, preserving missing values."""
     if isinstance(X, pd.DataFrame) and all(dtype.kind in "biuf" for dtype in X.dtypes):
@@ -1531,53 +1636,6 @@ def _position_values_and_wealth(
     return position_values, wealth
 
 
-def _align_weights(
-    weights: FloatArray,
-    portfolio_assets: StrArray,
-    model_assets: StrArray,
-) -> FloatArray:
-    """Map portfolio weights into the factor model's asset ordering.
-
-    Parameters
-    ----------
-    weights : ndarray of shape (..., n_portfolio_assets)
-        Portfolio weights. The last axis corresponds to `portfolio_assets`.
-
-    portfolio_assets : ndarray of shape (n_portfolio_assets,)
-        Asset names of the portfolio.
-
-    model_assets : ndarray of shape (n_model_assets,)
-        Asset names of the factor model (the target ordering).
-
-    Returns
-    -------
-    aligned : ndarray of shape (..., n_model_assets)
-        Weights aligned to `model_assets`. Assets present in the portfolio keep their
-        weight; assets only in the model receive zero.
-
-    Raises
-    ------
-    ValueError
-        If any asset in `portfolio_assets` is not found in `model_assets`.
-    """
-    if np.array_equal(portfolio_assets, model_assets):
-        return weights
-
-    model_indices = pd.Index(model_assets).get_indexer(portfolio_assets)
-    missing_mask = model_indices < 0
-    if np.any(missing_mask):
-        missing = portfolio_assets[missing_mask]
-        raise ValueError(
-            f"Portfolio contains {len(missing)} asset(s) not in the factor "
-            f"model: {missing[:5].tolist()}{'...' if len(missing) > 5 else ''}."
-        )
-    aligned_weights = np.zeros(
-        (*weights.shape[:-1], len(model_assets)), dtype=weights.dtype
-    )
-    aligned_weights[..., model_indices] = weights
-    return aligned_weights
-
-
 def _prepare_realized_attribution_inputs(
     portfolio: Portfolio,
     factor_model: FactorModel,
@@ -1618,7 +1676,10 @@ def _prepare_realized_attribution_inputs(
         else portfolio.weights
     )
     aligned_weights = _align_weights(
-        weights, portfolio.assets, factor_model.asset_names
+        weights=weights,
+        asset_names=portfolio.assets,
+        target_asset_names=factor_model.asset_names,
+        source="the factor model",
     )
     return aligned_weights, portfolio.returns[portfolio_indices], aligned_factor_model
 
@@ -1634,7 +1695,13 @@ def _select_realized_observation_window(
     alignment error.
     """
     factor_model_observations = factor_model.observations
-    portfolio_observation_mask = np.isin(observations, factor_model_observations)
+    # Pandas avoids the slow pairwise comparisons of np.isin on object timestamps.
+    portfolio_index = pd.Index(observations)
+    factor_model_index = pd.Index(factor_model_observations)
+    # Missing dates remain unmatched, as with NumPy membership.
+    portfolio_observation_mask = portfolio_index.notna() & portfolio_index.isin(
+        factor_model_index
+    )
     portfolio_indices = np.flatnonzero(portfolio_observation_mask).astype(
         np.intp, copy=False
     )
@@ -1658,7 +1725,9 @@ def _select_realized_observation_window(
         )
 
     selected_observations = observations[portfolio_indices]
-    model_observation_mask = np.isin(factor_model_observations, selected_observations)
+    model_observation_mask = factor_model_index.notna() & factor_model_index.isin(
+        portfolio_index[portfolio_indices]
+    )
     factor_model_indices = np.flatnonzero(model_observation_mask).astype(
         np.intp, copy=False
     )
@@ -1680,7 +1749,8 @@ def _get_risk(
 ) -> float:
     """Get the Portfolio risk measure when the weight of asset `i` is increased by `h`."""
     assert "weights" not in args
-    weights = weights.copy()
+    # Small perturbations can round away in float16 or float32.
+    weights = weights.astype(float)
     weights[i] += h
     return getattr(Portfolio(weights=weights, **args), measure.value)
 

@@ -7,6 +7,17 @@ from sklearn.linear_model import LinearRegression
 from skfolio.containers import AssetPanel, FieldCategorical
 from skfolio.descriptor import EWMarketBeta
 from skfolio.utils.stats import _market_returns
+from tests.test_descriptor._ew_reference import regression_path
+
+
+def _partial_fit_in_chunks(estimator, X, chunk_size):
+    """Feed `X` to `partial_fit_transform` in chunks and stack the outputs."""
+    return np.vstack(
+        [
+            estimator.partial_fit_transform(X[i : i + chunk_size])
+            for i in range(0, X.n_observations, chunk_size)
+        ]
+    )
 
 
 @pytest.fixture
@@ -122,10 +133,13 @@ class TestMarketSensitivityBasic:
         )
 
     def test_default_min_periods(self, clean_panel_data):
-        half_life = 10.2
-        ms = EWMarketBeta(half_life=half_life)
-        ms.fit_transform(clean_panel_data)
+        """`min_periods=None` defaults to ceil(half_life)."""
+        ms = EWMarketBeta(half_life=10.2)
+        result = ms.fit_transform(clean_panel_data)
+
         assert ms._min_periods == 11
+        assert np.isnan(result[:10]).all()
+        assert np.isfinite(result[10:]).all()
 
     def test_market_beta_fitted_attribute(self, clean_panel_data):
         ms = EWMarketBeta(half_life=10, min_periods=5)
@@ -189,39 +203,41 @@ class TestPartialFit:
         np.testing.assert_array_almost_equal(result_fit, result_pf)
 
     def test_partial_fit_chunked(self, clean_panel_data):
+        expected = EWMarketBeta(
+            half_life=10, aggregation_period=1, min_periods=5
+        ).fit_transform(clean_panel_data)
+
         ms = EWMarketBeta(half_life=10, aggregation_period=1, min_periods=5)
+        result = _partial_fit_in_chunks(ms, clean_panel_data, chunk_size=20)
 
-        n_obs = clean_panel_data.n_observations
-        chunk_size = 20
-        for i in range(0, n_obs, chunk_size):
-            end = min(i + chunk_size, n_obs)
-            chunk = clean_panel_data[i:end]
-            ms.partial_fit_transform(chunk)
-
-        assert not np.all(np.isnan(ms._betas))
+        np.testing.assert_array_equal(result, expected)
 
     def test_partial_fit_buffer_persistence(self, clean_panel_data):
+        """An incomplete aggregation window carries over to the next call."""
+        expected = EWMarketBeta(
+            half_life=5, aggregation_period=5, min_periods=2
+        ).fit_transform(clean_panel_data)
+
         ms = EWMarketBeta(half_life=5, aggregation_period=5, min_periods=2)
+        first = ms.partial_fit_transform(clean_panel_data[:3])
+        assert np.isnan(first).all()
 
-        chunk1 = clean_panel_data[:3]
-        ms.partial_fit_transform(chunk1)
-        assert ms._buffer_idx == 3
+        second = ms.partial_fit_transform(clean_panel_data[3:7])
+        assert np.isnan(second).all()
 
-        chunk2 = clean_panel_data[3:7]
-        ms.partial_fit_transform(chunk2)
-        assert ms._buffer_idx == 2
+        rest = ms.partial_fit_transform(clean_panel_data[7:])
+        result = np.vstack([first, second, rest])
+        np.testing.assert_array_equal(result, expected)
 
     def test_partial_fit_with_aggregation(self, clean_panel_data):
+        expected = EWMarketBeta(
+            half_life=5, aggregation_period=5, min_periods=3
+        ).fit_transform(clean_panel_data)
+
         ms = EWMarketBeta(half_life=5, aggregation_period=5, min_periods=3)
+        result = _partial_fit_in_chunks(ms, clean_panel_data, chunk_size=12)
 
-        n_obs = clean_panel_data.n_observations
-        chunk_size = 12
-        for i in range(0, n_obs, chunk_size):
-            end = min(i + chunk_size, n_obs)
-            chunk = clean_panel_data[i:end]
-            ms.partial_fit_transform(chunk)
-
-        assert not np.all(np.isnan(ms._betas))
+        np.testing.assert_array_equal(result, expected)
 
 
 class TestNaNHandling:
@@ -397,11 +413,18 @@ class TestEdgeCases:
     """Tests for edge cases."""
 
     def test_single_observation_partial_fit(self, clean_panel_data):
+        X = clean_panel_data[:10]
+        expected = EWMarketBeta(
+            half_life=5, aggregation_period=5, min_periods=2
+        ).fit_transform(X)
+
         ms = EWMarketBeta(half_life=5, aggregation_period=5, min_periods=2)
-        for i in range(10):
-            chunk = clean_panel_data[i : i + 1]
-            ms.partial_fit_transform(chunk)
-        assert ms._t == 2  # 10 obs / 5 aggregation = 2 complete periods
+        result = _partial_fit_in_chunks(ms, X, chunk_size=1)
+
+        np.testing.assert_array_equal(result, expected)
+        # Two five-observation windows reach min_periods at the last observation.
+        assert np.isnan(result[:9]).all()
+        assert not np.isnan(result[9]).any()
 
     def test_reset_on_fit_transform(self, clean_panel_data):
         ms = EWMarketBeta(half_life=10, aggregation_period=5, min_periods=3)
@@ -413,12 +436,14 @@ class TestEdgeCases:
         n_obs = clean_panel_data.n_observations
         ms = EWMarketBeta(half_life=5, aggregation_period=n_obs, min_periods=1)
         result = ms.fit_transform(clean_panel_data)
-        assert ms._t == 1
-        assert not np.all(np.isnan(result[-1, :]))
+        # A single aggregated period, completed at the last observation.
+        assert np.isnan(result[:-1]).all()
+        assert np.isnan(result[-1]).all()  # One pair cannot identify a slope.
 
     def test_eps_numerical_stability(self, clean_panel_data):
         ms = EWMarketBeta(half_life=10, aggregation_period=1, min_periods=5, eps=1e-12)
-        result = ms.fit_transform(clean_panel_data)
+        with pytest.warns(FutureWarning, match="eps is deprecated"):
+            result = ms.fit_transform(clean_panel_data)
         valid_mask = ~np.isnan(result)
         assert not np.any(np.isinf(result[valid_mask]))
 
@@ -431,69 +456,19 @@ class TestEdgeCases:
 class TestRegression:
     """Regression tests to catch computation changes."""
 
-    def test_exact_betas_no_aggregation(self, deterministic_data):
-        ms = EWMarketBeta(half_life=5, aggregation_period=1, min_periods=5)
-        result = ms.fit_transform(deterministic_data)
-
-        expected_final = np.array([0.83738619, 1.14133883, 1.02127497])
-        expected_mid = np.array([0.83281078, 1.2263914, 0.9407978])
-
-        np.testing.assert_array_almost_equal(
-            result[-1, :],
-            expected_final,
-            decimal=6,
-        )
-        np.testing.assert_array_almost_equal(
-            result[10, :],
-            expected_mid,
-            decimal=6,
-        )
-
-    def test_exact_ewma_state_no_aggregation(self, deterministic_data):
-        ms = EWMarketBeta(half_life=5, aggregation_period=1, min_periods=5)
-        ms.fit_transform(deterministic_data)
-
-        assert ms._t == 20
-        np.testing.assert_almost_equal(ms._mu_market, 0.002390779182924834, decimal=10)
-        np.testing.assert_almost_equal(
-            ms._var_market, 0.00016516762777270087, decimal=10
-        )
-        np.testing.assert_array_almost_equal(
-            ms._mu_assets,
-            np.array([0.00215129, 0.00257907, 0.00244197]),
-            decimal=6,
-        )
-        np.testing.assert_array_almost_equal(
-            ms._cov_assets,
-            np.array([0.00013831, 0.00018851, 0.00016868]),
-            decimal=6,
-        )
+    def test_exact_betas_and_ewma_state_no_aggregation(self, deterministic_data):
+        """Compare every emitted slope with independent batch least squares."""
+        estimator = EWMarketBeta(half_life=5, min_periods=5)
+        result = estimator.fit_transform(deterministic_data)
+        expected = regression_path(deterministic_data, 5, 5)
+        np.testing.assert_allclose(result, expected, rtol=1e-12)
 
     def test_exact_betas_with_aggregation(self, deterministic_data):
-        ms = EWMarketBeta(half_life=3, aggregation_period=5, min_periods=2)
-        result = ms.fit_transform(deterministic_data)
-
-        assert ms._t == 4
-
-        expected_final = np.array([1.26360874, 1.54865494, 0.18773542])
-        expected_idx9 = np.array([1.84586389, 0.69576948, 0.45836552])
-        expected_idx14 = np.array([1.2625842, 1.40378224, 0.33363275])
-
-        np.testing.assert_array_almost_equal(
-            result[-1, :],
-            expected_final,
-            decimal=6,
-        )
-        np.testing.assert_array_almost_equal(
-            result[9, :],
-            expected_idx9,
-            decimal=6,
-        )
-        np.testing.assert_array_almost_equal(
-            result[14, :],
-            expected_idx14,
-            decimal=6,
-        )
+        estimator = EWMarketBeta(half_life=3, aggregation_period=5, min_periods=2)
+        result = estimator.fit_transform(deterministic_data)
+        expected = regression_path(deterministic_data, 3, 2, aggregation_period=5)
+        np.testing.assert_allclose(result, expected, rtol=1e-12)
+        assert np.isnan(result[:9]).all()
 
     def test_beta_held_within_aggregation_window(self, deterministic_data):
         ms = EWMarketBeta(half_life=3, aggregation_period=5, min_periods=2)
@@ -507,36 +482,30 @@ class TestRegression:
                 err_msg=f"Beta at index {i} should equal beta at index 9",
             )
 
-    def test_partial_fit_exact_match(self, deterministic_data):
-        ms_fit = EWMarketBeta(half_life=5, aggregation_period=1, min_periods=5)
-        ms_fit.fit_transform(deterministic_data)
+    @pytest.mark.parametrize(
+        "half_life, aggregation_period, min_periods, chunk_size",
+        [(5, 1, 5, 7), (3, 5, 2, 3)],
+    )
+    def test_partial_fit_exact_match(
+        self, deterministic_data, half_life, aggregation_period, min_periods, chunk_size
+    ):
+        ms_fit = EWMarketBeta(
+            half_life=half_life,
+            aggregation_period=aggregation_period,
+            min_periods=min_periods,
+        )
+        result_fit = ms_fit.fit_transform(deterministic_data)
 
-        ms_pf = EWMarketBeta(half_life=5, aggregation_period=1, min_periods=5)
-        n_obs = deterministic_data.n_observations
-        for i in range(0, n_obs, 7):
-            end = min(i + 7, n_obs)
-            chunk = deterministic_data[i:end]
-            ms_pf.partial_fit_transform(chunk)
+        # Check that averaging continues correctly across partial_fit_transform calls.
+        ms_pf = EWMarketBeta(
+            half_life=half_life,
+            aggregation_period=aggregation_period,
+            min_periods=min_periods,
+        )
+        result_pf = _partial_fit_in_chunks(ms_pf, deterministic_data, chunk_size)
 
-        assert ms_fit._t == ms_pf._t
-        np.testing.assert_array_equal(ms_fit._mu_assets, ms_pf._mu_assets)
-        np.testing.assert_array_equal(ms_fit._cov_assets, ms_pf._cov_assets)
-        np.testing.assert_equal(ms_fit._mu_market, ms_pf._mu_market)
-        np.testing.assert_equal(ms_fit._var_market, ms_pf._var_market)
-
-    def test_partial_fit_aggregation_exact_match(self, deterministic_data):
-        ms_fit = EWMarketBeta(half_life=3, aggregation_period=5, min_periods=2)
-        ms_fit.fit_transform(deterministic_data)
-
-        ms_pf = EWMarketBeta(half_life=3, aggregation_period=5, min_periods=2)
-        n_obs = deterministic_data.n_observations
-        for i in range(0, n_obs, 3):
-            end = min(i + 3, n_obs)
-            chunk = deterministic_data[i:end]
-            ms_pf.partial_fit_transform(chunk)
-
-        assert ms_fit._t == ms_pf._t
-        np.testing.assert_array_equal(ms_fit._betas, ms_pf._betas)
+        np.testing.assert_array_equal(result_pf, result_fit)
+        np.testing.assert_array_equal(ms_pf.market_beta_, ms_fit.market_beta_)
 
 
 # ---------------------------------------------------------------------------
@@ -590,16 +559,25 @@ class TestShrinkage:
     """Tests for Bayesian shrinkage feature."""
 
     def test_shrinkage_disabled_by_default(self, data_with_groups):
-        ms = EWMarketBeta(half_life=5, min_periods=5)
-        ms.fit_transform(data_with_groups)
-        assert ms._shrinkage_enabled is False
+        """Without `shrinkage_group`, group labels in the panel are ignored."""
+        without_groups = data_with_groups.copy()
+        del without_groups["industry"]
 
-    def test_shrinkage_enabled_with_group(self, data_with_groups):
+        ms = EWMarketBeta(half_life=5, min_periods=5)
+        with_groups = ms.fit_transform(data_with_groups)
+        assert ms._shrinkage_enabled is False
+        np.testing.assert_array_equal(with_groups, ms.fit_transform(without_groups))
+
+    def test_shrinkage_requires_group_field(self, data_with_groups):
+        """With `shrinkage_group`, the panel must provide that field."""
+        without_groups = data_with_groups.copy()
+        del without_groups["industry"]
+
         ms = EWMarketBeta(half_life=5, min_periods=5, shrinkage_group="industry")
-        ms.fit_transform(data_with_groups)
-        assert ms._shrinkage_enabled is True
-        assert hasattr(ms, "_var_residual")
-        assert ms._var_residual is not None
+        with pytest.raises(
+            ValueError, match=r"Required fields are missing: \['industry'\]"
+        ):
+            ms.fit_transform(without_groups)
 
     def test_shrinkage_group_must_be_categorical(self, data_with_groups):
         X = data_with_groups.copy()
@@ -622,6 +600,7 @@ class TestShrinkage:
         result_shrunk = ms_shrunk.fit_transform(data_with_groups)
         shrunk_betas = result_shrunk[-1, :]
 
+        assert ms_shrunk._shrinkage_enabled is True
         assert not np.allclose(raw_betas, shrunk_betas)
         assert not np.any(np.isnan(raw_betas))
         assert not np.any(np.isnan(shrunk_betas))
@@ -691,23 +670,21 @@ class TestShrinkage:
         )
         result = ms.fit_transform(data_with_groups)
         assert not np.all(np.isnan(result[-1, :]))
-        assert hasattr(ms, "_var_residual")
+
+        raw = EWMarketBeta(
+            half_life=3, aggregation_period=5, min_periods=2
+        ).fit_transform(data_with_groups)
+        assert not np.allclose(result[-1, :], raw[-1, :])
 
     def test_shrinkage_partial_fit(self, data_with_groups):
         ms_fit = EWMarketBeta(half_life=5, min_periods=5, shrinkage_group="industry")
-        ms_fit.fit_transform(data_with_groups)
+        result_fit = ms_fit.fit_transform(data_with_groups)
 
         ms_pf = EWMarketBeta(half_life=5, min_periods=5, shrinkage_group="industry")
-        n_obs = data_with_groups.n_observations
-        chunk_size = 7
-        for i in range(0, n_obs, chunk_size):
-            end = min(i + chunk_size, n_obs)
-            chunk = data_with_groups[i:end]
-            ms_pf.partial_fit_transform(chunk)
+        result_pf = _partial_fit_in_chunks(ms_pf, data_with_groups, chunk_size=7)
 
-        np.testing.assert_array_almost_equal(
-            ms_fit._var_residual, ms_pf._var_residual, decimal=10
-        )
+        np.testing.assert_array_equal(result_pf, result_fit)
+        np.testing.assert_array_equal(ms_pf.market_beta_, ms_fit.market_beta_)
 
     def test_invalid_min_group_size(self, data_with_groups):
         ms = EWMarketBeta(

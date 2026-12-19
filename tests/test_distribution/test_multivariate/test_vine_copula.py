@@ -647,44 +647,44 @@ def _check_vine_output(model, expected_marginals, expected_trees):
 
 
 def test_vine_copula(X, expected_marginals, expected_trees):
-    # s = time.time()
     model = VineCopula(n_jobs=-1, max_depth=None)
     model.fit(X)
-    # e = time.time()
-    # assert (e - s) < 20 # For local sanity check
-    # 10s
     _check_vine_output(model, expected_marginals, expected_trees)
-    sample = model.sample(n_samples=1000)
-    assert sample.shape == (1000, 20)
+
+    # The shape and plotting checks only need a small batch of samples.
+    n_samples = 100
+    sample = model.sample(n_samples=n_samples)
+    assert sample.shape == (n_samples, 20)
     with pytest.warns(UserWarning, match="^When performing conditional sampling"):
         sample = model.sample(
-            n_samples=1000,
+            n_samples=n_samples,
             conditioning={
                 0: -0.4,
                 1: (None, -0.5),
-                2: np.full(1000, -0.3),
+                2: np.full(n_samples, -0.3),
             },
         )
-        assert sample.shape == (1000, 20)
+        assert sample.shape == (n_samples, 20)
 
     _ = model.fitted_repr
 
-    _ = model.plot_scatter_matrix(X)
+    _ = model.plot_scatter_matrix(X, n_samples=n_samples)
     with pytest.warns(UserWarning, match="^When performing conditional sampling"):
         _ = model.plot_scatter_matrix(
+            n_samples=n_samples,
             conditioning={
                 0: -0.4,
                 1: (None, -0.5),
-                2: np.full(1000, -0.3),
+                2: np.full(n_samples, -0.3),
             },
         )
         _ = model.plot_marginal_distributions(
-            X,
-            n_samples=len(X),
+            X.iloc[:n_samples],
+            n_samples=n_samples,
             conditioning={
                 0: -0.4,
                 1: (None, -0.5),
-                2: np.full(len(X), -0.3),
+                2: np.full(n_samples, -0.3),
             },
         )
     model.display_vine()
@@ -755,6 +755,8 @@ def test_clear_cache(X, max_depth):
 
 
 def test_memory_fit(X):
+    # Use enough rows for return arrays to dominate fixed Python overhead.
+    X = np.tile(X, (4, 1))
     n_observations, n_assets = X.shape
     col = n_observations * 8
 
@@ -768,20 +770,22 @@ def test_memory_fit(X):
     _model().fit(X)
     gc.collect()
 
-    if not tracemalloc.is_tracing():
+    already_tracing = tracemalloc.is_tracing()
+    if not already_tracing:
         tracemalloc.start()
-    tracemalloc.clear_traces()
-    tracemalloc.reset_peak()
-    start = tracemalloc.get_traced_memory()
-    _model().fit(X)
-    end = tracemalloc.get_traced_memory()
-    current = end[0] - start[0]
-    peak = end[1] - start[1]
+    try:
+        tracemalloc.clear_traces()
+        baseline = tracemalloc.get_traced_memory()[0]
+        tracemalloc.reset_peak()
+        _model().fit(X)
+        current, peak = tracemalloc.get_traced_memory()
+    finally:
+        if not already_tracing:
+            tracemalloc.stop()
 
-    assert current < col * n_assets * 1.5
+    assert current - baseline < col * n_assets * 1.5
     expected_peak = col * 2 * (2 * n_assets - 1)
-    assert peak < expected_peak * 1.5
-    tracemalloc.stop()
+    assert peak - baseline < expected_peak * 1.5
 
 
 def test_memory_sample(X):
@@ -795,22 +799,24 @@ def test_memory_sample(X):
     )
     model.fit(X)
 
-    if not tracemalloc.is_tracing():
+    already_tracing = tracemalloc.is_tracing()
+    if not already_tracing:
         tracemalloc.start()
-    tracemalloc.clear_traces()
-    tracemalloc.reset_peak()
-    start = tracemalloc.get_traced_memory()
-    _ = model.sample(n_samples)
-    end = tracemalloc.get_traced_memory()
-    current = end[0] - start[0]
-    peak = end[1] - start[1]
+    try:
+        tracemalloc.clear_traces()
+        baseline = tracemalloc.get_traced_memory()[0]
+        tracemalloc.reset_peak()
+        _ = model.sample(n_samples)
+        current, peak = tracemalloc.get_traced_memory()
+    finally:
+        if not already_tracing:
+            tracemalloc.stop()
 
     expected_current = col * n_assets
     expected_peak_without_optim = col * 2 * (n_assets * (n_assets + 1) / 2)
 
-    assert current < expected_current * 1.5
-    assert peak < expected_peak_without_optim * 0.5
-    tracemalloc.stop()
+    assert current - baseline < expected_current * 1.5
+    assert peak - baseline < expected_peak_without_optim * 0.5
 
 
 @pytest.mark.parametrize(
@@ -1250,6 +1256,37 @@ def test_vine_sample(X, max_depth, expected):
     np.testing.assert_array_almost_equal(sample, expected, 5)
 
 
+def test_vine_sample_asymmetric_edge_margins():
+    X = np.random.default_rng(0).uniform(size=(100, 4))
+    model = VineCopula(
+        fit_marginals=False,
+        copula_candidates=[GaussianCopula()],
+        central_assets=[0],
+        random_state=42,
+    ).fit(X)
+    independence = IndependentCopula().fit(X[:, :2])
+    edges = [edge for tree in model.trees_ for edge in tree.edges]
+    for edge in edges:
+        edge.copula = independence
+    independent = model.sample(n_samples=16)
+    rotated = ClaytonCopula().fit(X[:, :2])
+    rotated.theta_ = 2.0
+    rotated.rotation_ = CopulaRotation.R90
+
+    # With only one dependent edge, its forward conditional CDF must recover
+    # the independent draws for the simulated margin at every tree level.
+    for edge in edges:
+        edge.copula = rotated
+        i, j = edge.cond_sets.conditioned
+        draws = model.sample(n_samples=16)
+        first_margin = np.allclose(draws[:, i], independent[:, i])
+        draws[:, j if first_margin else i] = rotated.partial_derivative(
+            draws[:, [i, j]], first_margin=first_margin
+        )
+        np.testing.assert_allclose(draws, independent)
+        edge.copula = independence
+
+
 def test_vine_sample_truncated_consistency(X):
     ref_model = VineCopula(max_depth=10, random_state=42)
     ref_model.fit(np.array(X)[:, :5])
@@ -1629,6 +1666,72 @@ def test_vine_score_samples_log_transform(small_returns):
     assert np.all(np.isfinite(scores))
 
 
+def test_vine_score_samples_log_transform_applies_jacobian(small_returns):
+    """Scoring a log-transformed vine returns the density in return space.
+
+    Fitting on ``log1p(X)`` maps the density, so the log-density of ``X``
+    carries the change-of-variables term ``-sum(log1p(x))``.
+    """
+    params = dict(
+        marginal_candidates=[Gaussian()],
+        copula_candidates=[GaussianCopula()],
+        random_state=0,
+    )
+    scores = (
+        VineCopula(log_transform=True, **params)
+        .fit(small_returns)
+        .score_samples(small_returns)
+    )
+    log_returns = np.log1p(small_returns)
+    untransformed = (
+        VineCopula(log_transform=False, **params)
+        .fit(log_returns)
+        .score_samples(log_returns)
+    )
+    np.testing.assert_allclose(scores, untransformed - np.sum(log_returns, axis=1))
+
+
+@pytest.mark.parametrize("mask", [[True, False, False], [1, 0, 0], [1.0, 0.0, 0.0]])
+def test_vine_score_samples_log_transform_partial_mask(small_returns, mask):
+    """Only the transformed columns contribute their Jacobian term."""
+    params = dict(
+        marginal_candidates=[Gaussian()],
+        copula_candidates=[GaussianCopula()],
+        random_state=0,
+    )
+    scores = (
+        VineCopula(log_transform=mask, **params)
+        .fit(small_returns)
+        .score_samples(small_returns)
+    )
+    transformed = np.column_stack(
+        [np.log1p(small_returns[:, 0]), small_returns[:, 1], small_returns[:, 2]]
+    )
+    untransformed = (
+        VineCopula(log_transform=False, **params)
+        .fit(transformed)
+        .score_samples(transformed)
+    )
+    np.testing.assert_allclose(scores, untransformed - np.log1p(small_returns[:, 0]))
+
+
+@pytest.mark.parametrize("log_transform", [True, [True, False, False]])
+def test_vine_score_samples_log_transform_without_marginals(
+    small_uniforms, log_transform
+):
+    """An independent copula contributes only the log-transform Jacobian."""
+    X = np.where(log_transform, np.expm1(small_uniforms), small_uniforms)
+    model = VineCopula(
+        fit_marginals=False,
+        log_transform=log_transform,
+        copula_candidates=[IndependentCopula()],
+        random_state=0,
+    ).fit(X)
+
+    expected = -np.sum(np.where(log_transform, small_uniforms, 0.0), axis=1)
+    np.testing.assert_allclose(model.score_samples(X), expected)
+
+
 def test_vine_score_samples_without_marginals(small_uniforms):
     model = VineCopula(
         fit_marginals=False, copula_candidates=[GaussianCopula()], random_state=0
@@ -1659,8 +1762,32 @@ def test_vine_conditioning_raise(small_model):
         small_model.sample(n_samples=5, conditioning={0: (0.1, 0.2, 0.3)})
     with pytest.raises(ValueError, match="lower bound must be lower than"):
         small_model.sample(n_samples=5, conditioning={0: (0.5, -0.5)})
+
+
+@pytest.mark.parametrize(
+    "bounds",
+    [
+        (1j, 0.8),
+        (0.2, 1j),
+        ("0.2", 0.8),
+        (0.2, "0.8"),
+        (False, 0.8),
+        (0.2, True),
+        (np.bool_(False), 0.8),
+        (0.2, np.bool_(True)),
+    ],
+)
+def test_vine_conditioning_rejects_invalid_bounds(small_model, bounds):
+    """Conditioning bounds reject strings, complex numbers and booleans."""
+    with pytest.raises(ValueError, match="bounds must be real numbers or None"):
+        small_model.sample(n_samples=5, conditioning={0: bounds})
+
+
+@pytest.mark.parametrize("value", ["abc", 1j, True, np.bool_(False)])
+def test_vine_conditioning_rejects_invalid_scalar(small_model, value):
+    """Scalar conditioning uses the same real-number check as bounds."""
     with pytest.raises(ValueError, match="Conditioning values should be numbers"):
-        small_model.sample(n_samples=5, conditioning={0: "abc"})
+        small_model.sample(n_samples=5, conditioning={0: value})
 
 
 def test_vine_conditioning_keys_not_in_X(small_model):

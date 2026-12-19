@@ -87,6 +87,9 @@ Functions
     measures.owa_gmd_weights
     measures.effective_number_assets
     measures.correlation
+    measures.expected_max_sharpe_ratio
+    measures.probabilistic_sharpe_ratio
+    measures.deflated_sharpe_ratio
 
 .. _portfolio_ref:
 
@@ -120,6 +123,16 @@ Classes
     portfolio.Portfolio
     portfolio.FailedPortfolio
     portfolio.MultiPeriodPortfolio
+
+Functions
+---------
+
+.. autosummary::
+    :nosignatures:
+    :toctree: generated/
+    :template: function.rst
+
+    portfolio.dependency_exposure
 
 
 .. _population_ref:
@@ -163,6 +176,8 @@ Classes
 
     containers.AssetPanel
     containers.AssetPanelView
+    containers.Graph
+    containers.GraphSeries
 
 Field Base Class
 ----------------
@@ -767,6 +782,7 @@ Classes
     distance.SpearmanDistance
     distance.CovarianceDistance
     distance.DistanceCorrelation
+    distance.GraphDistance
     distance.MutualInformation
 
 .. _seriation_ref:

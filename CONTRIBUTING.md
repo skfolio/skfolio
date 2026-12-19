@@ -21,6 +21,9 @@ Please report security vulnerabilities according to our
 For substantial changes, consider opening an issue first. This gives maintainers and
 contributors an opportunity to discuss the scope and approach before implementation.
 
+New dependencies must be discussed with the core maintainers before
+implementation. We aim to keep the core dependency set small.
+
 ### Report a bug
 
 A useful bug report includes:
@@ -39,6 +42,25 @@ A useful feature proposal:
 - Describes the expected behavior.
 - Keeps the initial scope as narrow as practical.
 - Mentions alternatives or prior approaches when relevant.
+
+## AI contributions
+
+AI-assisted and fully AI-generated PRs are welcome, including submissions by AI
+agents. All PRs must follow the same contributing guidelines, including the
+[tests and code quality checks](#tests-and-code-quality).
+
+Complete the **AI use** section of the pull request template. If no AI was used
+to prepare the PR, write **None**. Otherwise, list the tools and models used
+(if known), describe what AI did, and state whether a person reviewed all, some,
+or none of the changes before submission. Use **Unknown** where needed.
+
+## How we review PRs
+
+PR review and approval are handled exclusively by skfolio's core maintainers.
+We combine AI reviews using the latest versions of two different frontier models
+with a full human review. We hold every PR to the highest standards of correctness
+and maintainability, ensuring consistency with skfolio's architecture and API
+design.
 
 ## Development setup
 
@@ -121,8 +143,7 @@ Unused ignore comments also fail the check.
 skfolio is a library that supports the dependency versions allowed by
 `pyproject.toml`, so `uv.lock` is not committed. CI tests this range, from the
 minimum supported versions to the latest releases, lints with the latest Ruff
-release and type checks with the latest ty release. ty is in beta, so a new ty
-release can report diagnostics on code that has not changed.
+release and type checks with the ty version pinned in the `dev` dependency group.
 
 `uv sync` keeps the versions recorded in your local `uv.lock`. If CI reports a
 failure that you cannot reproduce locally, update your environment to the latest
@@ -136,37 +157,45 @@ Add `--group docs` or `--group notebooks` if you use those tools.
 
 ## Documentation
 
+Run these commands from the repository root.
+
 If your change affects the documentation, install the documentation dependencies:
 
 ```shell
 uv sync --group docs
-cd docs
 ```
 
 For a fast build without executing the tutorials, as run by CI:
 
 ```shell
-SKFOLIO_DOCS_FAST=1 uv run sphinx-build -b html . _build
+uv run sphinx-build -b html -t fast docs docs/_build
 ```
 
-Fast mode also skips the JupyterLite site and the sphinx-llm Markdown build. In
-PowerShell, run `$env:SKFOLIO_DOCS_FAST = "1"` before the build and
-`Remove-Item Env:SKFOLIO_DOCS_FAST` after it.
+Fast mode also skips the JupyterLite site and the sphinx-llm Markdown build.
 
 To execute a single tutorial, replace the filename in `filename_pattern`:
 
 ```shell
-uv run sphinx-build -b html -D 'sphinx_gallery_conf.filename_pattern=plot_characteristics_factor_model\.py$' -D sphinx_gallery_conf.run_stale_examples=True . _build
+uv run sphinx-build -b html -D 'sphinx_gallery_conf.filename_pattern=plot_characteristics_factor_model\.py$' -D sphinx_gallery_conf.run_stale_examples=True docs docs/_build
 ```
 
 To execute the complete gallery locally when needed:
 
 ```shell
-uv run sphinx-build -b html . _build
+uv run sphinx-build -b html docs docs/_build
 ```
 
 The complete gallery can take about 30 minutes and is also executed by the
 documentation deployment workflow.
+
+To preview a completed build:
+
+```shell
+uv run python -m http.server --directory docs/_build
+```
+
+Open [localhost:8000](http://localhost:8000) in your browser. Press `Ctrl+C` to stop
+the server.
 
 Sphinx-Gallery generates `docs/auto_examples` and `docs/_contents`.
 Edit the source tutorials under `examples` rather than editing these generated files.
@@ -210,14 +239,18 @@ Use `type(scope): description`, where the scope is optional. Common types are:
 - `ci`: Continuous integration changes.
 - `chore`: Repository maintenance.
 
-Add `!` for a breaking change, for example
-`feat!: remove deprecated parameter`.
+Discuss backward-incompatible changes with the maintainers before implementation.
+Major releases are coordinated by the maintainers.
 
 ```shell
 git add .
 git commit -m "feat(scope): describe your change"
 git push origin name-of-your-bugfix-or-feature
 ```
+
+Contributors without write access can have up to two open PRs at a time. This
+helps us keep the review queue manageable and give each contribution proper
+attention.
 
 Open a pull request through GitHub, or use the GitHub CLI:
 

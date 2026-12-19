@@ -288,24 +288,53 @@ def rand_weights(n: int, zeros: int = 0, seed: int | None = None) -> FloatArray:
     return k / k.sum()
 
 
-def is_cholesky_dec(x: FloatArray) -> bool:
-    """Returns True if Cholesky decomposition can be computed.
-    The matrix must be Hermitian (symmetric if real-valued) and positive-definite.
-    No checking is performed to verify whether the matrix is Hermitian or not.
+def is_cholesky_dec(x: FloatArray, *, overwrite_input: bool = False) -> bool:
+    """Return whether the matrix admits a Cholesky decomposition.
+
+    Cholesky factorization requires a positive definite matrix. Only the
+    lower triangle is read, so Hermitian symmetry is assumed and never
+    checked. No diagonal shift or tolerance is applied.
 
     Parameters
     ----------
-    x : ndarray of shape (n, m)
-       The matrix.
+    x : ndarray of shape (n, n)
+        Finite Hermitian matrix (symmetric for real inputs).
+
+    overwrite_input : bool, default=False
+        Allow the factorization to reuse the input buffer. Use this only
+        when the original matrix can be discarded, even if the check fails.
+        Writable, Fortran-contiguous float64 matrices can be factored in
+        place. Other inputs use the standard NumPy check.
 
     Returns
     -------
     value : bool
-        True if Cholesky decomposition can be applied to the matrix, False otherwise.
+        True if the factorization succeeds, False otherwise.
+
+    Notes
+    -----
+    Near singularity, roundoff can affect whether the factorization
+    succeeds. Use `is_positive_semidefinite` to allow zero eigenvalues
+    or specify an absolute tolerance.
     """
-    # Around 100 times faster than checking for positive eigenvalues with np.linalg.eigh
+    # Cholesky is usually faster than computing all eigenvalues and can stop at the
+    # first nonpositive pivot.
     try:
-        np.linalg.cholesky(x)
+        # A Fortran-order buffer lets LAPACK use the same lower-triangle algorithm as
+        # NumPy. Factoring the transpose with the upper-triangle algorithm can change
+        # the decision near singularity.
+        if (
+            overwrite_input
+            and isinstance(x, np.ndarray)
+            and x.ndim == 2
+            and x.shape[0] == x.shape[1]
+            and x.dtype == np.float64
+            and x.flags.f_contiguous
+            and x.flags.writeable
+        ):
+            sla.cho_factor(x, lower=True, overwrite_a=True, check_finite=False)
+        else:
+            np.linalg.cholesky(x)
         return True
     except np.linalg.LinAlgError:
         return False
@@ -1373,7 +1402,7 @@ def cs_pearson_correlation(
     b = np.broadcast_to(b, shape)
     if axis < -a.ndim or axis >= a.ndim:
         # AxisError moved under np.exceptions in NumPy 2.
-        raise getattr(np, "exceptions", np).AxisError(axis, a.ndim)  # ty: ignore[unresolved-attribute]
+        raise getattr(np, "exceptions", np).AxisError(axis, a.ndim)  # ty: ignore[missing-union-attribute]
     axis = axis % a.ndim
 
     valid = np.isfinite(a) & np.isfinite(b)
@@ -1440,11 +1469,29 @@ def cs_pearson_correlation(
     return float(corr) if corr.ndim == 0 else corr
 
 
+def _average_rank_1d(a: FloatArray) -> FloatArray:
+    """Assign average ranks to finite values in a one-dimensional array."""
+    valid = np.isfinite(a)
+
+    # Put nonfinite values last; mask their ranks below.
+    _, inverse, counts = np.unique(
+        np.where(valid, a, np.inf),
+        return_inverse=True,
+        return_counts=True,
+    )
+
+    # Each group's last rank minus half its span gives its average rank.
+    group_ranks = np.cumsum(counts) - (counts - 1) * 0.5
+    ranks = group_ranks[inverse]
+    ranks[~valid] = np.nan
+    return ranks
+
+
 def cs_rank(a: FloatArray, axis: int = 0) -> FloatArray:
     """Cross-sectional rank along an axis.
 
-    Ranks are 1-based. `NaN` values remain `NaN` and are excluded from the ranking
-    (i.e. only finite values receive ranks).
+    Ranks are 1-based, with ties assigned the average of their occupied ranks.
+    Nonfinite values receive `NaN` and are excluded from the ranking.
 
     Parameters
     ----------
@@ -1457,15 +1504,17 @@ def cs_rank(a: FloatArray, axis: int = 0) -> FloatArray:
     Returns
     -------
     ranks : ndarray
-        Same shape as *a*, dtype `float64`.
+        Same shape as *a*, dtype `float64`. Scalar inputs return a one-element array.
     """
-    a = np.asarray(a, dtype=float)
-    valid = np.isfinite(a)
-    a_filled = np.where(valid, a, np.inf)
-    order = np.argsort(np.argsort(a_filled, axis=axis), axis=axis)
-    ranks = order.astype(float) + 1.0
-    ranks[~valid] = np.nan
-    return ranks
+    a = np.atleast_1d(np.asarray(a, dtype=float))
+    # Preserve NumPy's scalar promotion and axis validation, including empty arrays.
+    values = np.moveaxis(a, axis, -1)
+    if a.size == 0:
+        return np.empty_like(a)
+
+    # Bound temporary allocations to one cross-section for large factor arrays.
+    ranks = np.apply_along_axis(_average_rank_1d, -1, values)
+    return np.moveaxis(ranks, -1, axis)
 
 
 def cs_spearman_correlation(
@@ -1479,7 +1528,7 @@ def cs_spearman_correlation(
 
     Ranks the jointly finite values of *a* and *b* along `axis` with :func:`cs_rank`,
     then computes their Pearson correlation via :func:`cs_pearson_correlation`
-    (unweighted).
+    (unweighted). Ties receive average ranks; constant ranks return `NaN`.
 
     Parameters
     ----------
@@ -1514,8 +1563,10 @@ def cs_spearman_correlation(
             f"`a` and `b` must be broadcastable, got shapes {a.shape} and {b.shape}."
         ) from None
 
-    a = np.broadcast_to(a, shape)
-    b = np.broadcast_to(b, shape)
+    # Match dimensions without repeating fully finite cross-sections before ranking.
+    # Missing values still require the pair-specific ranks computed below.
+    a = a.reshape((1,) * (len(shape) - a.ndim) + a.shape)
+    b = b.reshape((1,) * (len(shape) - b.ndim) + b.shape)
     valid = np.isfinite(a) & np.isfinite(b)
 
     if np.all(valid):

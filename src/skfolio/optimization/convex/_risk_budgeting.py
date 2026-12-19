@@ -21,7 +21,7 @@ from skfolio.measures import RiskMeasure
 from skfolio.optimization.convex._base import ConvexOptimization
 from skfolio.prior import BasePrior, EmpiricalPrior
 from skfolio.typing import ArrayLike
-from skfolio.utils.tools import args_names, check_estimator
+from skfolio.utils.tools import check_estimator
 
 
 class RiskBudgeting(ConvexOptimization):
@@ -303,6 +303,7 @@ class RiskBudgeting(ConvexOptimization):
             * Semi-Variance
             * Semi-Deviation
 
+        It is also used as the target return for Mean Absolute Deviation.
         The default (`None`) is to use the mean.
 
     cvar_beta : float, default=0.95
@@ -326,12 +327,12 @@ class RiskBudgeting(ConvexOptimization):
         It is a function that must take as argument the weights `w` and returns a
         CVXPY expression.
 
-    add_constraints : Callable[[cp.Variable], cp.Expression | list[cp.Expression]], optional
-        Add a custom constraint or a list of constraints to the existing constraints.
-        It must be a function taking the CVXPY weight variable `w` as its first
-        positional argument and, optionally, the estimator instance as its second.
-        It must return a CVXPY expression or a list of CVXPY expressions, evaluated
-        when `fit` is called.
+    add_constraints : Callable[[cp.Variable], cp.Constraint | list[cp.Constraint]], optional
+        Add custom constraints on the asset weights. During `fit`, the function takes
+        the CVXPY weight variable `w` as its first positional argument and, optionally,
+        the estimator instance as its second. It must return a CVXPY constraint or
+        a list of constraints. Boolean variables are not supported in `RiskBudgeting`.
+        See :ref:`Custom Constraints <custom_portfolio_constraints>`.
 
         For example, to require an effective number of assets of at least 20:
 
@@ -385,13 +386,13 @@ class RiskBudgeting(ConvexOptimization):
         https://www.cvxpy.org/tutorial/advanced/index.html#setting-solver-options
 
     scale_objective : float, optional
-        Scale each objective element by this value.
-        It can be used to increase the optimization accuracies in specific cases.
+        Positive scaling factor for the objective.
+        It can be used to improve optimization accuracy in specific cases.
         The default (`None`) is set depending on the problem.
 
     scale_constraints : float, optional
-        Scale each constraint element by this value.
-        It can be used to increase the optimization accuracies in specific cases.
+        Positive scaling factor for the built-in constraints.
+        It can be used to improve optimization accuracy in specific cases.
         The default (`None`) is set depending on the problem.
 
     save_problem : bool, default=False
@@ -429,8 +430,10 @@ class RiskBudgeting(ConvexOptimization):
     weights_ : ndarray of shape (n_assets,) or (n_optimizations, n_assets)
         Weights of the assets.
 
-    problem_values_ :  dict[str, float] | list[dict[str, float]] of size n_optimizations
-        Expression values retrieved from the CVXPY problem.
+    problem_values_ : dict[str, float] | list[dict[str, float]] of size n_optimizations
+        Expression values reported after solving the CVXPY problem, including
+        `"expected_return"`, `"risk"` and `"objective"`. `"risk"` is computed from the
+        fitted model and the final weights.
 
     prior_estimator_ : BasePrior
         Fitted `prior_estimator`.
@@ -521,7 +524,7 @@ class RiskBudgeting(ConvexOptimization):
         self,
         risk_measure: RiskMeasure = RiskMeasure.VARIANCE,
         risk_budget: dict[str, float] | ArrayLike | None = None,
-        prior_estimator: BasePrior | None = None,
+        prior_estimator: skt.Estimator[BasePrior] | None = None,
         min_weights: skt.MultiInput | None = 0.0,
         max_weights: skt.MultiInput | None = 1.0,
         transaction_costs: skt.MultiInput = 0.0,
@@ -533,7 +536,7 @@ class RiskBudgeting(ConvexOptimization):
         right_inequality: skt.Inequality | None = None,
         risk_free_rate: float = 0.0,
         min_return: skt.Target | None = None,
-        min_acceptable_return: skt.Target | None = None,
+        min_acceptable_return: float | None = None,
         cvar_beta: float = 0.95,
         evar_beta: float = 0.95,
         cdar_beta: float = 0.95,
@@ -610,8 +613,7 @@ class RiskBudgeting(ConvexOptimization):
             self, X, skip_check_array=True, ensure_all_finite="allow-nan"
         )
 
-        if not isinstance(self.risk_measure, RiskMeasure):
-            raise TypeError("risk_measure must be of type `RiskMeasure`")
+        self._validate_params()
 
         # Used to avoid adding multiple times similar constrains linked to identical
         # risk models
@@ -654,25 +656,25 @@ class RiskBudgeting(ConvexOptimization):
         factor = cp.Variable()
 
         # Expected returns
-        expected_return = (
-            self._cvx_expected_return(return_distribution=return_distribution, w=w)
-            - self._cvx_transaction_cost(
-                return_distribution=return_distribution, w=w, factor=factor
-            )
-            - self._cvx_management_fee(return_distribution=return_distribution, w=w)
+        gross_return, _ = self._cvx_expected_return(
+            return_distribution=return_distribution, w=w
         )
+        costs_and_fees, _, _ = self._cvx_costs_and_fees(w, factor)
+        expected_return = gross_return - costs_and_fees
 
         # risk budgeting constraint
         constraints = [risk_budget @ cp.log(w) * self._scale_constraints >= 0]
 
         # weight constraints
-        constraints += self._get_weight_constraints(
+        weight_constraints, _ = self._get_weight_constraints(
             n_assets=n_assets,
             w=w,
             factor=factor,
             allow_negative_weights=False,
             return_distribution=return_distribution,
         )
+
+        constraints += weight_constraints
 
         parameters_values = []
 
@@ -687,25 +689,20 @@ class RiskBudgeting(ConvexOptimization):
 
         # risk and risk constraints
         risk_func = getattr(self, f"_{self.risk_measure.value}_risk")
-        args = {}
-        for arg_name in args_names(risk_func):
-            if arg_name == "return_distribution":
-                args[arg_name] = return_distribution
-            elif arg_name == "w":
-                args[arg_name] = w
-            elif arg_name == "factor":
-                if self.risk_measure in [RiskMeasure.FIRST_LOWER_PARTIAL_MOMENT]:
-                    args[arg_name] = factor
-                else:
-                    args[arg_name] = cp.Constant(1)
-            else:
-                args[arg_name] = getattr(self, arg_name)
-        risk, constraints_i = risk_func(**args)
+        risk, constraints_i = risk_func(return_distribution, w, factor)
         constraints += constraints_i
+        reported_risk = self._cvx_reported_risk(risk, return_distribution, w, factor)
 
         # custom objectives and constraints
         custom_objective = self._get_custom_objective(w=w)
-        constraints += self._get_custom_constraints(w=w)
+        custom_constraints, boolean_products = self._get_custom_constraints(
+            w=w, factor=factor, other_expressions=(custom_objective, gross_return)
+        )
+        if boolean_products:
+            raise ValueError(
+                "RiskBudgeting does not support Boolean variables in `add_constraints`."
+            )
+        constraints += custom_constraints
 
         objective = cp.Minimize(
             risk * self._scale_objective + custom_objective * self._scale_objective
@@ -720,9 +717,9 @@ class RiskBudgeting(ConvexOptimization):
             w=w,
             factor=factor,
             parameters_values=parameters_values,
-            expressions={
-                "expected_return": expected_return,
-                "risk": risk,
+            reporting_expressions={
+                "expected_return": expected_return / factor,
+                "risk": reported_risk,
                 "factor": factor,
             },
         )

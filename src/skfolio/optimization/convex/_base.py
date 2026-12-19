@@ -8,19 +8,22 @@
 
 from __future__ import annotations
 
+import functools
 import warnings
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from enum import auto
 from typing import Any, TypeVar
 
 import cvxpy as cp
 import cvxpy.constraints.constraint as cpc
 import numpy as np
+import scipy.sparse as sp
 import scipy.sparse.linalg as sla
 import sklearn.utils.metadata_routing as skm
 from cvxpy.reductions.solvers.defines import MI_SOLVERS
 
+import skfolio.measures as mt
 import skfolio.typing as skt
 from skfolio._constants import (
     _MANAGEMENT_FEES,
@@ -29,6 +32,12 @@ from skfolio._constants import (
 from skfolio.exceptions import ConvexOptimizationError, OptimizationError
 from skfolio.measures import RiskMeasure, owa_gmd_weights
 from skfolio.optimization._base import BaseOptimization
+from skfolio.optimization.convex._utils import (
+    _DEFAULT_HOMOGENIZATION_FACTOR_BOUND,
+    _EXTREME_HOMOGENIZATION_FACTOR_BOUND,
+    _RatioBounds,
+    _homogenize_constraints,
+)
 from skfolio.prior import BasePrior, ReturnDistribution
 from skfolio.typing import AnyArray, ArrayLike, BoolArray, FloatArray, StrArray
 from skfolio.uncertainty_set import (
@@ -41,12 +50,26 @@ from skfolio.utils.equations import equations_to_matrix, group_cardinalities_to_
 from skfolio.utils.tools import (
     AutoEnum,
     _get_liquidation_turnover_and_cost,
+    _is_real_number,
     _validate_positive_real,
+    _validate_unit_interval,
+    _weighted_variance_correction,
+    args_names,
     cache_method,
     input_to_array,
 )
 
 INSTALLED_SOLVERS = cp.installed_solvers()
+
+# Conic residuals can represent an equality-constrained zero as a tiny positive
+# value. Dividing homogeneous weights by such a value is unsafe.
+_MIN_HOMOGENIZATION_FACTOR = 1e-12
+
+# We allow 0.1 basis point on the returned weights when checking position limits.
+# This matches the cutoff Portfolio uses to count invested assets.
+_POSITION_WEIGHT_TOLERANCE = 1e-5
+
+_BOUND_TO_FACTOR_WARNING_RATIO = 100_000
 
 _ResultT = TypeVar("_ResultT")
 
@@ -416,6 +439,7 @@ class ConvexOptimization(BaseOptimization, ABC):
             * Semi-Variance
             * Semi-Deviation
 
+        It is also used as the target return for Mean Absolute Deviation.
         The default (`None`) is to use the mean.
 
     cvar_beta : float, default=0.95
@@ -439,12 +463,11 @@ class ConvexOptimization(BaseOptimization, ABC):
         It is a function that must take as argument the weights `w` and returns a
         CVXPY expression.
 
-    add_constraints : Callable[[cp.Variable], cp.Expression | list[cp.Expression]], optional
-        Add a custom constraint or a list of constraints to the existing constraints.
-        It must be a function taking the CVXPY weight variable `w` as its first
-        positional argument and, optionally, the estimator instance as its second.
-        It must return a CVXPY expression or a list of CVXPY expressions, evaluated
-        when `fit` is called.
+    add_constraints : Callable[[cp.Variable], cp.Constraint | list[cp.Constraint]], optional
+        Add constraints on the asset weights. During `fit`, the function takes the
+        CVXPY weight variable `w` as its first positional argument and, optionally,
+        the estimator instance as its second. It must return a CVXPY constraint or
+        a list of constraints.
 
         For example, to require an effective number of assets of at least 20:
 
@@ -498,13 +521,13 @@ class ConvexOptimization(BaseOptimization, ABC):
         https://www.cvxpy.org/tutorial/solvers
 
     scale_objective : float, optional
-        Scale each objective element by this value.
-        It can be used to increase the optimization accuracies in specific cases.
+        Positive scaling factor for the objective.
+        It can be used to improve optimization accuracy in specific cases.
         The default (`None`) is set depending on the problem.
 
     scale_constraints : float, optional
-        Scale each constraint element by this value.
-        It can be used to increase the optimization accuracies in specific cases.
+        Positive scaling factor for the built-in constraints.
+        It can be used to improve optimization accuracy in specific cases.
         The default (`None`) is set depending on the problem.
 
     save_problem : bool, default=False
@@ -542,8 +565,11 @@ class ConvexOptimization(BaseOptimization, ABC):
     weights_ : ndarray of shape (n_assets,) or (n_optimizations, n_assets)
         Weights of the assets.
 
-    problem_values_ :  dict[str, float] | list[dict[str, float]] of size n_optimizations
-        Expression values retrieved from the CVXPY problem.
+    problem_values_ : dict[str, float] | list[dict[str, float]] of size n_optimizations
+        Expression values reported after solving the CVXPY problem.
+        `"risk"` is computed from the fitted model and the final weights.
+        For worst-case variance modeled as a semidefinite program, `"risk"`
+        is the solver's upper bound.
 
     prior_estimator_ : BasePrior
         Fitted `prior_estimator`.
@@ -589,15 +615,15 @@ class ConvexOptimization(BaseOptimization, ABC):
 
     problem_: cp.Problem
     problem_values_: dict[str, float] | list[dict[str, float] | None] | None
-    prior_estimator_: BasePrior
-    mu_uncertainty_set_estimator_: BaseMuUncertaintySet
-    covariance_uncertainty_set_estimator_: BaseCovarianceUncertaintySet
+    prior_estimator_: skt.Estimator[BasePrior]
+    mu_uncertainty_set_estimator_: skt.Estimator[BaseMuUncertaintySet]
+    covariance_uncertainty_set_estimator_: skt.Estimator[BaseCovarianceUncertaintySet]
 
     @abstractmethod
     def __init__(
         self,
         risk_measure: RiskMeasure = RiskMeasure.VARIANCE,
-        prior_estimator: BasePrior | None = None,
+        prior_estimator: skt.Estimator[BasePrior] | None = None,
         min_weights: skt.MultiInput | None = 0.0,
         max_weights: skt.MultiInput | None = 1.0,
         budget: float | None = 1.0,
@@ -619,12 +645,12 @@ class ConvexOptimization(BaseOptimization, ABC):
         right_inequality: skt.Inequality | None = None,
         l1_coef: float = 0.0,
         l2_coef: float = 0.0,
-        mu_uncertainty_set_estimator: BaseMuUncertaintySet | None = None,
+        mu_uncertainty_set_estimator: skt.Estimator[BaseMuUncertaintySet] | None = None,
         covariance_uncertainty_set_estimator: (
-            BaseCovarianceUncertaintySet | None
+            skt.Estimator[BaseCovarianceUncertaintySet] | None
         ) = None,
         risk_free_rate: float = 0.0,
-        min_acceptable_return: skt.Target | None = None,
+        min_acceptable_return: float | None = None,
         cvar_beta: float = 0.95,
         evar_beta: float = 0.95,
         cdar_beta: float = 0.95,
@@ -695,6 +721,54 @@ class ConvexOptimization(BaseOptimization, ABC):
 
         self._clear_models_cache()
 
+    def get_metadata_routing(self) -> skm.MetadataRouter:
+        """Get metadata routing for this estimator.
+
+        Routes metadata passed to `fit` and `partial_fit` to the matching method of
+        `prior_estimator`.
+
+        Returns
+        -------
+        routing : MetadataRouter
+            Metadata routing configuration.
+        """
+        router = skm.MetadataRouter(owner=self.__class__.__name__).add(
+            prior_estimator=self.prior_estimator,
+            method_mapping=skm.MethodMapping()
+            .add(caller="fit", callee="fit")
+            .add(caller="partial_fit", callee="partial_fit"),
+        )
+        return router
+
+    @abstractmethod
+    def fit(
+        self, X: ArrayLike, y: ArrayLike | None = None, **fit_params: Any
+    ) -> ConvexOptimization:
+        """Fit the Convex Optimization estimator.
+
+        Parameters
+        ----------
+        X : array-like of shape (n_observations, n_assets)
+            Price returns of the assets.
+
+        y : array-like of shape (n_observations, n_targets), optional
+            Price returns of factors or a target benchmark.
+            The default is `None`.
+
+        **fit_params : dict
+            Parameters to pass to the underlying estimators.
+            Only available if `enable_metadata_routing=True`, which can be
+            set by using `sklearn.set_config(enable_metadata_routing=True)`.
+            See :ref:`Metadata Routing User Guide <metadata_routing>` for
+            more details.
+
+        Returns
+        -------
+        self : ConvexOptimization
+            Fitted estimator.
+        """
+        ...
+
     def _call_custom_func(
         self,
         func: Callable[..., _ResultT],
@@ -719,7 +793,7 @@ class ConvexOptimization(BaseOptimization, ABC):
             Result of calling the custom function.
         """
         try:
-            func_code = func.__code__  # ty: ignore[unresolved-attribute]
+            func_code = func.__code__  # ty: ignore[missing-attribute]
         except AttributeError as err:
             raise ValueError("Custom functions is invalid") from err
 
@@ -745,6 +819,64 @@ class ConvexOptimization(BaseOptimization, ABC):
         """Clear the cache of CVX models."""
         self._cvx_cache = {}
 
+    def _validate_params(self) -> None:
+        """Validate the input parameters."""
+        if not isinstance(self.risk_measure, RiskMeasure):
+            raise TypeError("risk_measure must be of type `RiskMeasure`")
+
+        for name in ("cvar_beta", "evar_beta", "cdar_beta", "edar_beta"):
+            _validate_unit_interval(getattr(self, name), name)
+
+        if self.scale_objective is not None:
+            _validate_positive_real(self.scale_objective, "scale_objective")
+
+        if self.scale_constraints is not None:
+            _validate_positive_real(self.scale_constraints, "scale_constraints")
+
+        # We check rates before filtering out liquidated assets and before the L1
+        # norm turns negative rates on investable assets into positive costs.
+        transaction_costs = self.transaction_costs
+        if isinstance(transaction_costs, dict):
+            transaction_costs = list(transaction_costs.values())
+        if transaction_costs is not None:
+            transaction_costs = np.asarray(transaction_costs)
+            if not np.all(np.isfinite(transaction_costs) & (transaction_costs >= 0)):
+                raise ValueError("transaction_costs must be finite and non-negative.")
+
+        if self.min_acceptable_return is not None:
+            min_acceptable_return = self.min_acceptable_return
+            if (
+                isinstance(min_acceptable_return, np.ndarray)
+                and min_acceptable_return.ndim == 0
+            ):
+                min_acceptable_return = min_acceptable_return.item()
+            if not _is_real_number(min_acceptable_return) or not np.isfinite(
+                float(min_acceptable_return)
+            ):
+                raise ValueError(
+                    "`min_acceptable_return` must be a finite real scalar."
+                )
+
+    def _clean_transaction_costs(self, n_assets: int) -> float | FloatArray:
+        """Return cleaned transaction costs for investable assets.
+
+        Parameters
+        ----------
+        n_assets : int
+            Number of investable assets.
+
+        Returns
+        -------
+        transaction_costs : float or ndarray of shape (n_assets,)
+            Cost per unit traded, common to all assets or specified per asset.
+        """
+        return self._clean_input(
+            self.transaction_costs,
+            n_assets=n_assets,
+            fill_value=0,
+            name=_TRANSACTION_COSTS,
+        )
+
     def _get_weight_constraints(
         self,
         n_assets: int,
@@ -752,7 +884,8 @@ class ConvexOptimization(BaseOptimization, ABC):
         factor: skt.Factor,
         allow_negative_weights: bool = True,
         return_distribution: ReturnDistribution | None = None,
-    ) -> list[cpc.Constraint]:
+        boolean_products: list[tuple[cp.Variable, cp.Variable]] | None = None,
+    ) -> tuple[list[cpc.Constraint], _RatioBounds | None]:
         """Compute weight constraints from input parameters.
 
         Parameters
@@ -773,10 +906,17 @@ class ConvexOptimization(BaseOptimization, ABC):
             The return distribution containing the factor model data (loading_matrix,
             factor_names, factor_families) for factor constraints.
 
+        boolean_products : list of (cvxpy Variable, cvxpy Variable), optional
+            Boolean variables in `add_constraints` and their scaled counterparts.
+
         Returns
         -------
         constraints : list[cvxpy Constraint]
             The list of weight constraints.
+
+        ratio_bounds : _RatioBounds or None
+            Factor parameter and investable position limits for a mixed-integer ratio
+            optimization.
         """
         constraints = []
 
@@ -843,15 +983,6 @@ class ConvexOptimization(BaseOptimization, ABC):
             or threshold_short is not None
         )
 
-        if is_mip and self.solver not in MI_SOLVERS:
-            raise ValueError(
-                "You are using constraints that require a mixed-integer solver and "
-                f"{self.solver} doesn't support MIP problems. For an open-source "
-                "option, we recommend using SCIP by setting `solver='SCIP'`. "
-                "To install it, use: `pip install cvxpy[SCIP]`. For commercial "
-                "solvers, supported options include MOSEK, GUROBI, or CPLEX."
-            )
-
         constraints += self._weight_and_exposure_constraints(
             w=w,
             factor=factor,
@@ -861,8 +992,9 @@ class ConvexOptimization(BaseOptimization, ABC):
         )
         constraints += self._budget_constraints(w=w, factor=factor)
 
+        ratio_bounds = None
         if is_mip:
-            constraints += self._mixed_integer_constraints(
+            selection_constraints, ratio_bounds = self._mixed_integer_constraints(
                 n_assets=n_assets,
                 w=w,
                 factor=factor,
@@ -872,6 +1004,24 @@ class ConvexOptimization(BaseOptimization, ABC):
                 threshold_short=threshold_short,
                 groups=groups,
             )
+            constraints += selection_constraints
+
+        if boolean_products:
+            if ratio_bounds is None:
+                ratio_bounds = _RatioBounds(
+                    min_weights=-np.inf if min_weights is None else min_weights,
+                    max_weights=np.inf if max_weights is None else max_weights,
+                )
+            ratio_bounds.boolean_products = boolean_products
+            bound = ratio_bounds.factor_bound
+            # Each product is zero when the Boolean is false and equals the
+            # homogenization factor otherwise. All products share the same bound.
+            for boolean, product in boolean_products:
+                constraints += [
+                    product <= factor,
+                    product <= bound * boolean,
+                    product >= factor - bound * (1 - boolean),
+                ]
 
         constraints += self._linear_constraints(
             w=w,
@@ -880,12 +1030,17 @@ class ConvexOptimization(BaseOptimization, ABC):
             assets_names=assets_names,
             investable_mask=investable_mask,
             return_distribution=return_distribution,
+            ratio_bounds=ratio_bounds,
         )
         constraints += self._matrix_inequality_constraints(
-            n_assets=n_assets, w=w, factor=factor, investable_mask=investable_mask
+            n_assets=n_assets,
+            w=w,
+            factor=factor,
+            investable_mask=investable_mask,
+            ratio_bounds=ratio_bounds,
         )
 
-        return constraints
+        return constraints, ratio_bounds
 
     def _weight_and_exposure_constraints(
         self,
@@ -899,6 +1054,7 @@ class ConvexOptimization(BaseOptimization, ABC):
 
         Weight bounds must already be aligned with the investable assets.
         """
+        scale = self._scale_constraints
         constraints = []
         if min_weights is not None:
             if not allow_negative_weights and np.any(min_weights < 0):
@@ -907,14 +1063,12 @@ class ConvexOptimization(BaseOptimization, ABC):
                     f"constraint otherwise the problem becomes non-convex."
                 )
             constraints.append(
-                w * self._scale_constraints
-                >= min_weights * factor * self._scale_constraints
+                _scaled(w, scale) >= _scaled(min_weights * factor, scale)
             )
 
         if max_weights is not None:
             constraints.append(
-                w * self._scale_constraints
-                <= max_weights * factor * self._scale_constraints
+                _scaled(w, scale) <= _scaled(max_weights * factor, scale)
             )
 
         if self.max_long is not None:
@@ -922,8 +1076,7 @@ class ConvexOptimization(BaseOptimization, ABC):
             if max_long <= 0:
                 raise ValueError("`max_long` must be strictly positive")
             constraints.append(
-                cp.sum(cp.pos(w)) * self._scale_constraints
-                <= max_long * factor * self._scale_constraints
+                _scaled(cp.sum(cp.pos(w)), scale) <= _scaled(max_long * factor, scale)
             )
 
         if self.max_short is not None:
@@ -931,8 +1084,7 @@ class ConvexOptimization(BaseOptimization, ABC):
             if max_short <= 0:
                 raise ValueError("`max_short` must be strictly positive")
             constraints.append(
-                cp.sum(cp.neg(w)) * self._scale_constraints
-                <= max_short * factor * self._scale_constraints
+                _scaled(cp.sum(cp.neg(w)), scale) <= _scaled(max_short * factor, scale)
             )
 
         return constraints
@@ -941,17 +1093,18 @@ class ConvexOptimization(BaseOptimization, ABC):
         self, w: cp.Variable, factor: skt.Factor
     ) -> list[cpc.Constraint]:
         """Constrain the sum of weights using the configured budget or limits."""
+        scale = self._scale_constraints
         constraints = []
         if self.min_budget is not None:
             constraints.append(
-                cp.sum(w) * self._scale_constraints
-                >= float(self.min_budget) * factor * self._scale_constraints
+                _scaled(cp.sum(w), scale)
+                >= _scaled(float(self.min_budget) * factor, scale)
             )
 
         if self.max_budget is not None:
             constraints.append(
-                cp.sum(w) * self._scale_constraints
-                <= float(self.max_budget) * factor * self._scale_constraints
+                _scaled(cp.sum(w), scale)
+                <= _scaled(float(self.max_budget) * factor, scale)
             )
 
         if self.budget is not None:
@@ -964,8 +1117,7 @@ class ConvexOptimization(BaseOptimization, ABC):
                     "`min_budget`and `budget` cannot be provided at the same time"
                 )
             constraints.append(
-                cp.sum(w) * self._scale_constraints
-                == float(self.budget) * factor * self._scale_constraints
+                _scaled(cp.sum(w), scale) == _scaled(float(self.budget) * factor, scale)
             )
 
         return constraints
@@ -980,18 +1132,24 @@ class ConvexOptimization(BaseOptimization, ABC):
         threshold_long: float | FloatArray | None,
         threshold_short: float | FloatArray | None,
         groups: AnyArray | None,
-    ) -> list[cpc.Constraint]:
-        """Build cardinality and position-threshold constraints.
+    ) -> tuple[list[cpc.Constraint], _RatioBounds | None]:
+        """Build cardinality and threshold constraints.
 
         Bounds, thresholds, and groups must already be aligned with the investable
-        assets. All-zero thresholds must be converted to `None`. The caller checks
-        that the solver supports mixed-integer problems.
+        assets. All-zero thresholds must be converted to `None`.
         """
         if max_weights is None or min_weights is None:
             raise ValueError(
                 "'max_weights' and 'min_weights' must be provided with cardinality "
                 "constraint"
             )
+
+        if not (np.all(np.isfinite(min_weights)) and np.all(np.isfinite(max_weights))):
+            raise ValueError(
+                "Mixed-integer constraints require finite 'max_weights' and "
+                "'min_weights'."
+            )
+
         is_short = np.any(min_weights < 0)
 
         if np.all(min_weights > 0):
@@ -1020,33 +1178,94 @@ class ConvexOptimization(BaseOptimization, ABC):
                 "provided"
             )
 
+        scale = self._scale_constraints
+        cardinality = self.cardinality
+        has_cardinality = cardinality is not None and cardinality < n_assets
         if threshold_short is not None and is_short:
-            return _mip_weight_constraints_threshold_short(
-                n_assets=n_assets,
-                w=w,
-                factor=factor,
-                scale_constraints=self._scale_constraints,
-                cardinality=self.cardinality,
-                group_cardinalities=self.group_cardinalities,
-                max_weights=max_weights,
+            long = cp.Variable(n_assets, boolean=True)
+            # With a global cardinality constraint, one flag lets the solver exclude
+            # an asset in one decision. Without that constraint, separate sign flags
+            # were faster with threshold or group cardinality constraints.
+            if has_cardinality:
+                invested = cp.Variable(n_assets, boolean=True)
+                short = invested - long
+                sign_constraint = long <= invested
+            else:
+                short = cp.Variable(n_assets, boolean=True)
+                invested = long + short
+                sign_constraint = invested <= 1
+            selected = long
+        else:
+            selected = cp.Variable(n_assets, boolean=True)
+            invested = selected
+            short = None
+            sign_constraint = None
+
+        long_min = (
+            min_weights if threshold_long is None else np.maximum(threshold_long, 0)
+        )
+        short_max = 0 if threshold_short is None else np.minimum(threshold_short, 0)
+
+        constraints = []
+        if has_cardinality:
+            constraints.append(cp.sum(invested) <= cardinality)
+
+        group_limits = None
+        if self.group_cardinalities is not None:
+            matrix, limits = group_cardinalities_to_matrix(
                 groups=groups,
+                group_cardinalities=self.group_cardinalities,
+                raise_if_group_missing=False,
+            )
+            constraints.append(matrix @ invested <= limits)
+            group_limits = matrix, limits
+
+        if sign_constraint is not None:
+            constraints.append(sign_constraint)
+
+        selected_factor, short_factor = selected, short
+        ratio_bounds = None
+        if isinstance(factor, cp.Variable):
+            ratio_bounds = _RatioBounds(
                 min_weights=min_weights,
-                threshold_long=threshold_long,  # ty: ignore[invalid-argument-type]
+                max_weights=max_weights,
+                cardinality=cardinality,
+                group_limits=group_limits,
+                threshold_long=threshold_long,
                 threshold_short=threshold_short,
             )
+            factor_bound = ratio_bounds.factor_bound
+            # We keep the product of the factor and each position flag explicit.
+            # Eliminating it slowed the cardinality-constrained Sharpe benchmark.
+            selected_factor = cp.Variable(n_assets, nonneg=True)
+            constraints.append(selected_factor <= factor_bound * selected)
+            total_factor = selected_factor
+            if short is not None:
+                short_factor = cp.Variable(n_assets, nonneg=True)
+                constraints.append(short_factor <= factor_bound * short)
+                total_factor = selected_factor + short_factor
+            # A selected position takes the full factor. Bounding the sum keeps
+            # fractional long and short flags from each taking the full factor.
+            constraints += [
+                total_factor <= factor,
+                total_factor >= factor - factor_bound * (1 - invested),
+            ]
 
-        return _mip_weight_constraints_no_short_threshold(
-            n_assets=n_assets,
-            w=w,
-            factor=factor,
-            scale_constraints=self._scale_constraints,
-            cardinality=self.cardinality,
-            group_cardinalities=self.group_cardinalities,
-            max_weights=max_weights,
-            groups=groups,
-            min_weights=min_weights,
-            threshold_long=threshold_long,
-        )
+        # Only the selected side contributes to the weight bounds, so an inactive long
+        # threshold cannot limit the size of a short position, or vice versa.
+        upper = cp.multiply(max_weights, selected_factor)
+
+        if short_factor is not None:
+            upper += cp.multiply(short_max, short_factor)
+        constraints.append(w * scale <= upper * scale)
+
+        if is_short or threshold_long is not None:
+            lower = cp.multiply(long_min, selected_factor)
+            if short_factor is not None:
+                lower += cp.multiply(min_weights, short_factor)
+            constraints.append(w * scale >= lower * scale)
+
+        return constraints, ratio_bounds
 
     def _linear_constraints(
         self,
@@ -1056,6 +1275,7 @@ class ConvexOptimization(BaseOptimization, ABC):
         assets_names: StrArray | None,
         investable_mask: BoolArray | None,
         return_distribution: ReturnDistribution | None,
+        ratio_bounds: _RatioBounds | None,
     ) -> list[cpc.Constraint]:
         """Build equalities and inequalities from `linear_constraints`.
 
@@ -1074,6 +1294,16 @@ class ConvexOptimization(BaseOptimization, ABC):
                     groups = np.asarray([assets_names])
                 else:
                     groups = np.asarray([assets_names[investable_mask]])
+            elif assets_names is not None and not isinstance(self.groups, dict):
+                names = (
+                    assets_names
+                    if investable_mask is None
+                    else assets_names[investable_mask]
+                )
+                # The caller may already have included the asset names as a group level.
+                has_asset_names = np.any(np.all(groups.astype(str) == names, axis=1))
+                if not has_asset_names:
+                    groups = np.vstack([names, groups])
 
             # Extract factor info from return_distribution for factor constraints
             loading_matrix = None
@@ -1099,6 +1329,15 @@ class ConvexOptimization(BaseOptimization, ABC):
                 loading_matrix=loading_matrix,
                 factor_groups=factor_groups,
             )
+            if ratio_bounds is not None and ratio_bounds.boolean_products:
+                # An equality fixes the exposure. An upper bound below zero
+                # requires a short exposure of at least its absolute value.
+                ratio_bounds.required_exposures.extend(
+                    zip(a_eq, abs(b_eq), strict=True)
+                )
+                ratio_bounds.required_exposures.extend(
+                    zip(a_ineq, -b_ineq, strict=True)
+                )
             if len(a_eq) != 0:
                 constraints.append(
                     a_eq @ w * self._scale_constraints
@@ -1120,6 +1359,7 @@ class ConvexOptimization(BaseOptimization, ABC):
         w: cp.Variable,
         factor: skt.Factor,
         investable_mask: BoolArray | None,
+        ratio_bounds: _RatioBounds | None,
     ) -> list[cpc.Constraint]:
         """Build `left_inequality @ w <= right_inequality * factor` constraints.
 
@@ -1128,8 +1368,8 @@ class ConvexOptimization(BaseOptimization, ABC):
         """
         constraints = []
         if self.left_inequality is not None and self.right_inequality is not None:
-            left_inequality = np.asarray(self.left_inequality)
-            right_inequality = np.asarray(self.right_inequality)
+            left_inequality = np.asarray(self.left_inequality, dtype=float)
+            right_inequality = np.asarray(self.right_inequality, dtype=float)
             if left_inequality.ndim != 2:
                 raise ValueError(
                     f"`left_inequality` must be a 2D array, got {left_inequality.ndim}D"
@@ -1158,6 +1398,10 @@ class ConvexOptimization(BaseOptimization, ABC):
                     "`left_inequality` and `right_inequality` must have same number of"
                     f" rows (i.e. n_inequalities) , got {left_inequality.shape[0]} and"
                     f" {right_inequality.shape[0]}"
+                )
+            if ratio_bounds is not None and ratio_bounds.boolean_products:
+                ratio_bounds.required_exposures.extend(
+                    zip(left_inequality, -right_inequality, strict=True)
                 )
             constraints.append(
                 left_inequality @ w * self._scale_constraints
@@ -1230,99 +1474,136 @@ class ConvexOptimization(BaseOptimization, ABC):
             func=self.add_objective, w=w, name="add_objective"
         )
 
-    def _get_custom_constraints(self, w: cp.Variable) -> list[cpc.Constraint]:
-        """Return the list of CVXPY expressions evaluated by calling the
-        `add_constraint`s function if provided, otherwise returns an empty list.
+    def _get_custom_constraints(
+        self,
+        w: cp.Variable,
+        factor: skt.Factor,
+        other_expressions: tuple[cp.Expression, ...] = (),
+    ) -> tuple[list[cpc.Constraint], list[tuple[cp.Variable, cp.Variable]]]:
+        """Return the user custom constraints defined by `add_constraints`.
 
         Parameters
         ----------
         w : cvxpy Variable
-           The CVXPY Variable representing assets weights.
+            Scaled asset weights.
+
+        factor : cvxpy Variable | cvxpy Constant
+            Homogenization factor used to recover the asset weights.
+
+        other_expressions : tuple of cvxpy Expression, optional
+            Expressions that may share variables with the custom constraints.
 
         Returns
         -------
-        expressions : list of cvxpy Expression
-            The list of CVXPY expressions evaluated by calling the
-            `add_constraints` function if provided, otherwise returns an empty list.
+        constraints : list of cvxpy Constraint
+            Custom constraints, or an empty list if none were provided.
+
+        boolean_products : list of (cvxpy Variable, cvxpy Variable)
+            Boolean variables and their products with the homogenization factor.
         """
         if self.add_constraints is None:
-            return []
+            return [], []
+
         constraints = self._call_custom_func(
-            func=self.add_constraints, w=w, name="add_constraint"
+            func=self.add_constraints, w=w, name="add_constraints"
         )
-        if isinstance(constraints, list):
-            return constraints
-        return [constraints]
+        if not isinstance(constraints, list):
+            constraints = [constraints]
+        if isinstance(factor, cp.Constant):
+            return constraints, []
 
-    @cache_method("_cvx_cache")
-    def _cvx_expected_return(
-        self, return_distribution: ReturnDistribution, w: cp.Variable
-    ) -> cp.Expression:
-        """Expected Return expression."""
-        if self.overwrite_expected_return is None:
-            expected_return = return_distribution.mu @ w
-        else:
-            expected_return = self._call_custom_func(
-                func=self.overwrite_expected_return,
-                w=w,
-                name="overwrite_expected_return",
-            )
-        return expected_return
+        return _homogenize_constraints(
+            constraints,
+            factor,
+            save_problem=self.save_problem,
+            other_expressions=other_expressions,
+        )
 
-    # Model reused among multiple risk measure
     def _solve_problem(
         self,
         problem: cp.Problem,
         w: cp.Variable,
         factor: skt.Factor,
         parameters_values: skt.ParametersValues | None = None,
-        expressions: dict[str, cp.Expression] | None = None,
+        reporting_expressions: dict[str, cp.Expression] | None = None,
+        ratio_bounds: _RatioBounds | None = None,
     ) -> None:
-        """Solve the CVXPY Problem and save the results in `weights_`, `problem_values_`
-        and `problem_`.
+        """Solve the CVXPY problem and store `weights_` and `problem_values_`.
+
+        Reuse the problem across parameter values when solving a sweep. Save it in
+        `problem_` when `save_problem` is enabled.
 
         Parameters
         ----------
         problem : cvxpy Problem
-            The CVXPY Problem.
+            Optimization problem containing the objective and constraints.
 
-        w : cvxpy Variable
-            The CVXPY Variable representing assets weights.
+        w : cvxpy Variable of shape (n_assets,)
+            Weights of the investable assets in optimization units.
 
         factor : cvxpy Variable | cvxpy Constant
-            CVXPY Variable or Constant used for RatioMeasure optimization problems.
+            Scalar homogenization factor. Final portfolio weights are `w / factor`.
 
         parameters_values : list[tuple[cvxpy Parameter, float | ndarray]], optional
-            CVXPY parameters and their values. Array values define one optimization per
-            element and must be nonempty with the same length. Scalars are reused for
-            every optimization.
+            Parameters and the values to assign before solving. Arrays are paired by
+            index and must be nonempty with the same length. Scalar values are reused
+            for every solve. None gives a single solve with the current parameters.
 
-        expressions : dict[str, cvxpy Expression] | None, optional
-            Dictionary of CVXPY Expressions from which values are retrieved and saved in
-            `problem_values_`. It is used to save additional information about the
-            problem.
+        reporting_expressions : dict[str, cvxpy Expression] | None, optional
+            CVXPY expressions in reporting units, evaluated after each solve and saved
+            in `problem_values_`. The `"objective"` entry contains the solver objective
+            divided by `_scale_objective`.
+
+        ratio_bounds : _RatioBounds, optional
+            Bounds on the homogenization factor and position limits for a ratio MIP.
+
+        Raises
+        ------
+        ValueError
+            If the solver is unavailable or lacks the required mixed-integer support,
+            or if parameter arrays are empty or have different lengths.
+        ConvexOptimizationError
+            If a single solve fails, all targets in a sweep fail, or a target fails
+            while `raise_on_failure` is True.
+
+        Warns
+        -----
+        UserWarning
+            If a solution may be inaccurate or a sweep continues after a failed target.
+
+        Notes
+        -----
+        With `raise_on_failure=False`, a failed target in a sweep has NaN weights,
+        None for its reported values, and an error message in `error_`. The saved
+        problem retains the state left by the last solve attempt.
         """
         if self.solver not in INSTALLED_SOLVERS:
             raise ValueError(f"The solver {self.solver} is not installed.")
 
+        if self.solver not in MI_SOLVERS and problem.is_mixed_integer():
+            raise ValueError(
+                "You are using constraints that require a mixed-integer solver and "
+                f"{self.solver} doesn't support MIP problems. For an open-source "
+                "option, we recommend using SCIP by setting `solver='SCIP'`. "
+                "To install it, use: `pip install cvxpy[SCIP]`. For commercial "
+                "solvers, supported options include MOSEK, GUROBI, or CPLEX."
+            )
+
         if parameters_values is None:
             parameters_values = []
 
-        if expressions is None:
-            expressions = {}
+        reporting_expressions = {
+            **(reporting_expressions or {}),
+            "objective": problem.objective.expr / self._scale_objective,
+        }
 
-        # If the parameter value is a list, each element is the parameter value of
-        # a distinct optimization. Therefore, each list must have same length.
         values_by_parameter = [
             (parameter, np.asarray(values, dtype=float))
             for parameter, values in parameters_values
         ]
-        sizes = [len(values) for _, values in values_by_parameter if values.ndim != 0]
-        n_optimizations = sizes[0] if sizes else 1
-        if n_optimizations == 0 or any(size != n_optimizations for size in sizes):
-            raise ValueError(
-                "Array values in `parameters_values` must be nonempty and have the same length."
-            )
+        n_optimizations = _get_n_optimizations(
+            values for _, values in values_by_parameter
+        )
         # Scalar parameter values will be used in each optimization, therefore we
         # broadcast them.
         values_by_parameter = [
@@ -1342,12 +1623,11 @@ class ConvexOptimization(BaseOptimization, ABC):
                 weights, self.problem_values_ = _solve(
                     w=w,
                     factor=factor,
-                    expressions=expressions,
+                    reporting_expressions=reporting_expressions,
                     problem=problem,
                     solver=self.solver,
                     solver_params=self._solver_params,
-                    risk_measure=self.risk_measure,
-                    scale_objective=self._scale_objective,
+                    ratio_bounds=ratio_bounds,
                 )
                 self.weights_ = self._expand_weights_to_full_universe(weights=weights)
             else:
@@ -1364,12 +1644,12 @@ class ConvexOptimization(BaseOptimization, ABC):
                             weights, problem_values = _solve(
                                 w=w,
                                 factor=factor,
-                                expressions=expressions,
+                                reporting_expressions=reporting_expressions,
                                 problem=problem,
                                 solver=self.solver,
                                 solver_params=self._solver_params,
-                                risk_measure=self.risk_measure,
-                                scale_objective=self._scale_objective,
+                                ratio_bounds=ratio_bounds,
+                                index=i,
                             )
                             error = None
                         except OptimizationError as optimization_error:
@@ -1402,9 +1682,179 @@ class ConvexOptimization(BaseOptimization, ABC):
                 self.problem_ = problem
             self._clear_models_cache()
 
-    @cache_method("_cvx_cache")
+    def _turnover(self, w: cp.Expression, factor: skt.Factor, /) -> cp.Expression:
+        """Per-asset turnover in the investable optimization universe.
+
+        Parameters
+        ----------
+        w : cvxpy Expression of shape (n_assets,)
+            Scaled asset weights.
+
+        factor : cvxpy Variable | cvxpy Constant
+            Homogenization factor used to scale `previous_weights`.
+
+        Returns
+        -------
+        expression : cvxpy Expression
+            Per-asset turnover in optimization units.
+        """
+        previous_weights = self._clean_previous_weights(n_assets=w.shape[0])
+        return cp.abs(w - previous_weights * factor)
+
+    def _tracking_error(
+        self,
+        return_distribution: ReturnDistribution,
+        w: cp.Expression,
+        y: FloatArray,
+        factor: skt.Factor,
+    ) -> cp.Expression:
+        """Expression of the portfolio tracking error.
+
+        Parameters
+        ----------
+        return_distribution : ReturnDistribution
+            Asset return distribution.
+
+        w : cvxpy Expression of shape (n_assets,)
+            Scaled asset weights.
+
+        y : ndarray of shape (n_observations,)
+            Benchmark return series for the tracking error computation.
+
+        factor : cvxpy Variable | cvxpy Constant
+            Homogenization factor used to scale the benchmark return series.
+
+        Returns
+        -------
+        expression : cvxpy Expression
+            Portfolio tracking error expression in optimization units.
+        """
+        n_observations = return_distribution.returns.shape[0]
+        # Tracking error compares the actual portfolio returns against y, not
+        # target_weights-adjusted active returns.
+        ptf_returns = self._cvx_returns(return_distribution, w)
+        tracking_error = cp.norm(ptf_returns - y * factor, "fro") / cp.sqrt(
+            n_observations - 1
+        )
+        return tracking_error
+
+    def _cvx_reported_risk(
+        self,
+        risk: cp.Expression,
+        return_distribution: ReturnDistribution,
+        w: cp.Expression,
+        factor: skt.Factor,
+        covariance_uncertainty_set: (
+            UncertaintySet | CompactCovarianceUncertaintySet | None
+        ) = None,
+    ) -> cp.Expression:
+        """Risk of the final portfolio under the fitted model.
+
+        Parameters
+        ----------
+        risk : cvxpy Expression
+            Risk expression used in the optimization.
+
+        return_distribution : ReturnDistribution
+            Asset return distribution.
+
+        w : cvxpy Expression of shape (n_assets,)
+            Scaled asset weights.
+
+        factor : cvxpy Variable | cvxpy Constant
+            Homogenization factor used to recover the final weights.
+
+        covariance_uncertainty_set : UncertaintySet | CompactCovarianceUncertaintySet, optional
+            Fitted uncertainty set for worst-case variance.
+
+        Returns
+        -------
+        reported_risk : cvxpy Expression
+            Risk in portfolio units.
+        """
+        measure = self.risk_measure
+
+        if isinstance(covariance_uncertainty_set, UncertaintySet):
+            # Computing worst-case variance from the weights would require another SDP.
+            return risk / factor / factor
+
+        active_weights = self._cvx_active_weights(w, factor)
+        if measure in (RiskMeasure.VARIANCE, RiskMeasure.STANDARD_DEVIATION):
+            # When maximizing return, the solver can leave the volatility variable
+            # above the standard deviation of the portfolio.
+            terms = self._cvx_volatility_terms(return_distribution, active_weights)
+            if (
+                covariance_uncertainty_set is not None
+                and covariance_uncertainty_set.radius > 0
+            ):
+                # The solver can leave the projection coefficients unset. We compute
+                # the projection directly using the orthonormal factor basis.
+                basis = covariance_uncertainty_set.basis
+                residual = cp.multiply(
+                    covariance_uncertainty_set.metric_sqrt, active_weights
+                )
+                if basis.shape[1] > 0:
+                    residual -= basis @ (basis.T @ residual)
+                terms = (*terms, np.sqrt(covariance_uncertainty_set.radius) * residual)
+
+            exposures = cp.hstack(terms) / factor
+            if measure == RiskMeasure.STANDARD_DEVIATION:
+                return cp.norm(exposures, 2)
+            return cp.sum_squares(exposures)
+
+        weights = active_weights / factor
+        if measure == RiskMeasure.GINI_MEAN_DIFFERENCE:
+            return _gmd_reported_risk(return_distribution.returns, weights)
+
+        measure_func = getattr(mt, measure.value)
+        measure_args = args_names(measure_func)
+        kwargs = {}
+        if "sample_weight" in measure_args:
+            kwargs["sample_weight"] = return_distribution.sample_weight
+        if "beta" in measure_args:
+            kwargs["beta"] = getattr(self, f"{measure.value}_beta")
+        if "min_acceptable_return" in measure_args:
+            asset_returns, min_acceptable_return = self._deviation_scenarios(
+                return_distribution
+            )
+            scenario_returns = asset_returns @ weights
+            kwargs["min_acceptable_return"] = min_acceptable_return
+        else:
+            costs_and_fees, _, _ = self._cvx_costs_and_fees(w, factor)
+            scenario_returns = (
+                return_distribution.returns @ weights - costs_and_fees / factor
+            )
+
+        return _measure_reported_risk(
+            scenario_returns,
+            measure_func,
+            drawdowns="drawdowns" in measure_args,
+            **kwargs,
+        )
+
+    # CVXPY models reused among multiple risk measure
+    def _cvx_expected_return(
+        self, return_distribution: ReturnDistribution, w: cp.Variable
+    ) -> tuple[cp.Expression, FloatArray | None]:
+        """Return the expected-return expression before costs and fees.
+
+        The second return value is the array of asset coefficients, or `None`
+        when `overwrite_expected_return` is used.
+        """
+        if self.overwrite_expected_return is None:
+            return_coefficients = return_distribution.mu
+            gross_return = return_coefficients @ w
+        else:
+            return_coefficients = None
+            gross_return = self._call_custom_func(
+                func=self.overwrite_expected_return,
+                w=w,
+                name="overwrite_expected_return",
+            )
+        return gross_return, return_coefficients
+
     def _cvx_mu_uncertainty_set(
-        self, mu_uncertainty_set: UncertaintySet, w: cp.Variable
+        self, mu_uncertainty_set: UncertaintySet, w: cp.Expression
     ) -> cp.Expression:
         """Uncertainty Set expression of expected returns.
 
@@ -1413,8 +1863,8 @@ class ConvexOptimization(BaseOptimization, ABC):
         mu_uncertainty_set : UncertaintySet
             The uncertainty set model of expected returns.
 
-        w : cvxpy Variable
-            The CVXPY Variable representing assets weights.
+        w : cvxpy Expression of shape (n_assets,)
+            Scaled asset weights.
 
         Returns
         -------
@@ -1427,14 +1877,13 @@ class ConvexOptimization(BaseOptimization, ABC):
             mu_uncertainty_set.dual_norm,  # ty: ignore[invalid-argument-type]
         )
 
-    @cache_method("_cvx_cache")
-    def _cvx_regularization(self, w: cp.Variable) -> cp.Expression:
+    def _cvx_regularization(self, w: cp.Expression) -> cp.Expression:
         """L1 and L2 regularization expression.
 
         Parameters
         ----------
-        w : cvxpy Variable
-           The CVXPY Variable representing assets weights.
+        w : cvxpy Expression of shape (n_assets,)
+            Scaled asset weights.
 
         Returns
         -------
@@ -1456,39 +1905,33 @@ class ConvexOptimization(BaseOptimization, ABC):
         return regularization
 
     @cache_method("_cvx_cache")
-    def _cvx_transaction_cost(
-        self,
-        return_distribution: ReturnDistribution,
-        w: cp.Variable,
-        factor: skt.Factor,
-    ) -> cp.Expression:
-        """Transaction cost expression.
+    def _cvx_costs_and_fees(
+        self, w: cp.Expression, factor: skt.Factor, /
+    ) -> tuple[cp.Expression, float | FloatArray, float]:
+        """Combined transaction costs and management fees on asset weights.
 
         Parameters
         ----------
-        return_distribution : ReturnDistribution
-           asset returns distribution DataModel.
-
-        w : cvxpy Variable
-           The CVXPY Variable representing assets weights.
+        w : cvxpy Expression of shape (n_assets,)
+            Scaled asset weights.
 
         factor : cvxpy Variable | cvxpy Constant
-            Additional variable used for the optimization of some objective function
-            like the ratio maximization.
+            Homogenization factor used to scale previous weights and liquidation costs.
 
         Returns
         -------
-        expression : cvxpy Expression
-           The CVXPY Expression of transaction cost.
-        """
-        n_assets = return_distribution.returns.shape[1]
+        costs_and_fees : cvxpy Expression
+            Sum of transaction costs and management fees in optimization units.
 
-        transaction_costs = self._clean_input(
-            self.transaction_costs,
-            n_assets=n_assets,
-            fill_value=0,
-            name=_TRANSACTION_COSTS,
-        )
+        management_fees : float or ndarray of shape (n_assets,)
+            Management fee rates for investable assets.
+
+        liquidation_cost : float
+            Cost of closing positions in excluded assets, before scaling by the factor.
+        """
+        n_assets = w.shape[0]
+
+        transaction_costs = self._clean_transaction_costs(n_assets)
         if np.all(transaction_costs == 0):
             cost = cp.Constant(0)
         else:
@@ -1506,30 +1949,9 @@ class ConvexOptimization(BaseOptimization, ABC):
             assets_names=getattr(self, "feature_names_in_", None),
             investable_mask=getattr(self, "investable_mask_", None),
         )
+
         if liquidation_cost:
-            cost += liquidation_cost * factor
-        return cost
-
-    @cache_method("_cvx_cache")
-    def _cvx_management_fee(
-        self, return_distribution: ReturnDistribution, w: cp.Variable
-    ) -> cp.Expression:
-        """Management fee expression.
-
-        Parameters
-        ----------
-        return_distribution : ReturnDistribution
-           asset returns distribution DataModel.
-
-        w : cvxpy Variable
-           The CVXPY Variable representing assets weights.
-
-        Returns
-        -------
-        expression : cvxpy Expression
-           The CVXPY Expression of management fee .
-        """
-        n_assets = return_distribution.returns.shape[1]
+            cost = cost + liquidation_cost * factor
 
         management_fees = self._clean_input(
             self.management_fees,
@@ -1537,316 +1959,374 @@ class ConvexOptimization(BaseOptimization, ABC):
             fill_value=0,
             name=_MANAGEMENT_FEES,
         )
-        if np.all(management_fees == 0):
-            return cp.Constant(0)
+        if np.any(management_fees != 0):
+            fee_rates = np.broadcast_to(management_fees, (n_assets,))
+            cost = cost + fee_rates @ w
 
-        if np.isscalar(management_fees):
-            management_fees *= np.ones(n_assets)
-        return management_fees @ w
+        return cost, management_fees, liquidation_cost
+
+    @cache_method("_cvx_cache")
+    def _cvx_active_weights(
+        self, w: cp.Expression, factor: skt.Factor, /
+    ) -> cp.Expression:
+        """Asset weights, relative to `target_weights` when set.
+
+        Parameters
+        ----------
+        w : cvxpy Expression of shape (n_assets,)
+            Scaled asset weights.
+
+        factor : cvxpy Variable | cvxpy Constant
+            Homogenization factor used to scale `target_weights`.
+
+        Returns
+        -------
+        expression : cvxpy Expression of shape (n_assets,)
+            Active weights `w - target_weights * factor` when `target_weights` is
+            set, otherwise `w`.
+        """
+        if self.target_weights is None:
+            return w
+
+        target_weights = self._clean_input(
+            self.target_weights,
+            n_assets=w.shape[0],
+            fill_value=0,
+            name="target_weights",
+        )
+        # We multiply the target weights by factor because w is already scaled.
+        return w - target_weights * factor
+
+    @cache_method("_cvx_cache")
+    def _cvx_volatility_terms(
+        self, return_distribution: ReturnDistribution, w: cp.Expression, /
+    ) -> tuple[cp.Expression, ...]:
+        """Terms used to compute portfolio standard deviation.
+
+        Parameters
+        ----------
+        return_distribution : ReturnDistribution
+            Asset return distribution.
+
+        w : cvxpy Expression of shape (n_assets,)
+            Scaled asset weights, relative to `target_weights` when set.
+
+        Returns
+        -------
+        terms : tuple of cvxpy Expression
+            One vector `component.T @ w` for each matrix in the covariance square
+            root, followed by the elementwise product of `diagonal` and `w` if
+            present. The Euclidean norm of the concatenated vectors gives the
+            standard deviation for `w`.
+        """
+        covariance_sqrt = return_distribution.covariance_sqrt
+        terms = [component.T @ w for component in covariance_sqrt.components]
+        if covariance_sqrt.diagonal is not None:
+            terms.append(cp.multiply(covariance_sqrt.diagonal, w))
+        return tuple(terms)
+
+    @cache_method("_cvx_cache")
+    def _cvx_volatility_cone(
+        self, terms: tuple[cp.Expression, ...], /
+    ) -> tuple[cp.Variable, cp.SOC]:
+        """Second-order cone shared by variance and standard deviation.
+
+        Parameters
+        ----------
+        terms : tuple of cvxpy Expression
+            Volatility terms, including the covariance uncertainty penalty if used.
+
+        Returns
+        -------
+        risk : cvxpy Variable
+            Upper bound on standard deviation.
+
+        constraint : cvxpy SOC
+            Second-order cone enforcing the bound.
+        """
+        # Declaring the variable nonnegative simplifies CVXPY's DCP analysis.
+        risk = cp.Variable(nonneg=True)
+        scale = self._scale_constraints
+        constraint = cp.SOC(_scaled(risk, scale), _scaled(cp.hstack(terms), scale))
+        return risk, constraint
 
     @cache_method("_cvx_cache")
     def _cvx_returns(
-        self, return_distribution: ReturnDistribution, w: cp.Variable
+        self, return_distribution: ReturnDistribution, w: cp.Expression, /
     ) -> cp.Expression:
-        """Expression of the portfolio returns series.
+        """Portfolio scenario returns for the given weight expression.
+
+        Evaluates `return_distribution.returns @ w` without subtracting
+        `target_weights`. Results are cached per `(return_distribution, w)`.
 
         Parameters
         ----------
         return_distribution : ReturnDistribution
-            asset returns distribution DataModel.
+            Asset return distribution.
 
-        w : cvxpy Variable
-            The CVXPY Variable representing assets weights.
-
-        Returns
-        -------
-        expression : cvxpy Expression
-            The CVXPY Expression the portfolio returns series.
-        """
-        returns = return_distribution.returns @ w
-        return returns
-
-    @cache_method("_cvx_cache")
-    def _turnover(
-        self, n_assets: int, w: cp.Variable, factor: skt.Factor
-    ) -> cp.Expression:
-        """Per-asset turnover in the investable optimization universe.
-
-        Parameters
-        ----------
-        n_assets : int
-            The number of investable assets.
-
-        w : cvxpy Variable
-            The CVXPY Variable representing assets weights.
-
-        factor : cvxpy Variable | cvxpy Constant
-            Additional variable used for the optimization of some objective function
-            like the ratio maximization.
+        w : cvxpy Expression of shape (n_assets,)
+            Scaled weight expression.
 
         Returns
         -------
         expression : cvxpy Expression
-            The CVXPY Expression the portfolio turnover.
+            Scenario returns in optimization units.
         """
-        previous_weights = self._clean_previous_weights(n_assets=n_assets)
-        turnover = cp.abs(w - previous_weights * factor)
-        return turnover
+        return return_distribution.returns @ w
 
     @cache_method("_cvx_cache")
-    def _cvx_min_acceptable_return(
+    def _cvx_active_returns(
         self,
         return_distribution: ReturnDistribution,
-        w: cp.Variable,
-        min_acceptable_return: skt.Target | None = None,
-    ) -> cp.Expression:
-        """Expression of the portfolio Minimum Acceptable Returns.
-
-        Parameters
-        ----------
-        return_distribution : ReturnDistribution
-            asset returns distribution DataModel..
-
-        w : cvxpy Variable
-            The CVXPY Variable representing assets weights.
-
-        min_acceptable_return : float | ndarray of shape (n_assets,)
-            The minimum acceptable return used to distinguish "downside" and "upside"
-            returns for the computation of lower partial moments.
-
-        Returns
-        -------
-        expression : cvxpy Expression
-            The CVXPY Expression the portfolio Minimum Acceptable Returns.
-        """
-        if min_acceptable_return is None:
-            min_acceptable_return = return_distribution.mu
-        if isinstance(
-            min_acceptable_return, np.ndarray
-        ) and min_acceptable_return.shape != (len(min_acceptable_return), 1):
-            min_acceptable_return = min_acceptable_return[np.newaxis, :]
-        mar = (return_distribution.returns - min_acceptable_return) @ w
-        return mar
-
-    @cache_method("_cvx_cache")
-    def __cvx_drawdown(
-        self,
-        return_distribution: ReturnDistribution,
-        w: cp.Variable,
+        w: cp.Expression,
         factor: skt.Factor,
-    ) -> tuple[cp.Variable, list[cpc.Constraint]]:
-        """Expression of the portfolio drawdown.
+        /,
+    ) -> cp.Expression:
+        """Portfolio scenario returns, relative to `target_weights` when set.
 
         Parameters
         ----------
         return_distribution : ReturnDistribution
-            asset returns distribution DataModel.
+            Asset return distribution.
 
-        w : cvxpy Variable
-            The CVXPY Variable representing assets weights.
+        w : cvxpy Expression of shape (n_assets,)
+            Scaled asset weights.
 
         factor : cvxpy Variable | cvxpy Constant
-            Additional variable used for the optimization of some objective function
-            like the ratio maximization.
+            Homogenization factor used to scale `target_weights`.
 
         Returns
         -------
         expression : cvxpy Expression
-            The CVXPY Expression the portfolio drawdown.
+            Scenario returns on `_cvx_active_weights(w, factor)` in optimization units.
         """
-        n_observations = return_distribution.returns.shape[0]
-        ptf_returns = self._cvx_returns(return_distribution=return_distribution, w=w)
-        ptf_transaction_cost = self._cvx_transaction_cost(
-            return_distribution=return_distribution, w=w, factor=factor
+        return self._cvx_returns(
+            return_distribution, self._cvx_active_weights(w, factor)
         )
-        ptf_management_fee = self._cvx_management_fee(
-            return_distribution=return_distribution, w=w
-        )
-        v = cp.Variable(n_observations + 1)
-        constraints = [
-            v[1:] * self._scale_constraints
-            >= v[:-1] * self._scale_constraints
-            - ptf_returns * self._scale_constraints
-            + ptf_transaction_cost * self._scale_constraints
-            + ptf_management_fee * self._scale_constraints,
-            v[1:] * self._scale_constraints >= 0,
-            v[0] * self._scale_constraints == 0,
-        ]
-        return v, constraints
 
+    @cache_method("_cvx_cache")
+    def _deviation_scenarios(
+        self, return_distribution: ReturnDistribution, /
+    ) -> tuple[FloatArray, float]:
+        """Scenario returns and `min_acceptable_return` for deviation measures.
+
+        Parameters
+        ----------
+        return_distribution : ReturnDistribution
+            Asset return distribution.
+
+        Returns
+        -------
+        scenario_returns : ndarray of shape (n_observations, n_assets)
+            Asset returns centered by `return_distribution.mu` when
+            `min_acceptable_return` is `None`, or the unshifted asset returns when
+            `min_acceptable_return` is set.
+
+        min_acceptable_return : float
+            Scalar `min_acceptable_return`, or zero when `min_acceptable_return` is
+            `None`.
+        """
+        returns = return_distribution.returns
+        if self.min_acceptable_return is None:
+            return returns - return_distribution.mu, 0.0
+        return returns, float(self.min_acceptable_return)
+
+    @cache_method("_cvx_cache")
+    def _cvx_return_deviations(
+        self,
+        return_distribution: ReturnDistribution,
+        w: cp.Expression,
+        factor: skt.Factor,
+        /,
+    ) -> cp.Expression:
+        """Scenario deviations from `min_acceptable_return`.
+
+        Parameters
+        ----------
+        return_distribution : ReturnDistribution
+            Asset return distribution.
+
+        w : cvxpy Expression of shape (n_assets,)
+            Scaled asset weights.
+
+        factor : cvxpy Variable | cvxpy Constant
+            Homogenization factor used to scale `target_weights` and
+            `min_acceptable_return`.
+
+        Returns
+        -------
+        expression : cvxpy Expression
+            Scenario returns minus `min_acceptable_return`, in optimization units.
+        """
+        scenario_returns, min_acceptable_return = self._deviation_scenarios(
+            return_distribution
+        )
+        deviations = scenario_returns @ self._cvx_active_weights(w, factor)
+        if min_acceptable_return:
+            deviations = deviations - min_acceptable_return * factor
+        return deviations
+
+    @cache_method("_cvx_cache")
+    def _cvx_shortfalls(
+        self, deviations: cp.Expression, /
+    ) -> tuple[cp.Variable, cpc.Constraint]:
+        """Portfolio return shortfalls by observation.
+
+        Parameters
+        ----------
+        deviations : cvxpy Expression of shape (n_observations,)
+            Portfolio returns minus the minimum acceptable return.
+
+        Returns
+        -------
+        shortfalls : cvxpy Variable of shape (n_observations,)
+            Nonnegative upper bounds on the shortfalls.
+
+        constraint : cvxpy Constraint
+            Each shortfall must be at least the negative of the deviation.
+        """
+        shortfalls = cp.Variable(deviations.shape, nonneg=True)
+        scale = self._scale_constraints
+        constraint = _scaled(deviations, scale) >= _scaled(-shortfalls, scale)
+        return shortfalls, constraint
+
+    @cache_method("_cvx_cache")
     def _cvx_drawdown(
         self,
         return_distribution: ReturnDistribution,
-        w: cp.Variable,
+        w: cp.Expression,
         factor: skt.Factor,
-    ) -> tuple[cp.Variable, list[cpc.Constraint]]:
-        """Expression of the portfolio drawdown.
-        Wrapper around __cvx_drawdown to avoid re-adding the constraints when they
-        have already been included in the problem.
+        /,
+    ) -> tuple[cp.Variable, tuple[cpc.Constraint, ...]]:
+        """Expression and constraints of the portfolio drawdown.
 
         Parameters
         ----------
         return_distribution : ReturnDistribution
-            asset returns distribution DataModel.
+            Asset return distribution.
 
-        w : cvxpy Variable
-            The CVXPY Variable representing assets weights.
+        w : cvxpy Expression of shape (n_assets,)
+            Scaled asset weights.
 
         factor : cvxpy Variable | cvxpy Constant
-            Additional variable used for the optimization of some objective function
-            like the ratio maximization.
+            Homogenization factor used to scale `target_weights`, `previous_weights`,
+            and liquidation costs.
 
         Returns
         -------
-        expression : cvxpy Expression
-            The CVXPY Expression the portfolio drawdown.
-        """
-        if "__cvx_drawdown" in self._cvx_cache:
-            v, _ = self.__cvx_drawdown(
-                return_distribution=return_distribution, w=w, factor=factor
-            )
-            return v, []
-        return self.__cvx_drawdown(
-            return_distribution=return_distribution, w=w, factor=factor
-        )
+        drawdown : cvxpy Variable of shape (n_observations + 1,)
+            Upper bound on each period's uncompounded drawdown, starting at zero.
 
-    def _tracking_error(
-        self,
-        return_distribution: ReturnDistribution,
-        w: cp.Variable,
-        y: FloatArray,
-        factor: skt.Factor,
-    ) -> cp.Expression:
-        """Expression of the portfolio tracking error.
-
-        Parameters
-        ----------
-        return_distribution : ReturnDistribution
-            asset returns distribution DataModel.
-
-        w : cvxpy Variable
-            The CVXPY Variable representing assets weights.
-
-        y : ndarray of shape (n_observations,)
-            Benchmark for the tracking error computation.
-
-        factor : cvxpy Variable | cvxpy Constant
-            Additional variable used for the optimization of some objective function
-            like the ratio maximization.
-
-        Returns
-        -------
-        expression : cvxpy Expression
-            The CVXPY Expression the portfolio tracking error.
+        constraints : tuple of cvxpy Constraint
+            Constraints linking each period's drawdown to the previous drawdown and the
+            current return net of costs and fees.
         """
         n_observations = return_distribution.returns.shape[0]
-        ptf_returns = self._cvx_returns(return_distribution=return_distribution, w=w)
-        tracking_error = cp.norm(ptf_returns - y * factor, "fro") / cp.sqrt(
-            n_observations - 1
+        active_returns = self._cvx_active_returns(return_distribution, w, factor)
+        costs_and_fees, _, _ = self._cvx_costs_and_fees(w, factor)
+        net_returns = active_returns - costs_and_fees
+        drawdown = cp.Variable(n_observations + 1)
+        constraints = (
+            drawdown[1:] * self._scale_constraints
+            >= drawdown[:-1] * self._scale_constraints
+            - net_returns * self._scale_constraints,
+            drawdown[1:] * self._scale_constraints >= 0,
+            drawdown[0] * self._scale_constraints == 0,
         )
-        return tracking_error
+        return drawdown, constraints
 
-    # Risk Measures risk models
-    # They need to be named f'_{risk_measure}_risk' as they are loaded dynamically in
-    # mean_risk_optimization()
+    # Risk measure builders follow the `_{risk_measure}_risk` naming convention and
+    # share the `(return_distribution, w, factor)` signature contract so `MeanRisk` and
+    # `RiskBudgeting` can dispatch to them uniformly.
     def _mean_absolute_deviation_risk(
         self,
         return_distribution: ReturnDistribution,
-        w: cp.Variable,
-        min_acceptable_return: skt.Target,
+        w: cp.Expression,
+        factor: skt.Factor,
     ) -> skt.RiskResult:
-        """Expression and Constraints of the Mean Absolute Deviation risk measure.
+        """Expression and constraints of the mean absolute deviation risk measure.
 
         Parameters
         ----------
         return_distribution : ReturnDistribution
-            asset returns distribution DataModel.
+            Asset return distribution.
 
-        w : cvxpy Variable
-            The CVXPY Variable representing assets weights.
+        w : cvxpy Expression of shape (n_assets,)
+            Scaled asset weights.
 
-        min_acceptable_return : float | ndarray of shape (n_assets,)
-            The minimum acceptable return used to distinguish "downside" and "upside"
-            returns for the computation of lower partial moments.
+        factor : cvxpy Variable | cvxpy Constant
+            Homogenization factor used to scale `target_weights` and
+            `min_acceptable_return`.
 
         Returns
         -------
-        expression : tuple[cvxpy Expression , list[cvxpy Expression]]
-            CVXPY expression and constraints of the mean absolute deviation risk
-            measure.
+        risk : cvxpy Expression
+            Mean absolute deviation expression.
+
+        constraints : list[cvxpy Constraint]
+            Constraints linking the downside slack variable to return deviations.
         """
         n_observations = return_distribution.returns.shape[0]
-        ptf_min_acceptable_return = self._cvx_min_acceptable_return(
-            return_distribution=return_distribution,
-            w=w,
-            min_acceptable_return=min_acceptable_return,
-        )
-        v = cp.Variable(n_observations, nonneg=True)
+        deviations = self._cvx_return_deviations(return_distribution, w, factor)
+        shortfalls, constraint = self._cvx_shortfalls(deviations)
 
+        # For each deviation d, abs(d) = 2 * max(-d, 0) + d.
+        absolute_deviations = 2 * shortfalls + deviations
         if return_distribution.sample_weight is None:
-            risk = 2 * cp.sum(v) / n_observations
+            risk = cp.sum(absolute_deviations) / n_observations
         else:
-            risk = 2 * cp.sum(cp.multiply(return_distribution.sample_weight, v))
+            risk = return_distribution.sample_weight @ absolute_deviations
 
-        constraints = [
-            ptf_min_acceptable_return * self._scale_constraints
-            >= -v * self._scale_constraints
-        ]
+        constraints = [constraint]
         return risk, constraints
 
     def _first_lower_partial_moment_risk(
         self,
         return_distribution: ReturnDistribution,
-        w: cp.Variable,
-        min_acceptable_return: skt.Target,
+        w: cp.Expression,
         factor: skt.Factor,
     ) -> skt.RiskResult:
-        """Expression and Constraints of the First Lower Partial Moment risk measure.
+        """Expression and constraints of the first lower partial moment risk measure.
 
         Parameters
         ----------
         return_distribution : ReturnDistribution
-            asset returns distribution DataModel.
+            Asset return distribution.
 
-        w : cvxpy Variable
-            The CVXPY Variable representing assets weights.
-
-        min_acceptable_return : float | ndarray of shape (n_assets,)
-            The minimum acceptable return used to distinguish "downside" and "upside"
-            returns for the computation of lower partial moments.
+        w : cvxpy Expression of shape (n_assets,)
+            Scaled asset weights.
 
         factor : cvxpy Variable | cvxpy Constant
-            Additional variable used for the optimization of some objective function
-            like the ratio maximization.
+            Homogenization factor used to scale `target_weights` and
+            `min_acceptable_return`.
 
         Returns
         -------
-        expression : tuple[cvxpy Expression , list[cvxpy Expression]]
-            CVXPY expression and constraints of the first lower partial moment risk
-            measure.
+        risk : cvxpy Expression
+            First lower partial moment expression.
+
+        constraints : list[cvxpy Constraint]
+            Constraints linking the downside slack variable to return deviations.
         """
         n_observations = return_distribution.returns.shape[0]
-        ptf_min_acceptable_return = self._cvx_min_acceptable_return(
-            return_distribution=return_distribution,
-            w=w,
-            min_acceptable_return=min_acceptable_return,
-        )
-        v = cp.Variable(n_observations, nonneg=True)
+        deviations = self._cvx_return_deviations(return_distribution, w, factor)
+        shortfalls, constraint = self._cvx_shortfalls(deviations)
 
         if return_distribution.sample_weight is None:
-            risk = cp.sum(v) / n_observations
+            risk = cp.sum(shortfalls) / n_observations
         else:
-            risk = cp.sum(cp.multiply(return_distribution.sample_weight, v))
+            risk = return_distribution.sample_weight @ shortfalls
 
-        constraints = [
-            self.risk_free_rate * factor * self._scale_constraints
-            - ptf_min_acceptable_return * self._scale_constraints
-            <= v * self._scale_constraints
-        ]
+        constraints = [constraint]
         return risk, constraints
 
     def _standard_deviation_risk(
-        self, return_distribution: ReturnDistribution, w: cp.Variable
+        self,
+        return_distribution: ReturnDistribution,
+        w: cp.Expression,
+        factor: skt.Factor,
+        *,
+        covariance_uncertainty_set: CompactCovarianceUncertaintySet | None = None,
     ) -> skt.RiskResult:
         """Expression and constraints of the standard deviation risk measure.
 
@@ -1855,28 +2335,45 @@ class ConvexOptimization(BaseOptimization, ABC):
         return_distribution : ReturnDistribution
             Asset return distribution.
 
-        w : cvxpy Variable
-            CVXPY variable representing the asset weights.
+        w : cvxpy Expression of shape (n_assets,)
+            Scaled asset weights.
+
+        factor : cvxpy Variable | cvxpy Constant
+            Homogenization factor used to scale `target_weights`.
+
+        covariance_uncertainty_set : CompactCovarianceUncertaintySet, optional
+            Uncertainty set for worst-case standard deviation. With no set or a
+            zero radius, the bound uses the nominal covariance.
 
         Returns
         -------
-        expression : tuple[cvxpy Expression, list[cvxpy Expression]]
-            CVXPY expression and constraints of the standard deviation risk measure.
+        risk : cvxpy Variable
+            Upper bound on standard deviation for the active weights.
+
+        constraints : list[cvxpy Constraint]
+            Second-order cone enforcing the bound.
         """
-        # nonneg=True instead of a separate constraint improves DCP analysis.
-        risk = cp.Variable(nonneg=True)
-        scale = self._scale_constraints
-        covariance_sqrt = return_distribution.covariance_sqrt
+        active_weights = self._cvx_active_weights(w, factor)
+        terms = self._cvx_volatility_terms(return_distribution, active_weights)
 
-        terms = [component.T @ w for component in covariance_sqrt.components]
-        if covariance_sqrt.diagonal is not None:
-            terms.append(cp.multiply(covariance_sqrt.diagonal, w))
+        if (
+            covariance_uncertainty_set is not None
+            and covariance_uncertainty_set.radius > 0
+        ):
+            residual = _covariance_uncertainty_residual(
+                covariance_uncertainty_set, active_weights
+            )
+            terms = (*terms, np.sqrt(covariance_uncertainty_set.radius) * residual)
 
-        constraints = [cp.SOC(risk * scale, cp.hstack(terms) * scale)]
+        risk, constraint = self._cvx_volatility_cone(terms)
+        constraints = [constraint]
         return risk, constraints
 
     def _variance_risk(
-        self, return_distribution: ReturnDistribution, w: cp.Variable
+        self,
+        return_distribution: ReturnDistribution,
+        w: cp.Expression,
+        factor: skt.Factor,
     ) -> skt.RiskResult:
         """Expression and constraints of the variance risk measure.
 
@@ -1885,16 +2382,22 @@ class ConvexOptimization(BaseOptimization, ABC):
         return_distribution : ReturnDistribution
             Asset return distribution.
 
-        w : cvxpy Variable
-            CVXPY variable representing the asset weights.
+        w : cvxpy Expression of shape (n_assets,)
+            Scaled asset weights.
+
+        factor : cvxpy Variable | cvxpy Constant
+            Homogenization factor used to scale `target_weights`.
 
         Returns
         -------
-        expression : tuple[cvxpy Expression, list[cvxpy Expression]]
-            CVXPY expression and constraints of the variance risk measure.
+        risk : cvxpy Expression
+            Upper bound on portfolio variance.
+
+        constraints : list[cvxpy Constraint]
+            Constraint linking standard deviation to the active weights.
         """
         risk, constraints = self._standard_deviation_risk(
-            return_distribution=return_distribution, w=w
+            return_distribution, w, factor
         )
         risk = cp.square(risk)
         return risk, constraints
@@ -1902,62 +2405,85 @@ class ConvexOptimization(BaseOptimization, ABC):
     def _worst_case_variance_risk(
         self,
         return_distribution: ReturnDistribution,
-        covariance_uncertainty_set: UncertaintySet | CompactCovarianceUncertaintySet,
-        w: cp.Variable,
+        w: cp.Expression,
         factor: skt.Factor,
+        *,
+        covariance_uncertainty_set: UncertaintySet | CompactCovarianceUncertaintySet,
+        lifted_factor: skt.Factor | None = None,
     ) -> skt.RiskResult:
         r"""Expression and constraints of the worst-case variance.
 
-        A :class:`~skfolio.uncertainty_set.CompactCovarianceUncertaintySet`
-        adds the reduced quadratic penalty
+        Let :math:`a = w - \text{factor} \cdot w_{\text{target}}` denote the
+        active weights (or :math:`w` when `target_weights` is `None`). A
+        :class:`~skfolio.uncertainty_set.CompactCovarianceUncertaintySet` adds
+        the reduced quadratic penalty
 
         .. math::
 
-            \kappa \min_z \lVert Cw - Qz \rVert_2^2
+            \kappa \min_z \lVert C a - Q z \rVert_2^2
 
         to the nominal variance. A generic
-        :class:`~skfolio.uncertainty_set.UncertaintySet` uses a lifted semidefinite
-        formulation.
+        :class:`~skfolio.uncertainty_set.UncertaintySet` uses the lifted
+        semidefinite formulation
+
+        .. math::
+
+            \begin{bmatrix} X & a \\ a^\top & s \end{bmatrix} \succeq 0,
+            \qquad Y \succeq 0
+
+        with :math:`s = \text{lifted\_factor}` (defaulting to `factor`), which
+        enforces :math:`X \succeq \frac{1}{s} a a^\top`.
 
         Parameters
         ----------
         return_distribution : ReturnDistribution
             Asset return distribution.
 
+        w : cvxpy Expression of shape (n_assets,)
+            Scaled asset weights.
+
+        factor : cvxpy Variable | cvxpy Constant
+            Homogenization factor used to scale `target_weights`, and default value for
+            `lifted_factor`.
+
         covariance_uncertainty_set : UncertaintySet | CompactCovarianceUncertaintySet
             Fitted :ref:`covariance uncertainty set <uncertainty_set_estimator>`.
 
-        w : cvxpy Variable
-            CVXPY variable representing the asset weights.
-
-        factor : cvxpy Variable | cvxpy Constant
-            Homogenization factor used by the generic lifted formulation for ratio
-            optimization.
+        lifted_factor : cvxpy Variable | cvxpy Constant, optional
+            Lower-right scalar entry :math:`s` of the lifted semidefinite block.
+            Defaults to `factor`, giving a 1-homogeneous bound in `(w, factor)`.
+            Pass `cp.Constant(1)` for a 2-homogeneous bound. Ignored for
+            :class:`~skfolio.uncertainty_set.CompactCovarianceUncertaintySet`.
 
         Returns
         -------
-        expression : tuple[cvxpy Expression, list[cvxpy Expression]]
-            CVXPY expression and constraints of the worst-case variance.
+        risk : cvxpy Expression
+            Upper bound on worst-case variance.
+
+        constraints : list[cvxpy Constraint]
+            Covariance constraint for the compact formulation, or semidefinite
+            constraints for the lifted formulation.
         """
+        active_weights = self._cvx_active_weights(w, factor)
         if isinstance(covariance_uncertainty_set, CompactCovarianceUncertaintySet):
             # The compact representation avoids lifted matrix variables.
-            risk, constraints = self._variance_risk(return_distribution, w)
-            residual = cp.multiply(covariance_uncertainty_set.metric_sqrt, w)
-            rank = covariance_uncertainty_set.basis.shape[1]
-            if rank > 0:
-                projection_coefficients = cp.Variable(rank)
-                residual -= covariance_uncertainty_set.basis @ projection_coefficients
-            risk += covariance_uncertainty_set.radius * cp.sum_squares(residual)
+            risk, constraints = self._variance_risk(return_distribution, w, factor)
+            if covariance_uncertainty_set.radius > 0:
+                residual = _covariance_uncertainty_residual(
+                    covariance_uncertainty_set, active_weights
+                )
+                risk += covariance_uncertainty_set.radius * cp.sum_squares(residual)
             return risk, constraints
 
         # Generic covariance uncertainty uses a lifted semidefinite formulation.
         n_assets = return_distribution.returns.shape[1]
         x = cp.Variable((n_assets, n_assets), symmetric=True)
         y = cp.Variable((n_assets, n_assets), symmetric=True)
-        w_reshaped = cp.reshape(w, (n_assets, 1), order="F")
-        factor_reshaped = cp.reshape(factor, (1, 1), order="F")
+        w_reshaped = cp.reshape(active_weights, (n_assets, 1), order="F")
+        if lifted_factor is None:
+            lifted_factor = factor
         z1 = cp.vstack([x, w_reshaped.T])
-        z2 = cp.vstack([w_reshaped, factor_reshaped])
+        z2 = cp.vstack([w_reshaped, cp.reshape(lifted_factor, (1, 1), order="F")])
 
         # cvxpy annotates `p` as int or str but accepts any float, including inf.
         risk = covariance_uncertainty_set.radius * cp.pnorm(
@@ -1974,770 +2500,837 @@ class ConvexOptimization(BaseOptimization, ABC):
     def _semi_variance_risk(
         self,
         return_distribution: ReturnDistribution,
-        w: cp.Variable,
-        min_acceptable_return: skt.Target | None = None,
+        w: cp.Expression,
+        factor: skt.Factor,
     ) -> skt.RiskResult:
-        """Expression and Constraints of the Semi Variance risk measure.
+        """Expression and constraints of the semi-variance risk measure.
 
         Parameters
         ----------
         return_distribution : ReturnDistribution
-           asset returns distribution DataModel.
+            Asset return distribution.
 
-        w : cvxpy Variable
-           The CVXPY Variable representing assets weights.
+        w : cvxpy Expression of shape (n_assets,)
+            Scaled asset weights.
 
-        min_acceptable_return : float | ndarray of shape (n_assets,)
-            The minimum acceptable return used to distinguish "downside" and "upside"
-            returns for the computation of lower partial moments.
+        factor : cvxpy Variable | cvxpy Constant
+            Homogenization factor used to scale `target_weights` and
+            `min_acceptable_return`.
 
         Returns
         -------
-        expression : tuple[cvxpy Expression , list[cvxpy Expression]]
-            CVXPY expression and constraints of the semi variance risk measure.
-        """
-        n_observations = return_distribution.returns.shape[0]
-        ptf_min_acceptable_return = self._cvx_min_acceptable_return(
-            return_distribution=return_distribution,
-            w=w,
-            min_acceptable_return=min_acceptable_return,
-        )
-        v = cp.Variable(n_observations, nonneg=True)
+        risk : cvxpy Expression
+            Semi-variance expression.
 
-        if return_distribution.sample_weight is None:
-            risk = cp.sum_squares(v) / (n_observations - 1)
-        else:
-            sample_weight = return_distribution.sample_weight
-            # Match the sample correction used by the numerical semi-variance.
-            correction = 1 - sample_weight @ sample_weight
+        constraints : list[cvxpy Constraint]
+            Constraints linking the downside slack variable to return deviations.
+        """
+        sample_weight = return_distribution.sample_weight
+        if sample_weight is not None:
+            correction = _weighted_variance_correction(sample_weight)
             _validate_positive_real(
                 float(correction), "semi-variance correction 1 - sum(sample_weight**2)"
             )
+            if correction < np.sqrt(np.finfo(float).eps):
+                # Squaring the semi-deviation SOC avoids dividing a quadratic
+                # objective by a tiny correction, which can lose precision.
+                risk, constraints = self._semi_deviation_risk(
+                    return_distribution, w, factor
+                )
+                return cp.square(risk), constraints
+
+        n_observations = return_distribution.returns.shape[0]
+        deviations = self._cvx_return_deviations(return_distribution, w, factor)
+        # We keep a separate variable for the quadratic form because sharing it
+        # with semi-deviation can slow down SCIP when sample weights are used.
+        v = cp.Variable(n_observations, nonneg=True)
+
+        if sample_weight is None:
+            risk = cp.sum_squares(v) / (n_observations - 1)
+        else:
             risk = cp.sum_squares(cp.multiply(np.sqrt(sample_weight), v)) / correction
 
         constraints = [
-            ptf_min_acceptable_return * self._scale_constraints
-            >= -v * self._scale_constraints
+            deviations * self._scale_constraints >= -v * self._scale_constraints
         ]
         return risk, constraints
 
     def _semi_deviation_risk(
         self,
         return_distribution: ReturnDistribution,
-        w: cp.Variable,
-        min_acceptable_return: skt.Target | None = None,
+        w: cp.Expression,
+        factor: skt.Factor,
     ) -> skt.RiskResult:
-        """Expression and Constraints of the Semi Standard Deviation risk measure.
+        """Expression and constraints of the semi-deviation risk measure.
 
         Parameters
         ----------
         return_distribution : ReturnDistribution
-           asset returns distribution DataModel.
+            Asset return distribution.
 
-        w : cvxpy Variable
-           The CVXPY Variable representing assets weights.
+        w : cvxpy Expression of shape (n_assets,)
+            Scaled asset weights.
 
-        min_acceptable_return : float | ndarray of shape (n_assets,)
-            The minimum acceptable return used to distinguish "downside" and "upside"
-            returns for the computation of lower partial moments.
+        factor : cvxpy Variable | cvxpy Constant
+            Homogenization factor used to scale `target_weights` and
+            `min_acceptable_return`.
 
         Returns
         -------
-        expression : tuple[cvxpy Expression , list[cvxpy Expression]]
-            CVXPY expression and constraints of the semi standard deviation risk measure.
+        risk : cvxpy Expression
+            Semi-deviation expression.
+
+        constraints : list[cvxpy Constraint]
+            Constraints linking the downside slack variable to return deviations.
         """
         n_observations = return_distribution.returns.shape[0]
-        ptf_min_acceptable_return = self._cvx_min_acceptable_return(
-            return_distribution=return_distribution,
-            w=w,
-            min_acceptable_return=min_acceptable_return,
-        )
-        v = cp.Variable(n_observations, nonneg=True)
+        deviations = self._cvx_return_deviations(return_distribution, w, factor)
+        shortfalls, constraint = self._cvx_shortfalls(deviations)
 
         if return_distribution.sample_weight is None:
-            risk = cp.norm(v, 2) / np.sqrt(n_observations - 1)
+            risk = cp.norm(shortfalls, 2) / np.sqrt(n_observations - 1)
         else:
             sample_weight = return_distribution.sample_weight
-            # Match the sample correction used by the numerical semi-deviation.
-            correction = 1 - sample_weight @ sample_weight
+            correction = _weighted_variance_correction(sample_weight)
             _validate_positive_real(
                 float(correction), "semi-deviation correction 1 - sum(sample_weight**2)"
             )
-            risk = cp.norm(cp.multiply(np.sqrt(sample_weight), v), 2) / np.sqrt(
-                correction
-            )
+            # Scaling the weights keeps a small correction out of the solver objective.
+            weights = np.sqrt(sample_weight) / np.sqrt(correction)
+            risk = cp.norm(cp.multiply(weights, shortfalls), 2)
 
-        constraints = [
-            ptf_min_acceptable_return * self._scale_constraints
-            >= -v * self._scale_constraints
-        ]
+        constraints = [constraint]
         return risk, constraints
-
-    def _fourth_central_moment_risk(
-        self, w: cp.Variable, factor: skt.Factor
-    ) -> skt.RiskResult:
-        """Fourth central moment risk, not supported in convex optimization."""
-        raise NotImplementedError
-
-    def _fourth_lower_partial_moment_risk(
-        self, w: cp.Variable, factor: skt.Factor
-    ) -> skt.RiskResult:
-        """Fourth lower partial moment risk, not supported in convex optimization."""
-        raise NotImplementedError
 
     def _worst_realization_risk(
         self,
         return_distribution: ReturnDistribution,
-        w: cp.Variable,
+        w: cp.Expression,
         factor: skt.Factor,
     ) -> skt.RiskResult:
-        """Expression and Constraints of the Worst Realization risk measure.
+        """Expression and constraints of the worst realization risk measure.
 
         Parameters
         ----------
         return_distribution : ReturnDistribution
-           asset returns distribution DataModel.
+            Asset return distribution.
 
-        w : cvxpy Variable
-           The CVXPY Variable representing assets weights.
+        w : cvxpy Expression of shape (n_assets,)
+            Scaled asset weights.
 
         factor : cvxpy Variable | cvxpy Constant
-           Additional variable used for the optimization of some objective function
-           like the ratio maximization.
+            Homogenization factor used to scale `target_weights`, `previous_weights`,
+            and liquidation costs.
 
         Returns
         -------
-        expression : tuple[cvxpy Expression , list[cvxpy Expression]]
-            CVXPY expression and constraints of the worst realization risk measure.
+        risk : cvxpy Expression
+            Worst realization expression, including costs and fees.
+
+        constraints : list[cvxpy Constraint]
+            Constraints bounding each scenario loss by the auxiliary variable.
         """
-        ptf_returns = self._cvx_returns(return_distribution=return_distribution, w=w)
-        ptf_transaction_cost = self._cvx_transaction_cost(
-            return_distribution=return_distribution, w=w, factor=factor
-        )
-        ptf_management_fee = self._cvx_management_fee(
-            return_distribution=return_distribution, w=w
-        )
+        active_returns = self._cvx_active_returns(return_distribution, w, factor)
+        costs_and_fees, _, _ = self._cvx_costs_and_fees(w, factor)
         v = cp.Variable()
-        risk = v
+        # A cost shared by all scenarios shifts worst realization by the same amount.
+        risk = v + costs_and_fees
         constraints = [
-            -ptf_returns * self._scale_constraints
-            + ptf_transaction_cost * self._scale_constraints
-            + ptf_management_fee * self._scale_constraints
-            <= v * self._scale_constraints
+            -active_returns * self._scale_constraints <= v * self._scale_constraints
         ]
         return risk, constraints
 
     def _cvar_risk(
         self,
         return_distribution: ReturnDistribution,
-        w: cp.Variable,
+        w: cp.Expression,
         factor: skt.Factor,
     ) -> skt.RiskResult:
-        """Expression and Constraints of the CVaR risk measure.
+        """Expression and constraints of the CVaR risk measure.
 
         Parameters
         ----------
         return_distribution : ReturnDistribution
-           asset returns distribution DataModel.
+            Asset return distribution.
 
-        w : cvxpy Variable
-           The CVXPY Variable representing assets weights.
+        w : cvxpy Expression of shape (n_assets,)
+            Scaled asset weights.
 
         factor : cvxpy Variable | cvxpy Constant
-           Additional variable used for the optimization of some objective function
-           like the ratio maximization.
+            Homogenization factor used to scale `target_weights`, `previous_weights`,
+            and liquidation costs.
 
         Returns
         -------
-        expression : tuple[cvxpy Expression , list[cvxpy Expression]]
-            CVXPY expression and constraints of the CVaR risk measure.
+        risk : cvxpy Expression
+            CVaR expression, including costs and fees.
+
+        constraints : list[cvxpy Constraint]
+            Constraints linking scenario tail losses to the CVaR threshold.
         """
         n_observations = return_distribution.returns.shape[0]
-        ptf_returns = self._cvx_returns(return_distribution=return_distribution, w=w)
-        ptf_transaction_cost = self._cvx_transaction_cost(
-            return_distribution=return_distribution, w=w, factor=factor
-        )
-        ptf_management_fee = self._cvx_management_fee(
-            return_distribution=return_distribution, w=w
-        )
+        active_returns = self._cvx_active_returns(return_distribution, w, factor)
+        costs_and_fees, _, _ = self._cvx_costs_and_fees(w, factor)
         if self.cvar_beta == 1:
-            return _cvx_worst_loss(
-                -ptf_returns + ptf_transaction_cost + ptf_management_fee,
+            risk = _cvx_worst_loss(
+                -active_returns,
                 sample_weight=return_distribution.sample_weight,
-            ), []
-        alpha = cp.Variable()
-        v = cp.Variable(n_observations, nonneg=True)
-        if return_distribution.sample_weight is None:
-            risk = alpha + cp.sum(v) / (n_observations * (1 - self.cvar_beta))
-        else:
-            risk = alpha + cp.sum(cp.multiply(return_distribution.sample_weight, v)) / (
-                1 - self.cvar_beta
             )
+            constraints = []
+        else:
+            alpha = cp.Variable()
+            v = cp.Variable(n_observations, nonneg=True)
+            if return_distribution.sample_weight is None:
+                risk = alpha + cp.sum(v) / (n_observations * (1 - self.cvar_beta))
+            else:
+                risk = alpha + (return_distribution.sample_weight @ v) / (
+                    1 - self.cvar_beta
+                )
 
-        constraints = [
-            ptf_returns * self._scale_constraints
-            - ptf_transaction_cost * self._scale_constraints
-            - ptf_management_fee * self._scale_constraints
-            + alpha * self._scale_constraints
-            + v * self._scale_constraints
-            >= 0
-        ]
+            constraints = [
+                active_returns * self._scale_constraints
+                + alpha * self._scale_constraints
+                + v * self._scale_constraints
+                >= 0
+            ]
+        # A cost shared by all scenarios shifts CVaR by the same amount.
+        risk = risk + costs_and_fees
         return risk, constraints
 
     def _evar_risk(
         self,
         return_distribution: ReturnDistribution,
-        w: cp.Variable,
+        w: cp.Expression,
         factor: skt.Factor,
     ) -> skt.RiskResult:
-        """Expression and Constraints of the EVaR risk measure.
+        """Expression and constraints of the EVaR risk measure.
 
         Parameters
         ----------
         return_distribution : ReturnDistribution
-           asset returns distribution DataModel.
+            Asset return distribution.
 
-        w : cvxpy Variable
-           The CVXPY Variable representing assets weights.
+        w : cvxpy Expression of shape (n_assets,)
+            Scaled asset weights.
 
         factor : cvxpy Variable | cvxpy Constant
-           Additional variable used for the optimization of some objective function
-           like the ratio maximization.
+            Homogenization factor used to scale `target_weights`, `previous_weights`,
+            and liquidation costs.
 
         Returns
         -------
-        expression : tuple[cvxpy Expression , list[cvxpy Expression]]
-            CVXPY expression and constraints of the EVaR risk measure.
-        """
-        ptf_returns = self._cvx_returns(return_distribution=return_distribution, w=w)
-        ptf_transaction_cost = self._cvx_transaction_cost(
-            return_distribution=return_distribution, w=w, factor=factor
-        )
-        ptf_management_fee = self._cvx_management_fee(
-            return_distribution=return_distribution, w=w
-        )
-        # We don't include the transaction_cost in the constraint otherwise the problem
-        # is not DCP
-        if not isinstance(ptf_transaction_cost, cp.Constant):
-            warnings.warn(
-                "The EVaR problem will be relaxed by removing the transaction costs"
-                " from the Cone constraint to keep the problem DCP. The solution may"
-                " not be accurate.",
-                stacklevel=2,
-            )
+        risk : cvxpy Expression
+            EVaR expression, including costs and fees.
 
-        return _cvx_entropic_risk(
-            losses=-ptf_returns + ptf_management_fee,
+        constraints : list[cvxpy Constraint]
+            Entropic risk cone constraints.
+        """
+        active_returns = self._cvx_active_returns(return_distribution, w, factor)
+        costs_and_fees, _, _ = self._cvx_costs_and_fees(w, factor)
+        risk, constraints = _cvx_entropic_risk(
+            losses=-active_returns,
             beta=self.evar_beta,
             sample_weight=return_distribution.sample_weight,
             scale_constraints=self._scale_constraints,
         )
+        # A cost shared by all scenarios shifts EVaR by the same amount.
+        risk = risk + costs_and_fees
+        return risk, constraints
 
     def _max_drawdown_risk(
         self,
         return_distribution: ReturnDistribution,
-        w: cp.Variable,
+        w: cp.Expression,
         factor: skt.Factor,
     ) -> skt.RiskResult:
-        """Expression and Constraints of the Maximum Drawdown risk measure.
+        """Expression and constraints of the maximum drawdown risk measure.
 
         Parameters
         ----------
         return_distribution : ReturnDistribution
-           asset returns distribution DataModel.
+            Asset return distribution.
 
-        w : cvxpy Variable
-           The CVXPY Variable representing assets weights.
+        w : cvxpy Expression of shape (n_assets,)
+            Scaled asset weights.
 
         factor : cvxpy Variable | cvxpy Constant
-           Additional variable used for the optimization of some objective function
-           like the ratio maximization.
+            Homogenization factor used to scale `target_weights`, `previous_weights`,
+            and liquidation costs.
 
         Returns
         -------
-        expression : tuple[cvxpy Expression , list[cvxpy Expression]]
-            CVXPY expression and constraints of the maximum drawdown risk measure.
+        risk : cvxpy Variable
+            Upper bound on the maximum uncompounded drawdown.
+
+        constraints : list[cvxpy Constraint]
+            Drawdown constraints, including the requirement that each drawdown
+            is at most `risk`.
         """
-        v, constraints = self._cvx_drawdown(
-            return_distribution=return_distribution, w=w, factor=factor
+        drawdown, drawdown_constraints = self._cvx_drawdown(
+            return_distribution, w, factor
         )
-        u = cp.Variable()
-        risk = u
-        constraints += [u * self._scale_constraints >= v[1:] * self._scale_constraints]
+        risk = cp.Variable()
+        constraints = [
+            *drawdown_constraints,
+            risk * self._scale_constraints >= drawdown[1:] * self._scale_constraints,
+        ]
         return risk, constraints
 
     def _average_drawdown_risk(
         self,
         return_distribution: ReturnDistribution,
-        w: cp.Variable,
+        w: cp.Expression,
         factor: skt.Factor,
     ) -> skt.RiskResult:
-        """Expression and Constraints of the Average Drawdown risk measure.
+        """Expression and constraints of the average drawdown risk measure.
 
         Parameters
         ----------
         return_distribution : ReturnDistribution
-           asset returns distribution DataModel.
+            Asset return distribution.
 
-        w : cvxpy Variable
-           The CVXPY Variable representing assets weights.
+        w : cvxpy Expression of shape (n_assets,)
+            Scaled asset weights.
 
         factor : cvxpy Variable | cvxpy Constant
-           Additional variable used for the optimization of some objective function
-           like the ratio maximization.
+            Homogenization factor used to scale `target_weights`, `previous_weights`,
+            and liquidation costs.
 
         Returns
         -------
-        expression : tuple[cvxpy Expression , list[cvxpy Expression]]
-            CVXPY expression and constraints of the average drawdown risk measure.
+        risk : cvxpy Expression
+            Mean drawdown, weighted by the scenario probabilities.
+
+        constraints : list[cvxpy Constraint]
+            Drawdown constraints.
         """
         n_observations = return_distribution.returns.shape[0]
-        v, constraints = self._cvx_drawdown(
-            return_distribution=return_distribution, w=w, factor=factor
+        drawdown, drawdown_constraints = self._cvx_drawdown(
+            return_distribution, w, factor
         )
         if return_distribution.sample_weight is None:
-            risk = cp.sum(v[1:]) / n_observations
+            risk = cp.sum(drawdown[1:]) / n_observations
         else:
-            risk = return_distribution.sample_weight @ v[1:]
+            risk = return_distribution.sample_weight @ drawdown[1:]
+        constraints = list(drawdown_constraints)
         return risk, constraints
 
     def _cdar_risk(
         self,
         return_distribution: ReturnDistribution,
-        w: cp.Variable,
+        w: cp.Expression,
         factor: skt.Factor,
     ) -> skt.RiskResult:
-        """Expression and Constraints of the CDaR risk measure.
+        """Expression and constraints of the CDaR risk measure.
 
         Parameters
         ----------
         return_distribution : ReturnDistribution
-           asset returns distribution DataModel.
+            Asset return distribution, including any scenario probabilities.
 
-        w : cvxpy Variable
-           The CVXPY Variable representing assets weights.
+        w : cvxpy Expression of shape (n_assets,)
+            Scaled asset weights.
 
         factor : cvxpy Variable | cvxpy Constant
-           Additional variable used for the optimization of some objective function
-           like the ratio maximization.
+            Homogenization factor used to scale `target_weights`, `previous_weights`,
+            and liquidation costs.
 
         Returns
         -------
-        expression : tuple[cvxpy Expression , list[cvxpy Expression]]
-            CVXPY expression and constraints of the CDaR risk measure.
+        risk : cvxpy Expression
+            Upper bound on conditional drawdown at risk. At `cdar_beta=1`, this uses the
+            largest drawdown with positive probability.
+
+        constraints : list[cvxpy Constraint]
+            Drawdown constraints. When `cdar_beta < 1`, these also track how much each
+            drawdown exceeds the tail threshold.
         """
         n_observations = return_distribution.returns.shape[0]
-        v, constraints = self._cvx_drawdown(
-            return_distribution=return_distribution, w=w, factor=factor
+        drawdown, drawdown_constraints = self._cvx_drawdown(
+            return_distribution, w, factor
         )
         if self.cdar_beta == 1:
-            return _cvx_worst_loss(
-                v[1:], sample_weight=return_distribution.sample_weight
-            ), constraints
-        alpha = cp.Variable()
-        z = cp.Variable(n_observations, nonneg=True)
+            risk = _cvx_worst_loss(
+                drawdown[1:], sample_weight=return_distribution.sample_weight
+            )
+            constraints = list(drawdown_constraints)
+            return risk, constraints
+
+        threshold = cp.Variable()
+        excess_drawdown = cp.Variable(n_observations, nonneg=True)
+
         if return_distribution.sample_weight is None:
-            tail_average = cp.sum(z) / n_observations
+            mean_excess = cp.sum(excess_drawdown) / n_observations
         else:
-            tail_average = return_distribution.sample_weight @ z
-        risk = alpha + tail_average / (1 - self.cdar_beta)
-        constraints += [
-            z * self._scale_constraints
-            >= v[1:] * self._scale_constraints - alpha * self._scale_constraints
+            mean_excess = return_distribution.sample_weight @ excess_drawdown
+
+        risk = threshold + mean_excess / (1 - self.cdar_beta)
+        constraints = [
+            *drawdown_constraints,
+            excess_drawdown * self._scale_constraints
+            >= (drawdown[1:] - threshold) * self._scale_constraints,
         ]
         return risk, constraints
 
     def _edar_risk(
         self,
         return_distribution: ReturnDistribution,
-        w: cp.Variable,
+        w: cp.Expression,
         factor: skt.Factor,
     ) -> skt.RiskResult:
-        """Expression and Constraints of the EDaR risk measure.
+        """Expression and constraints of the EDaR risk measure.
 
         Parameters
         ----------
         return_distribution : ReturnDistribution
-           asset returns distribution DataModel.
+            Asset return distribution.
 
-        w : cvxpy Variable
-           The CVXPY Variable representing assets weights.
+        w : cvxpy Expression of shape (n_assets,)
+            Scaled asset weights.
 
         factor : cvxpy Variable | cvxpy Constant
-           Additional variable used for the optimization of some objective function
-           like the ratio maximization.
+            Homogenization factor used to scale `target_weights`, `previous_weights`,
+            and liquidation costs.
 
         Returns
         -------
-        expression : tuple[cvxpy Expression , list[cvxpy Expression]]
-            CVXPY expression and constraints of the EDaR risk measure.
+        risk : cvxpy Expression
+            Entropic drawdown at risk.
+
+        constraints : list[cvxpy Constraint]
+            Drawdown and entropic risk constraints.
         """
-        v, constraints = self._cvx_drawdown(
-            return_distribution=return_distribution, w=w, factor=factor
+        drawdown, drawdown_constraints = self._cvx_drawdown(
+            return_distribution, w, factor
         )
         risk, risk_constraints = _cvx_entropic_risk(
-            losses=v[1:],
+            losses=drawdown[1:],
             beta=self.edar_beta,
             sample_weight=return_distribution.sample_weight,
             scale_constraints=self._scale_constraints,
         )
-        return risk, constraints + risk_constraints
+        constraints = [*drawdown_constraints, *risk_constraints]
+        return risk, constraints
 
     def _ulcer_index_risk(
         self,
         return_distribution: ReturnDistribution,
-        w: cp.Variable,
+        w: cp.Expression,
         factor: skt.Factor,
     ) -> skt.RiskResult:
-        """Expression and Constraints of the Ulcer Index risk measure.
+        """Expression and constraints of the ulcer index risk measure.
 
         Parameters
         ----------
         return_distribution : ReturnDistribution
-           asset returns distribution DataModel.
+            Asset return distribution.
 
-        w : cvxpy Variable
-           The CVXPY Variable representing assets weights.
+        w : cvxpy Expression of shape (n_assets,)
+            Scaled asset weights.
 
         factor : cvxpy Variable | cvxpy Constant
-           Additional variable used for the optimization of some objective function
-           like the ratio maximization.
+            Homogenization factor used to scale `target_weights`, `previous_weights`,
+            and liquidation costs.
 
         Returns
         -------
-        expression : tuple[cvxpy Expression , list[cvxpy Expression]]
-            CVXPY expression and constraints of the Ulcer Index risk measure.
+        risk : cvxpy Expression
+            Root mean square drawdown, weighted by the scenario probabilities.
+
+        constraints : list[cvxpy Constraint]
+            Drawdown constraints.
         """
-        v, constraints = self._cvx_drawdown(
-            return_distribution=return_distribution, w=w, factor=factor
+        drawdown, drawdown_constraints = self._cvx_drawdown(
+            return_distribution, w, factor
         )
         n_observations = return_distribution.returns.shape[0]
         if return_distribution.sample_weight is None:
-            risk = cp.norm(v[1:], 2) / np.sqrt(n_observations)
+            risk = cp.norm(drawdown[1:], 2) / np.sqrt(n_observations)
         else:
             risk = cp.norm(
-                cp.multiply(np.sqrt(return_distribution.sample_weight), v[1:]), 2
+                cp.multiply(np.sqrt(return_distribution.sample_weight), drawdown[1:]), 2
             )
+        constraints = list(drawdown_constraints)
         return risk, constraints
 
     def _gini_mean_difference_risk(
         self,
         return_distribution: ReturnDistribution,
-        w: cp.Variable,
+        w: cp.Expression,
         factor: skt.Factor,
     ) -> skt.RiskResult:
-        """Expression and Constraints of the Gini Mean Difference risk measure.
+        r"""Build the Gini mean difference risk expression and its constraints.
 
-        The Gini mean difference (GMD) is a measure of dispersion introduced in the
-        context of portfolio optimization by Yitzhaki (1982).
-        The initial formulation was not used by practitioners because the number of
-        variables increases proportionally to T(T-1)/2.
-
-        Cajas (2021) proposed an alternative reformulation based on the ordered weighted
-        averaging (OWA) operator for monotonic weights proposed by Chassein and
-        Goerigk (2015). We implement this formulation which is more efficient for large
-        scale problems.
+        A sparse sorting network represents an upper bound on portfolio GMD with
+        :math:`O(T \log^2 T)` variables and constraints for :math:`T` observations.
+        The network assigns coefficients by return rank, so it requires equally
+        weighted observations. Minimizing the risk expression makes the bound exact.
 
         Parameters
         ----------
         return_distribution : ReturnDistribution
-           asset returns distribution DataModel.
+            Fitted distribution containing asset returns with at least two
+            observations.
 
-        w : cvxpy Variable
-           The CVXPY Variable representing assets weights.
+        w : cvxpy Expression of shape (n_assets,)
+            Scaled asset weights.
 
         factor : cvxpy Variable | cvxpy Constant
-           Additional variable used for the optimization of some objective function
-           like the ratio maximization.
+            Homogenization factor used to scale `target_weights`.
 
         Returns
         -------
-        expression : tuple[cvxpy Expression , list[cvxpy Expression]]
-            CVXPY expression and constraints of the Gini mean difference risk measure.
+        risk : cvxpy Expression
+            Scalar upper bound on the GMD of
+            `return_distribution.returns @ active_weights`.
+        constraints : list[cvxpy Constraint]
+            Linear constraints linking portfolio returns to the sorting network.
+
+        Raises
+        ------
+        ValueError
+            If the return distribution has fewer than two observations or
+            non-uniform sample weights.
+
+        Notes
+        -----
+        Asset returns are centered and scaled to improve numerical conditioning.
+        The risk expression restores the original return units. When GMD is only
+        upper bounded, the expression can exceed the empirical GMD of the final
+        weights. Use `_gmd_reported_risk` to report that empirical value.
         """
-        ptf_returns = self._cvx_returns(return_distribution=return_distribution, w=w)
-        ptf_transaction_cost = self._cvx_transaction_cost(
-            return_distribution=return_distribution, w=w, factor=factor
-        )
-        ptf_management_fee = self._cvx_management_fee(
-            return_distribution=return_distribution, w=w
-        )
-        observation_nb = return_distribution.returns.shape[0]
-        x = cp.Variable((observation_nb, 1))
-        y = cp.Variable((observation_nb, 1))
-        z = cp.Variable((observation_nb, 1))
-        ones = np.ones((observation_nb, 1))
-        risk = 2 * cp.sum(x + y)
-        gmd_w = np.array(owa_gmd_weights(observation_nb) / 2).reshape(-1, 1)
+        returns = return_distribution.returns
+        n_observations = returns.shape[0]
+        sample_weight = return_distribution.sample_weight
+        if (
+            sample_weight is not None
+            and n_observations > 1
+            and not np.allclose(sample_weight, 1 / n_observations, rtol=1e-9, atol=0)
+        ):
+            raise ValueError(
+                "The Gini mean difference risk measure does not support non-uniform "
+                "sample weights in convex optimization. The prior returned sample "
+                "weights (for example from EntropyPooling or OpinionPooling) that "
+                "would otherwise be ignored."
+            )
+        active_weights = self._cvx_active_weights(w, factor)
+        equality, inequality, risk_coefficients = _gmd_sorting_network(n_observations)
+        z = cp.Variable(equality.shape[1], name="gmd_network")
+        # GMD is translation invariant. Centering returns and omitting costs and
+        # fees remove observation-independent shifts without changing the risk.
+        centered_returns = returns - returns.mean(axis=0)
+        # Keep network coefficients near one, including when ratio optimization
+        # produces small homogeneous weights. Restore return units in the risk.
+        return_scale = np.max(np.abs(centered_returns))
+        if return_scale == 0:
+            return_scale = 1.0
         constraints = [
-            ptf_returns * self._scale_constraints
-            - ptf_transaction_cost * self._scale_constraints
-            - ptf_management_fee * self._scale_constraints
-            == cp.reshape(z, (observation_nb,), order="F") * self._scale_constraints,
-            z @ gmd_w.T <= ones @ x.T + y @ ones.T,
+            z[:n_observations] * self._scale_constraints
+            == (centered_returns / return_scale)
+            @ active_weights
+            * self._scale_constraints,
+            equality @ z * self._scale_constraints == 0,
+            inequality @ z * self._scale_constraints <= 0,
         ]
+        risk = return_scale * (risk_coefficients @ z)
         return risk, constraints
 
-    def get_metadata_routing(self) -> skm.MetadataRouter:
-        """Get metadata routing for this estimator.
 
-        Routes metadata passed to `fit` and `partial_fit` to the matching method of
-        `prior_estimator`.
+def _get_n_optimizations(parameter_values: Iterable[FloatArray]) -> int:
+    """Return the number of optimizations for the given parameter values.
 
-        Returns
-        -------
-        routing : MetadataRouter
-            Metadata routing configuration.
-        """
-        router = skm.MetadataRouter(owner=self.__class__.__name__).add(
-            prior_estimator=self.prior_estimator,
-            method_mapping=skm.MethodMapping()
-            .add(caller="fit", callee="fit")
-            .add(caller="partial_fit", callee="partial_fit"),
-        )
-        return router
+    MeanRisk checks parameter lengths before updating the prior. The solver uses
+    the same check on its final parameters, including any efficient frontier targets.
 
-    @abstractmethod
-    def fit(
-        self, X: ArrayLike, y: ArrayLike | None = None, **fit_params: Any
-    ) -> ConvexOptimization:
-        """Fit the Convex Optimization estimator.
+    Parameters
+    ----------
+    parameter_values : iterable of ndarray
+        A scalar applies to every optimization. If return targets and risk limits are
+        both arrays, the first optimization uses the first target and limit, and the
+        second uses the second target and limit.
 
-        Parameters
-        ----------
-        X : array-like of shape (n_observations, n_assets)
-            Price returns of the assets.
+    Returns
+    -------
+    n_optimizations : int
+        Common length of the one-dimensional arrays, or one if all parameters are
+        scalars or no parameters are supplied.
 
-        y : array-like of shape (n_observations, n_targets), optional
-            Price returns of factors or a target benchmark.
-            The default is `None`.
-
-        **fit_params : dict
-            Parameters to pass to the underlying estimators.
-            Only available if `enable_metadata_routing=True`, which can be
-            set by using `sklearn.set_config(enable_metadata_routing=True)`.
-            See :ref:`Metadata Routing User Guide <metadata_routing>` for
-            more details.
-
-        Returns
-        -------
-        self : ConvexOptimization
-            Fitted estimator.
-        """
-        ...
-
-
-def _mip_weight_constraints_no_short_threshold(
-    n_assets: int,
-    w: cp.Variable,
-    factor: skt.Factor,
-    scale_constraints: cp.Constant,
-    cardinality: int | None,
-    group_cardinalities: dict[str, int] | None,
-    max_weights: float | FloatArray,
-    groups: AnyArray | None,
-    min_weights: float | FloatArray,
-    threshold_long: float | FloatArray | None,
-) -> list[cpc.Constraint]:
+    Raises
+    ------
+    ValueError
+        If a parameter array is empty or the arrays have different lengths.
     """
-    Create a list of MIP constraints for cardinality and threshold conditions
-    when no short threshold is present. This only requires the creation of a single
-    boolean variable array.
+    sizes = [len(values) for values in parameter_values if values.ndim != 0]
+    n_optimizations = sizes[0] if sizes else 1
+    if n_optimizations == 0 or any(size != n_optimizations for size in sizes):
+        raise ValueError("Parameter arrays must be nonempty and have the same length.")
+    return n_optimizations
+
+
+def _solve_error_message(solver: str, status: str | None, params_string: str) -> str:
+    """Return the error message for a solve that produced no solution.
+
+    Parameters
+    ----------
+    solver : str
+        Name of the CVXPY solver that was used.
+
+    status : str | None
+        CVXPY problem status after the solve, or `None` if the solver raised.
+
+    params_string : str
+        Description of the CVXPY parameter values, or an empty string.
+
+    Returns
+    -------
+    message : str
+        A message describing the reported status, including reduced numerical
+        accuracy when applicable, or a generic solver failure message otherwise.
     """
-    constraints = []
-
-    is_short = np.any(min_weights < 0)
-
-    is_invested_bool = cp.Variable(n_assets, boolean=True)
-
-    if cardinality is not None and cardinality < n_assets:
-        constraints.append(cp.sum(is_invested_bool) <= cardinality)
-
-    if group_cardinalities is not None:
-        a_card, b_card = group_cardinalities_to_matrix(
-            groups=groups,
-            group_cardinalities=group_cardinalities,
-            raise_if_group_missing=False,
+    if status == cp.INFEASIBLE:
+        return (
+            f"Solver '{solver}' reports that the optimization problem is"
+            f" infeasible{params_string}: no solution satisfies all constraints."
+            " Review the constraints and input data"
         )
-        constraints.append(a_card @ is_invested_bool - b_card <= 0)
-
-    if isinstance(factor, cp.Variable):
-        is_invested_factor = cp.Variable(n_assets, nonneg=True)
-        # We want (w <= cp.multiply(is_invested_short_bool, max_weights) * factor
-        # but this is not DCP. So we introduce another variable and set
-        # constraint to ensure its value is equal to is_invested_short_bool * factor
-
-        M = 1e3
-        # Big M method to activate or deactivate constraints
-        # In the ratio homogenization procedure, the factor has been calibrated
-        # to be around 0.1-10. By using M=1e3, we ensure that M is large enough while
-        # not too large for improved MIP convergence.
-
-        constraints += [
-            is_invested_factor <= factor,
-            is_invested_factor <= M * is_invested_bool,
-            is_invested_factor >= factor - M * (1 - is_invested_bool),
-        ]
-        is_invested = is_invested_factor
-    else:
-        is_invested = is_invested_bool
-
-    if threshold_long is not None:
-        constraints.append(
-            w * scale_constraints
-            >= cp.multiply(is_invested, threshold_long) * scale_constraints
+    if status == cp.UNBOUNDED:
+        return (
+            f"Solver '{solver}' reports that the optimization problem is"
+            f" unbounded{params_string}: the objective can improve without limit."
+            " Review the objective and constraints"
         )
-
-    constraints.append(
-        w * scale_constraints
-        <= cp.multiply(is_invested, max_weights) * scale_constraints
+    if status == cp.INFEASIBLE_INACCURATE:
+        return (
+            f"Solver '{solver}' reports infeasibility{params_string} at reduced"
+            " numerical accuracy. Check solver settings and problem scaling,"
+            " or try another solver"
+        )
+    if status == cp.UNBOUNDED_INACCURATE:
+        return (
+            f"Solver '{solver}' reports unboundedness{params_string} at reduced"
+            " numerical accuracy. Check solver settings and problem scaling,"
+            " or try another solver"
+        )
+    if status == cp.settings.INFEASIBLE_OR_UNBOUNDED:
+        return (
+            f"Solver '{solver}' reports that the optimization problem is"
+            f" infeasible or unbounded{params_string}, but cannot distinguish"
+            " between the two. Try another solver, or set"
+            " solver_params=dict(verbose=True) for diagnostic output"
+        )
+    return (
+        f"Solver '{solver}' failed{params_string}. Try another solver, or set"
+        " solver_params=dict(verbose=True) for diagnostic output"
     )
-
-    if is_short:
-        constraints.append(
-            w * scale_constraints
-            >= cp.multiply(is_invested, min_weights) * scale_constraints
-        )
-
-    return constraints
-
-
-def _mip_weight_constraints_threshold_short(
-    n_assets: int,
-    w: cp.Variable,
-    factor: skt.Factor,
-    scale_constraints: cp.Constant,
-    max_weights: float | FloatArray,
-    min_weights: float | FloatArray,
-    threshold_long: float | FloatArray,
-    threshold_short: float | FloatArray,
-    cardinality: int | None,
-    group_cardinalities: dict[str, int] | None,
-    groups: AnyArray | None,
-) -> list[cpc.Constraint]:
-    """
-    Create a list of MIP constraints for cardinality and threshold constraints
-    when a short threshold is allowed. This requires the creation of two boolean
-    variable arrays, one for long positions and one for short positions.
-    """
-    constraints = []
-
-    is_invested_short_bool = cp.Variable(n_assets, boolean=True)
-    is_invested_long_bool = cp.Variable(n_assets, boolean=True)
-    is_invested_bool = is_invested_short_bool + is_invested_long_bool
-
-    if cardinality is not None and cardinality < n_assets:
-        constraints.append(cp.sum(is_invested_bool) <= cardinality)
-
-    if group_cardinalities is not None:
-        a_card, b_card = group_cardinalities_to_matrix(
-            groups=groups,
-            group_cardinalities=group_cardinalities,
-            raise_if_group_missing=False,
-        )
-        constraints.append(a_card @ is_invested_bool - b_card <= 0)
-
-    M = 1e3
-    # Big M method to activate or deactivate constraints
-    # In the ratio homogenization procedure, the factor has been calibrated
-    # to be around 0.1-10. By using M=1e3, we ensure that M is large enough while
-    # not too large for improved MIP convergence.
-
-    if isinstance(factor, cp.Variable):
-        is_invested_short_factor = cp.Variable(n_assets, nonneg=True)
-        is_invested_long_factor = cp.Variable(n_assets, nonneg=True)
-        # We want (w <= cp.multiply(is_invested_short_bool, max_weights) * factor
-        # but this is not DCP. So we introduce another variable and set
-        # constraint to ensure its value is equal to is_invested_short_bool * factor
-
-        constraints += [
-            is_invested_short_factor <= factor,
-            is_invested_long_factor <= factor,
-            is_invested_short_factor <= M * is_invested_short_bool,
-            is_invested_long_factor <= M * is_invested_long_bool,
-            is_invested_short_factor >= factor - M * (1 - is_invested_short_bool),
-            is_invested_long_factor >= factor - M * (1 - is_invested_long_bool),
-        ]
-        is_invested_short = is_invested_short_factor
-        is_invested_long = is_invested_long_factor
-    else:
-        is_invested_short = is_invested_short_bool
-        is_invested_long = is_invested_long_bool
-
-    constraints += [
-        is_invested_bool <= 1.0,
-        w * scale_constraints
-        <= cp.multiply(is_invested_long, max_weights) * scale_constraints,
-        w * scale_constraints
-        >= cp.multiply(is_invested_short, min_weights) * scale_constraints,
-        # Apply threshold_long if is_invested_long == 1,
-        # unrestricted if is_invested_long == 0
-        w * scale_constraints
-        >= cp.multiply(is_invested_long, threshold_long) * scale_constraints
-        - M * (1 - is_invested_long_bool) * scale_constraints,
-        # # Apply threshold_short if is_invested_short == 1,
-        # # unrestricted if is_invested_short == 0
-        w * scale_constraints
-        <= cp.multiply(is_invested_short, threshold_short) * scale_constraints
-        + M * (1 - is_invested_short_bool) * scale_constraints,
-    ]
-
-    return constraints
 
 
 def _solve(
     w: cp.Variable,
     factor: skt.Factor,
-    expressions: dict[str, cp.Expression],
+    reporting_expressions: dict[str, cp.Expression],
     problem: cp.Problem,
     solver: str,
     solver_params: dict,
-    risk_measure: RiskMeasure,
-    scale_objective: cp.Constant,
+    ratio_bounds: _RatioBounds | None = None,
+    index: int = 0,
 ) -> tuple[FloatArray, dict[str, float]]:
-    """Solve `problem` and return the weights and problem values.
+    """Solve `problem` and return normalized weights and reported values.
 
-    Weights and expression values are divided by the homogenization `factor`, the
-    objective by `scale_objective`, and the variance and semi-variance risks once more
-    by `factor`. Warns when the solution is not optimal and raises a
-    `ConvexOptimizationError` when the solve fails or produces non-finite weights.
+    Parameters
+    ----------
+    w : cvxpy Variable of shape (n_assets,)
+        Portfolio weights in optimization units.
+
+    factor : cvxpy Variable | cvxpy Constant
+        Scalar homogenization factor. Its solved value must be finite and greater
+        than 1e-12.
+
+    reporting_expressions : dict[str, cvxpy Expression]
+        Named scalar expressions in reporting units, evaluated after solving.
+
+    problem : cvxpy Problem
+        Optimization problem containing `w` and its supporting constraints.
+
+    solver : str
+        Name of the CVXPY solver to use.
+
+    solver_params : dict
+        Additional keyword arguments passed to `problem.solve`.
+
+    ratio_bounds : _RatioBounds, optional
+        Upper bound on the homogenization factor and position limits for the final weights.
+
+    index : int, default=0
+        Optimization index in a parameter sweep.
+
+    Returns
+    -------
+    weights : ndarray of shape (n_assets,)
+        Final portfolio weights, computed as `w.value / factor.value`.
+    problem_values : dict[str, float]
+        Values of the supplied reporting expressions.
+
+    Raises
+    ------
+    ConvexOptimizationError
+        If solving fails, weights are unavailable, the factor is invalid, the
+        normalized weights violate position limits, Boolean values are inconsistent,
+        or results are non-finite.
+
+    Warns
+    -----
+    UserWarning
+        If the solver returns a usable solution with a status other than `optimal`, the
+        upper bound on the homogenization factor may exclude a better portfolio, or the
+        bound is large relative to the factor at the solution.
     """
+    factor_bound = None
+    use_default_bound = False
+    if ratio_bounds is not None:
+        bounds = ratio_bounds.factor_bound_values
+        factor_bound = float(bounds.flat[0 if bounds.size == 1 else index])
+        use_default_bound = (
+            not np.isfinite(factor_bound)
+            or factor_bound >= _EXTREME_HOMOGENIZATION_FACTOR_BOUND
+        )
+        if use_default_bound:
+            if np.isfinite(factor_bound) and not ratio_bounds.boolean_products:
+                warnings.warn(
+                    "Solution may be suboptimal. To avoid numerical instability, "
+                    "the upper bound on the homogenization factor was reduced from "
+                    f"{factor_bound:g} to {_DEFAULT_HOMOGENIZATION_FACTOR_BOUND:,g}. "
+                    "This may exclude portfolios with very small positive excess returns.",
+                    stacklevel=2,
+                )
+            factor_bound = _DEFAULT_HOMOGENIZATION_FACTOR_BOUND
+        ratio_bounds.factor_bound.value = factor_bound
+
+    # CVXPY may retain a previous solve's status if solve() raises so we only use the
+    # status after solve() returns normally.
+    status = None
     try:
-        # We suppress cvxpy warning as it is redundant with our warning
+        # We suppress CVXPY's warning because we issue our own below.
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             problem.solve(solver=solver, **solver_params)
+        status = problem.status
 
         if w.value is None:
             raise cp.SolverError("No solution found")
 
     except (cp.SolverError, sla.ArpackNoConvergence) as solver_error:
-        params_string = " ".join([f"{p.value:0g}" for p in problem.parameters()])
+        params_string = " ".join(
+            f"{p.value:0g}" for p in problem.parameters() if p.shape == ()
+        )
         if len(params_string) != 0:
             params_string = f" with parameters {params_string}"
-        error = (
-            f"Solver '{solver}' failed{params_string}. Try another"
-            " solver, or solve with solver_params=dict(verbose=True) for more"
-            " information"
-        )
+        if use_default_bound and status in (
+            cp.INFEASIBLE,
+            cp.INFEASIBLE_INACCURATE,
+            cp.settings.INFEASIBLE_OR_UNBOUNDED,
+        ):
+            error = (
+                f"Solver '{solver}' returned '{status}' for the ratio problem "
+                "with the default upper bound of "
+                f"{_DEFAULT_HOMOGENIZATION_FACTOR_BOUND:,g} on the homogenization "
+                "factor. A feasible portfolio may require a larger value."
+            )
+        else:
+            error = _solve_error_message(solver, status, params_string)
         raise ConvexOptimizationError(error) from solver_error
 
-    weights = w.value / factor.value
+    factor_value = factor.value
+    if (
+        factor_value is None
+        or not np.isfinite(factor_value)
+        or factor_value <= _MIN_HOMOGENIZATION_FACTOR
+    ):
+        raise ConvexOptimizationError(
+            "The optimization returned an invalid homogenization factor."
+        )
+    factor_value = float(factor_value)
+
+    with np.errstate(over="ignore", invalid="ignore"):
+        weights = w.value / factor_value
     if not np.isfinite(weights).all():
         raise ConvexOptimizationError("Allocation produced non-finite weights.")
-    problem_values = {
-        name: expression.value / factor.value  # ty: ignore[unsupported-operator]
-        if name != "factor"
-        else expression.value
-        for name, expression in expressions.items()
-    }
-    problem_values["objective"] = problem.value / scale_objective.value
 
-    if (
-        risk_measure in [RiskMeasure.VARIANCE, RiskMeasure.SEMI_VARIANCE]
-        and "risk" in problem_values
-    ):
-        problem_values["risk"] /= factor.value  # ty: ignore[unsupported-operator]
+    if ratio_bounds is not None:
+        # In ratio optimization with cardinality or threshold constraints, the big-M
+        # bound can far exceed the solved homogenization factor when another feasible
+        # portfolio's expected return is just above the risk-free rate. The solver's
+        # integrality tolerance can then allow a material weight in an asset it treats
+        # as unselected.
+        if not ratio_bounds.positions_are_valid(weights, _POSITION_WEIGHT_TOLERANCE):
+            raise ConvexOptimizationError(
+                f"Solver '{solver}' returned asset weights that violate the "
+                f"mixed-integer position constraints (homogenization factor "
+                f"{factor_value:g}, upper bound {factor_bound:g}). "
+                "Check the problem scaling or try another solver."
+            )
+        for boolean, product in ratio_bounds.boolean_products:
+            # A large bound can amplify the solver's integrality tolerance. If the
+            # recovered value differs from the Boolean decision, the asset weights may
+            # violate the user's custom constraints
+            recovered_boolean = np.asarray(product.value) / factor_value
+            # CVXPY exposes sparse variables through .value_sparse, but diagonal
+            # variables can return a sparse matrix through .value
+            boolean_value = (
+                boolean.value_sparse
+                if boolean.attributes["sparsity"]
+                else boolean.value
+            )
+            if sp.issparse(boolean_value):
+                boolean_value = boolean_value.toarray()  # ty: ignore[missing-union-attribute]
+            if not np.allclose(
+                recovered_boolean,
+                np.rint(boolean_value),
+                atol=_POSITION_WEIGHT_TOLERANCE,
+                rtol=0,
+            ):
+                raise ConvexOptimizationError(
+                    f"Solver '{solver}' returned inconsistent Boolean values in "
+                    "`add_constraints`. Check the problem scaling or try another solver."
+                )
+
+    problem_values = {}
+    with np.errstate(over="ignore", invalid="ignore"):
+        for name, expression in reporting_expressions.items():
+            value = np.asarray(expression.value, dtype=float).item()
+            if not np.isfinite(value):
+                raise ConvexOptimizationError(
+                    f"Optimization produced a non-finite '{name}' value."
+                )
+            problem_values[name] = value
+
+    if ratio_bounds is not None and ratio_bounds.boolean_products:
+        objective = problem_values["objective"]
+        if use_default_bound and ratio_bounds.objective_lower_bound > 0:
+            # The solver can underestimate volatility at small scales. We use the risk
+            # at the returned weights to check whether a better portfolio could require
+            # a larger homogenization factor.
+            objective = (
+                problem_values["risk"] * factor_value**ratio_bounds.risk_degree
+                + problem_values["regularization"] * factor_value
+            )
+        if use_default_bound and objective >= ratio_bounds.objective_lower_bound:
+            warnings.warn(
+                "Solution may be suboptimal. With Boolean variables in "
+                "`add_constraints`, the default upper bound of "
+                f"{factor_bound:,g} on the homogenization factor may have "
+                "excluded a better portfolio.",
+                stacklevel=2,
+            )
+        elif ratio_bounds.requires_non_negative_objective and objective < 0:
+            # With an inequality on excess return, increasing the factor can lower a
+            # negative objective without changing the asset weights. We can still return
+            # the weights, but the bound may affect optimality.
+            warnings.warn(
+                "Solution may be suboptimal. With a negative objective, increasing "
+                "the homogenization factor can improve the objective without "
+                "improving the portfolio's ratio.",
+                stacklevel=2,
+            )
 
     weights = np.array(weights, dtype=float)
     if not problem.status == cp.OPTIMAL:
@@ -2746,7 +3339,68 @@ def _solve(
             " scale. For more details, set `solver_params=dict(verbose=True)`",
             stacklevel=2,
         )
-    return weights, problem_values  # ty: ignore[invalid-return-type]
+    if (
+        factor_bound is not None
+        and factor_bound >= _BOUND_TO_FACTOR_WARNING_RATIO * factor_value
+    ):
+        warnings.warn(
+            "Solution may be inaccurate. "
+            f"The solver scaled the portfolio weights by {factor_value:g}. "
+            f"The upper bound on this homogenization factor was {factor_bound:g}, at "
+            f"least {_BOUND_TO_FACTOR_WARNING_RATIO:,} times as large. "
+            "Try tighter solver tolerances or another mixed-integer solver.",
+            stacklevel=2,
+        )
+    return weights, problem_values
+
+
+def _scaled(expression: cp.Expression, scale: cp.Constant) -> cp.Expression:
+    """Scale a CVXPY expression.
+
+    Parameters
+    ----------
+    expression : cvxpy Expression
+        Expression used in the objective or a constraint.
+
+    scale : cvxpy Constant
+        Positive scaling factor for the objective or constraints.
+
+    Returns
+    -------
+    scaled_expression : cvxpy Expression
+        The original expression if the scale is one, otherwise `expression * scale`.
+    """
+    return expression if scale.value == 1 else expression * scale
+
+
+def _covariance_uncertainty_residual(
+    uncertainty_set: CompactCovarianceUncertaintySet, w: cp.Expression
+) -> cp.Expression:
+    """Return the residual used in the covariance uncertainty penalty.
+
+    Parameters
+    ----------
+    uncertainty_set : CompactCovarianceUncertaintySet
+        Scaling for each asset and the factor basis used by the penalty.
+
+    w : cvxpy Expression of shape (n_assets,)
+        Scaled asset weights, relative to the target if one is set.
+
+    Returns
+    -------
+    residual : cvxpy Expression of shape (n_assets,)
+        Weighted holdings minus a linear combination of the factor basis vectors.
+        The solver chooses the coefficients. With an empty basis, the residual equals
+        the weighted holdings.
+    """
+    residual = cp.multiply(uncertainty_set.metric_sqrt, w)
+    rank = uncertainty_set.basis.shape[1]
+    if rank > 0:
+        # The solver can choose the nearest point in the factor span when it minimizes
+        # or bounds the residual norm.
+        projection_coefficients = cp.Variable(rank)
+        residual -= uncertainty_set.basis @ projection_coefficients
+    return residual
 
 
 def _cvx_worst_loss(
@@ -2853,3 +3507,197 @@ def _cvx_entropic_risk(
         ),
     ]
     return risk, constraints
+
+
+def _measure_reported_risk(
+    scenario_returns: cp.Expression,
+    measure_func: Callable[..., float],
+    *,
+    drawdowns: bool = False,
+    **kwargs: Any,
+) -> cp.Expression:
+    """Callback expression evaluating a risk measure after solving.
+
+    Parameters
+    ----------
+    scenario_returns : cvxpy Expression of shape (n_observations,)
+        Portfolio scenario returns in reporting units.
+
+    measure_func : Callable
+        Numerical risk measure from `skfolio.measures`.
+
+    drawdowns : bool, default=False
+        If True, convert `scenario_returns` to uncompounded drawdowns before
+        evaluating `measure_func`.
+
+    **kwargs : Any
+        Additional keyword arguments forwarded to `measure_func`.
+
+    Returns
+    -------
+    risk : cvxpy Expression
+        Callback expression returning the scalar risk value.
+    """
+
+    def evaluate() -> float:
+        """Evaluate `measure_func` on the solved scenario returns."""
+        non_finite_message = "Optimization produced a non-finite 'risk' value."
+        try:
+            with np.errstate(over="raise", invalid="raise"):
+                returns = scenario_returns.value
+                if drawdowns:
+                    returns = mt.get_drawdowns(returns)
+                # Measures skip NaNs, which would hide a failed calculation.
+                if not np.isfinite(returns).all():
+                    raise FloatingPointError
+                result = float(measure_func(returns, **kwargs))
+        except FloatingPointError as error:
+            raise ConvexOptimizationError(non_finite_message) from error
+        except Exception as error:
+            raise ConvexOptimizationError(
+                f"Failed to compute reported 'risk': {error}"
+            ) from error
+        if not np.isfinite(result):
+            raise ConvexOptimizationError(non_finite_message)
+        return result
+
+    return cp.CallbackParam(evaluate)
+
+
+def _gmd_reported_risk(returns: FloatArray, w: cp.Expression) -> cp.Expression:
+    """Build an empirical GMD expression for evaluation after solving.
+
+    The expression computes GMD directly from portfolio returns when its value
+    is read after solving.
+
+    Parameters
+    ----------
+    returns : ndarray of shape (n_observations, n_assets)
+        Asset returns with at least two observations.
+
+    w : cvxpy Expression of shape (n_assets,)
+        Portfolio weights after division by the homogenization factor. Subtract
+        target weights to report the GMD relative to a target portfolio.
+
+    Returns
+    -------
+    risk : cvxpy Expression
+        Scalar empirical GMD expression for reporting after solving.
+    """
+    centered_returns = returns - returns.mean(axis=0)
+    return cp.dotsort(centered_returns @ w, owa_gmd_weights(len(returns)))
+
+
+def _odd_even_merge_sort_comparators(n: int) -> list[tuple[int, int]]:
+    """Generate the compare-and-swap operations for a Batcher sorting network.
+
+    Parameters
+    ----------
+    n : int
+        Number of input values to sort. Counts that are not powers of two are
+        supported by omitting comparisons involving positions beyond the input.
+
+    Returns
+    -------
+    comparators : list[tuple[int, int]]
+        Pairs of zero-based positions in execution order. For each pair `(i, j)`,
+        place the smaller value at position `i` and the larger value at position
+        `j`. Applying all pairs sorts the input in ascending order.
+    """
+    comparators = []
+    p = 1
+    while p < n:
+        k = p
+        while k >= 1:
+            for j in range(k % p, n - k, 2 * k):
+                for i in range(min(k, n - j - k)):
+                    if (i + j) // (2 * p) == (i + j + k) // (2 * p):
+                        comparators.append((i + j, i + j + k))
+            k //= 2
+        p *= 2
+    return comparators
+
+
+@functools.lru_cache(maxsize=8)
+def _gmd_sorting_network(
+    n_observations: int,
+) -> tuple[sp.csr_matrix, sp.csr_matrix, FloatArray]:
+    r"""Build cached sparse matrices for the GMD sorting network.
+
+    For fixed input observations, minimizing the network's linear risk expression
+    under these constraints gives their empirical GMD.
+
+    Parameters
+    ----------
+    n_observations : int
+        Number of input observations. Must be at least two.
+
+    Returns
+    -------
+    equality : scipy.sparse.csr_matrix of shape (n_comparators, n_variables)
+        Coefficients of the comparator equalities `equality @ z == 0`.
+
+    inequality : scipy.sparse.csr_matrix of shape (2 * n_comparators, n_variables)
+        Coefficients of the comparator inequalities `inequality @ z <= 0`.
+
+    risk_coefficients : ndarray of shape (n_variables,)
+        Ordered weighted average coefficients on the final network outputs. The
+        risk expression is `risk_coefficients @ z`.
+
+    Raises
+    ------
+    ValueError
+        If `n_observations` is less than two.
+
+    Notes
+    -----
+    The variable vector `z` starts with `n_observations` inputs, followed by two
+    output variables for each comparator. Thus, `n_variables` equals
+    `n_observations + 2 * n_comparators`. The caller binds the inputs to portfolio
+    returns. The returned matrices and coefficients are cached and read-only.
+
+    Each comparator with inputs `u` and `v` has outputs `lo` and `hi` constrained
+    by `lo + hi = u + v`, `hi >= u` and `hi >= v`. These constraints relax sorting,
+    so feasible auxiliary values may be unsorted. Minimizing the weighted final
+    outputs yields the exact GMD.
+
+    The formulation uses :math:`O(T \log^2 T)` variables and constraints for
+    :math:`T` observations. It is the linear programming dual of Goemans' (2015)
+    permutahedron formulation:
+    https://doi.org/10.1007/s10107-014-0757-1
+    """
+    if n_observations < 2:
+        raise ValueError("GMD requires at least two observations")
+
+    comparators = _odd_even_merge_sort_comparators(n_observations)
+    n_comparators = len(comparators)
+    n_variables = n_observations + 2 * n_comparators
+    source = np.arange(n_observations)
+    lo = n_observations + 2 * np.arange(n_comparators)
+    hi = lo + 1
+    u = np.empty(n_comparators, dtype=int)
+    v = np.empty(n_comparators, dtype=int)
+    for k, (i, j) in enumerate(comparators):
+        u[k], v[k] = source[i], source[j]
+        source[i], source[j] = lo[k], hi[k]
+
+    rows = np.repeat(np.arange(n_comparators), 4)
+    cols = np.column_stack([lo, hi, u, v]).ravel()
+    vals = np.tile([1.0, 1.0, -1.0, -1.0], n_comparators)
+    equality = sp.csr_matrix((vals, (rows, cols)), shape=(n_comparators, n_variables))
+
+    rows = np.repeat(np.arange(2 * n_comparators), 2)
+    cols = np.column_stack([u, hi, v, hi]).ravel()
+    vals = np.tile([1.0, -1.0], 2 * n_comparators)
+    inequality = sp.csr_matrix(
+        (vals, (rows, cols)), shape=(2 * n_comparators, n_variables)
+    )
+
+    risk_coefficients = np.zeros(n_variables)
+    risk_coefficients[source] = owa_gmd_weights(n_observations)
+    # Cached arrays are shared by independent fits. Keep them immutable.
+    for matrix in (equality, inequality):
+        for values in (matrix.data, matrix.indices, matrix.indptr):
+            values.flags.writeable = False
+    risk_coefficients.flags.writeable = False
+    return equality, inequality, risk_coefficients

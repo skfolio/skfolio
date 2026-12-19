@@ -172,7 +172,7 @@ class ImpliedCovariance(BaseCovariance):
         Sara Vikberg & Julia Björkman (2020).
     """
 
-    prior_covariance_estimator_: BaseCovariance
+    prior_covariance_estimator_: skt.Estimator[BaseCovariance]
     pred_realised_vols_: FloatArray
     linear_regressors_: list
     coefs_: FloatArray
@@ -181,7 +181,7 @@ class ImpliedCovariance(BaseCovariance):
 
     def __init__(
         self,
-        prior_covariance_estimator: BaseCovariance | None = None,
+        prior_covariance_estimator: skt.Estimator[BaseCovariance] | None = None,
         annualization_factor: float | None = None,
         window_size: int = 20,
         linear_regressor: skb.BaseEstimator | None = None,
@@ -332,8 +332,14 @@ class ImpliedCovariance(BaseCovariance):
 
         X = skv.validate_data(self, X)
         _, n_assets = X.shape
-        implied_vol = check_implied_vol(implied_vol=implied_vol, X=X)
-        implied_vol /= np.sqrt(self.annualization_factor)
+        # Annualization must not modify the input array.
+        implied_vol = check_implied_vol(
+            implied_vol=implied_vol,
+            X=X,
+            copy=self.annualization_factor != 1,
+        )
+        if self.annualization_factor != 1:
+            implied_vol /= np.sqrt(self.annualization_factor)
 
         if self.volatility_risk_premium_adj is not None:
             if np.isscalar(self.volatility_risk_premium_adj):
@@ -370,6 +376,7 @@ class ImpliedCovariance(BaseCovariance):
                 self.linear_regressor,
                 default=skl.LinearRegression(fit_intercept=True),
                 check_type=skb.BaseEstimator,
+                allow_frozen=False,
             )
             # OLS of ln(RV(t) = a + b1 ln(IV(t-1)) + b2 ln(RV(t-1)) + epsilon
             self._predict_realised_vols(
@@ -472,7 +479,12 @@ def _compute_implied_vol(implied_vol: FloatArray, window_size: int) -> FloatArra
     ]
 
 
-def check_implied_vol(implied_vol: ArrayLike, X: FloatArray) -> FloatArray:
+def check_implied_vol(
+    implied_vol: ArrayLike,
+    X: FloatArray,
+    *,
+    copy: bool = False,
+) -> FloatArray:
     """Validate implied volatilities.
 
     Parameters
@@ -482,6 +494,10 @@ def check_implied_vol(implied_vol: ArrayLike, X: FloatArray) -> FloatArray:
 
     X : ndarray of shape (n_observations, n_assets)
         Validated price returns of the assets.
+
+    copy : bool, default=False
+        If True, return an array that does not share memory with the input.
+        If False, a copy may still be needed for dtype or layout conversion.
 
     Returns
     -------
@@ -499,7 +515,7 @@ def check_implied_vol(implied_vol: ArrayLike, X: FloatArray) -> FloatArray:
             ensure_2d=False,
             dtype=[np.float64, np.float32],
             order="C",
-            copy=False,
+            copy=copy,
             input_name="implied_vol",
         )
         if implied_vol.ndim != 2:
@@ -513,5 +529,5 @@ def check_implied_vol(implied_vol: ArrayLike, X: FloatArray) -> FloatArray:
                 f"expected {(n_observations, n_assets)}"
             )
 
-    skv.check_non_negative((n_observations, n_assets), "`implied_vol`")
+    skv.check_non_negative(implied_vol, "`implied_vol`")
     return implied_vol

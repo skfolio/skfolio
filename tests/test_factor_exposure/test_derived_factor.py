@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from sklearn.frozen import FrozenEstimator
 
 from skfolio.descriptor import Passthrough
 from skfolio.factor_exposure import (
@@ -11,6 +12,7 @@ from skfolio.factor_exposure import (
     FixedWeightedFactor,
     GlobalFactor,
 )
+from skfolio.preprocessing import CSWinsorizer
 from skfolio.prior import CharacteristicsFactorModel
 
 # --- Fixtures ---
@@ -27,6 +29,19 @@ def size_exposure(simple_panel):
 
 
 # --- DerivedFactor Unit Tests ---
+
+
+@pytest.mark.parametrize("parameter", ["outlier_transformer", "scoring_transformer"])
+def test_frozen_exposure_transformers(simple_panel, size_exposure, parameter):
+    kwargs = {parameter: FrozenEstimator(CSWinsorizer().fit(size_exposure))}
+    size = FixedWeightedFactor(
+        descriptors=[("mc", Passthrough("market_cap"))], family="style", **kwargs
+    )
+    derived = DerivedFactor(source="size", func=np.square, family="style", **kwargs)
+    with pytest.raises(TypeError, match="frozen CSWinsorizer"):
+        size.fit_transform(simple_panel)
+    with pytest.raises(TypeError, match="frozen CSWinsorizer"):
+        derived.fit_transform(simple_panel, source_exposure=size_exposure)
 
 
 class TestDerivedFactor:
