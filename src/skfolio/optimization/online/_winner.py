@@ -869,6 +869,8 @@ class FollowTheWinner(BaseOnlineOptimization):
         effective_relatives : np.ndarray
             Effective price relatives used for loss computation.
         """
+        if self._previous_target_ is None:
+            raise RuntimeError("The pre-observation target is missing")
         if self.objective is None or self.objective == PerfMeasure.LOG_WEALTH:
             self.loss_ = self._objective_fn.loss(
                 self._previous_target_, effective_relatives - 1.0

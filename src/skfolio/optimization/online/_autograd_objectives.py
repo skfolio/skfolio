@@ -18,23 +18,27 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
 from importlib import import_module
-from typing import Any, NoReturn, cast
+from typing import TYPE_CHECKING, Any, NoReturn, TypedDict, cast
 
 import numpy as np
 
-try:
-    # Autograd builds its NumPy namespace dynamically and is an optional backend.
-    anp = import_module("autograd.numpy")
-    grad = import_module("autograd").grad
-except ImportError:
-    # Analytical objectives must work without a runtime autograd dependency.
-    anp = np
+if TYPE_CHECKING:
+    # Autograd wraps this NumPy API dynamically, without defining typed exports.
+    import numpy as anp
+    from autograd import grad
+else:
+    try:
+        anp = import_module("autograd.numpy")
+        grad = import_module("autograd").grad
+    except ImportError:
+        # Analytical objectives must work without a runtime autograd dependency.
+        anp = np
 
-    def grad(*args: Any, **kwargs: Any) -> NoReturn:
-        raise ImportError(
-            "autograd is required only for use_autograd=True; "
-            "use analytical gradients or install autograd for verification."
-        )
+        def grad(*args: Any, **kwargs: Any) -> NoReturn:
+            raise ImportError(
+                "autograd is required only for use_autograd=True; "
+                "use analytical gradients or install autograd for verification."
+            )
 
 
 from skfolio.measures import (
@@ -390,8 +394,8 @@ def _analytical_mean_absolute_deviation_gradient(
 ) -> np.ndarray:
     """Analytical gradient of Mean Absolute Deviation.
 
-    MAD gradient: ∇_w MAD = (1/T) Σ_t sign(r_t^T w - μ) r_t
-    where μ = mean(r^T w)
+    The target is the portfolio mean by default, including its derivative,
+    or a fixed minimum acceptable return when supplied.
 
     Parameters
     ----------
@@ -401,30 +405,22 @@ def _analytical_mean_absolute_deviation_gradient(
         Historical net returns. For single observations, automatically reshaped
         from (n_assets,) to (1, n_assets) by MeasureObjective.grad().
     **kwargs
-        Unused, included for signature consistency.
+        Additional parameters (min_acceptable_return).
 
     Returns
     -------
     ndarray of shape (n_assets,)
         Gradient vector.
     """
-    T = net_returns.shape[0]
-    if T == 1:
-        # Single observation: use proxy |w^T r - mar|, gradient = sign(w^T r - mar) * r
-        min_acceptable_return = kwargs.get("min_acceptable_return", 0.0)
-        portfolio_return = net_returns[0] @ weights
-        sign = np.sign(portfolio_return - min_acceptable_return)
-        return sign * net_returns[0]
-
     portfolio_returns = net_returns @ weights
-    mean_return = np.mean(portfolio_returns)
-    deviations = portfolio_returns - mean_return
-    signs = np.sign(deviations)
-    # Chain rule: d/dw |p_t - μ| = sign(p_t - μ) * (r_t - mean(r))
-    mean_asset = np.mean(net_returns, axis=0)
-    centered = net_returns - mean_asset
-    grad = (centered.T @ signs) / T
-    return grad
+    target = kwargs.get("min_acceptable_return", None)
+    if target is None:
+        target = np.mean(portfolio_returns)
+        differences = net_returns - np.mean(net_returns, axis=0)
+    else:
+        differences = net_returns
+    signs = np.sign(portfolio_returns - target)
+    return differences.T @ signs / len(net_returns)
 
 
 def _analytical_first_lower_partial_moment_gradient(
@@ -744,7 +740,7 @@ def _analytical_cdar_gradient(
 
     m = (1.0 - beta) * T
     if m <= 0:
-        return np.zeros_like(w)
+        return dD_sorted[0]
 
     k = int(np.floor(m))
     rem = m - k
@@ -833,7 +829,7 @@ def _analytical_cvar_gradient(
     T = net_returns.shape[0]
     k = (1 - beta) * T
     if k <= 0:
-        return np.zeros(net_returns.shape[1])
+        k = 1.0
 
     ik = max(0, int(np.ceil(k) - 1))
 
@@ -856,8 +852,17 @@ def _analytical_cvar_gradient(
     return grad
 
 
+class _MeasureProperties(TypedDict):
+    """Shared measure function, objective sign and optimization notes."""
+
+    measure_func: Callable[..., Any]
+    convexity: str
+    sign: int
+    notes: str
+
+
 # Measure properties including convexity info and measure functions from skfolio.measures
-MEASURE_PROPERTIES = {
+MEASURE_PROPERTIES: dict[BaseMeasure, _MeasureProperties] = {
     # Special measure for log-wealth (default objective)
     PerfMeasure.LOG_WEALTH: {
         "measure_func": log_wealth,
@@ -1075,19 +1080,10 @@ def _autograd_mean_absolute_deviation(returns: np.ndarray, **kwargs: Any) -> np.
     Reference
     - skfolio.measures.mean_absolute_deviation
     """
-    T = returns.shape[0]
-    if returns.ndim == 1:
-        if T == 1:
-            mar = kwargs.get("min_acceptable_return", 0.0)
-            return anp.abs(returns[0] - mar)
-        m = anp.mean(returns)
-        return anp.mean(anp.abs(returns - m))
-    else:
-        if T == 1:
-            mar = kwargs.get("min_acceptable_return", anp.zeros(returns.shape[1]))
-            return anp.abs(returns[0] - mar)
-        m = anp.mean(returns, axis=0)
-        return anp.mean(anp.abs(returns - m), axis=0)
+    mar = kwargs.get("min_acceptable_return", None)
+    if mar is None:
+        mar = anp.mean(returns, axis=0)
+    return anp.mean(anp.abs(returns - mar), axis=0)
 
 
 def _autograd_first_lower_partial_moment(
@@ -1385,9 +1381,12 @@ class MeasureObjective(BaseObjective):
         Whether to use autograd for gradient computation. If False, uses analytical
         gradients when available (faster but limited to certain measures).
     risk_free_rate : float, default=0.0
-        Risk-free rate (used for some measures).
-    min_acceptable_return : float, default=0.0
-        Minimum acceptable return threshold (used for semi-variance, FLPM, etc.).
+        Retained for compatibility. The supported absolute-return measures do not
+        use a risk-free rate; this parameter does not shift portfolio returns.
+    min_acceptable_return : float, optional
+        Target for semi-variance, semi-deviation, mean absolute deviation and the
+        first lower partial moment. None uses the portfolio mean, consistently
+        with the shared measures. An explicit zero uses a zero-return target.
     cvar_beta : float, default=0.95
         Confidence level for CVaR.
     evar_beta : float, default=0.95
@@ -1396,12 +1395,17 @@ class MeasureObjective(BaseObjective):
         Confidence level for CDaR.
     edar_beta : float, default=0.95
         Confidence level for EDaR.
+
+    Notes
+    -----
+    Keyword arguments to ``loss`` and ``grad`` override constructor settings for
+    that call. Tail-measure kernels use the common keyword ``beta``.
     """
 
     measure: BaseMeasure | None = None
     use_autograd: bool = False
     risk_free_rate: float = 0.0
-    min_acceptable_return: float = 0.0
+    min_acceptable_return: float | None = None
     cvar_beta: float = 0.95
     evar_beta: float = 0.95
     cdar_beta: float = 0.95
@@ -1447,6 +1451,27 @@ class MeasureObjective(BaseObjective):
         if net_returns.ndim == 1:
             return net_returns.reshape(1, -1)
         return net_returns
+
+    def _measure_kwargs(self, overrides: dict[str, Any]) -> dict[str, Any]:
+        """Resolve constructor settings and per-call overrides for the active measure."""
+        options: dict[str, Any] = {}
+        if self.measure in {
+            RiskMeasure.SEMI_VARIANCE,
+            RiskMeasure.SEMI_DEVIATION,
+            RiskMeasure.MEAN_ABSOLUTE_DEVIATION,
+            RiskMeasure.FIRST_LOWER_PARTIAL_MOMENT,
+        }:
+            options["min_acceptable_return"] = self.min_acceptable_return
+        match self.measure:
+            case RiskMeasure.CVAR:
+                options["beta"] = self.cvar_beta
+            case RiskMeasure.EVAR:
+                options["beta"] = self.evar_beta
+            case RiskMeasure.CDAR:
+                options["beta"] = self.cdar_beta
+            case RiskMeasure.EDAR:
+                options["beta"] = self.edar_beta
+        return options | overrides
 
     def _loss_fn(
         self, weights: np.ndarray, net_returns: np.ndarray, **kwargs: Any
@@ -1556,7 +1581,9 @@ class MeasureObjective(BaseObjective):
         """
         if self.measure == PerfMeasure.LOG_WEALTH:
             _log_wealth_gross_returns(weights, net_returns)
-        return float(self._loss_fn(weights, net_returns, **kwargs))
+        return float(
+            self._loss_fn(weights, net_returns, **self._measure_kwargs(kwargs))
+        )
 
     def grad(
         self, weights: np.ndarray, net_returns: np.ndarray, **kwargs: Any
@@ -1587,7 +1614,7 @@ class MeasureObjective(BaseObjective):
         if not self.use_autograd and self.measure != PerfMeasure.LOG_WEALTH:
             net_returns_input = self._ensure_2d(net_returns)
 
-        return self._grad_fn(weights, net_returns_input, **kwargs)
+        return self._grad_fn(weights, net_returns_input, **self._measure_kwargs(kwargs))
 
 
 @dataclass

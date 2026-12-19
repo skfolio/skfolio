@@ -4,14 +4,20 @@ import numpy as np
 import pytest
 from numpy.testing import assert_allclose
 from tests.test_optimization.test_online.objective_utils import (
+    AUTOGRAD_MEASURE_MAPPING,
     finite_difference_gradient,
+    ref_cdar_from_returns,
+    ref_edar_from_returns,
 )
 
 from skfolio.measures import (
     PerfMeasure,
     RiskMeasure,
     cvar,
+    evar,
     first_lower_partial_moment,
+    mean_absolute_deviation,
+    semi_deviation,
     semi_variance,
 )
 from skfolio.optimization.online._autograd_objectives import (
@@ -125,11 +131,46 @@ def test_log_wealth_preserves_strictly_positive_small_gross_return(use_autograd)
             id="cvar-confidence",
         ),
         pytest.param(
+            RiskMeasure.EVAR,
+            evar,
+            {"evar_beta": 0.5},
+            {"beta": 0.5},
+            id="evar-confidence",
+        ),
+        pytest.param(
+            RiskMeasure.CDAR,
+            ref_cdar_from_returns,
+            {"cdar_beta": 0.5},
+            {"beta": 0.5},
+            id="cdar-confidence",
+        ),
+        pytest.param(
+            RiskMeasure.EDAR,
+            ref_edar_from_returns,
+            {"edar_beta": 0.5},
+            {"beta": 0.5},
+            id="edar-confidence",
+        ),
+        pytest.param(
             RiskMeasure.SEMI_VARIANCE,
             semi_variance,
             {"min_acceptable_return": 0.1},
             {"min_acceptable_return": 0.1},
             id="semi-variance-threshold",
+        ),
+        pytest.param(
+            RiskMeasure.SEMI_DEVIATION,
+            semi_deviation,
+            {"min_acceptable_return": 0.1},
+            {"min_acceptable_return": 0.1},
+            id="semi-deviation-threshold",
+        ),
+        pytest.param(
+            RiskMeasure.MEAN_ABSOLUTE_DEVIATION,
+            mean_absolute_deviation,
+            {"min_acceptable_return": 0.1},
+            {"min_acceptable_return": 0.1},
+            id="mean-absolute-deviation-threshold",
         ),
         pytest.param(
             RiskMeasure.FIRST_LOWER_PARTIAL_MOMENT,
@@ -140,20 +181,30 @@ def test_log_wealth_preserves_strictly_positive_small_gross_return(use_autograd)
         ),
     ],
 )
-@pytest.mark.parametrize("configure_at", ["constructor", "method-control"])
+@pytest.mark.parametrize("configure_at", ["constructor", "method-control", "override"])
 @pytest.mark.parametrize("quantity", ["loss", "gradient"])
+@pytest.mark.parametrize("use_autograd", [False, True])
 def test_objective_configuration_matches_shared_measure(
-    measure, reference, constructor_options, measure_options, configure_at, quantity
+    measure,
+    reference,
+    constructor_options,
+    measure_options,
+    configure_at,
+    quantity,
+    use_autograd,
 ):
     returns = np.array([[-0.1, -0.2], [-0.2, 0.1], [0.3, 0.01], [0.4, 0.02]])
     weights = np.array([0.5, 0.5])
+    if configure_at == "override":
+        initial_options = dict.fromkeys(constructor_options, 0.0)
+    elif configure_at == "constructor":
+        initial_options = constructor_options
+    else:
+        initial_options = {}
     objective = MeasureObjective(
-        measure=measure,
-        use_autograd=False,
-        **(constructor_options if configure_at == "constructor" else {}),
+        measure=measure, use_autograd=use_autograd, **initial_options
     )
-    # Call-time parameters are a passing control for the same measure kernels.
-    call_options = measure_options if configure_at == "method-control" else {}
+    call_options = measure_options if configure_at != "constructor" else {}
 
     def reference_loss(w):
         return reference(returns @ w, **measure_options)
@@ -166,3 +217,81 @@ def test_objective_configuration_matches_shared_measure(
         expected = finite_difference_gradient(reference_loss, weights)
 
     np.testing.assert_allclose(actual, expected, atol=1e-9, rtol=0)
+    for name, value in initial_options.items():
+        assert getattr(objective, name) == value
+
+
+@pytest.mark.parametrize(
+    "measure", [RiskMeasure.CVAR, RiskMeasure.EVAR, RiskMeasure.CDAR, RiskMeasure.EDAR]
+)
+@pytest.mark.parametrize("beta", [0.0, 1.0])
+@pytest.mark.parametrize("use_autograd", [False, True])
+def test_constructor_tail_confidence_endpoints_match_shared_measure(
+    measure, beta, use_autograd
+):
+    returns = np.array([[-0.1, -0.2], [-0.2, 0.1], [0.3, 0.01], [0.4, 0.02]])
+    weights = np.array([0.5, 0.5])
+    objective = MeasureObjective(
+        measure=measure,
+        use_autograd=use_autograd,
+        **{f"{measure.value}_beta": beta},
+    )
+    _, reference = AUTOGRAD_MEASURE_MAPPING[measure]
+
+    def reference_loss(w):
+        return reference(returns @ w, beta=beta)
+
+    assert_allclose(
+        objective.loss(weights, returns), reference_loss(weights), atol=1e-9
+    )
+    assert_allclose(
+        objective.grad(weights, returns),
+        finite_difference_gradient(reference_loss, weights),
+        atol=1e-9,
+    )
+
+
+@pytest.mark.parametrize(
+    "measure",
+    [
+        RiskMeasure.SEMI_VARIANCE,
+        RiskMeasure.SEMI_DEVIATION,
+        RiskMeasure.MEAN_ABSOLUTE_DEVIATION,
+        RiskMeasure.FIRST_LOWER_PARTIAL_MOMENT,
+    ],
+)
+@pytest.mark.parametrize("threshold", [None, 0.0])
+@pytest.mark.parametrize("use_autograd", [False, True])
+def test_zero_and_mean_targets_match_shared_measure(measure, threshold, use_autograd):
+    returns = np.array([[-0.1, -0.2], [-0.2, 0.1], [0.3, 0.01], [0.4, 0.02]])
+    weights = np.array([0.5, 0.5])
+    objective = MeasureObjective(
+        measure=measure,
+        use_autograd=use_autograd,
+        min_acceptable_return=threshold,
+    )
+    _, reference = AUTOGRAD_MEASURE_MAPPING[measure]
+
+    def reference_loss(w):
+        return reference(returns @ w, min_acceptable_return=threshold)
+
+    assert_allclose(
+        objective.loss(weights, returns), reference_loss(weights), atol=1e-9
+    )
+    assert_allclose(
+        objective.grad(weights, returns),
+        finite_difference_gradient(reference_loss, weights),
+        atol=1e-9,
+    )
+
+
+@pytest.mark.parametrize("measure", [PerfMeasure.MEAN, RiskMeasure.SEMI_VARIANCE])
+def test_risk_free_rate_does_not_change_absolute_return_measures(measure):
+    returns = np.array([[-0.1, -0.2], [-0.2, 0.1], [0.3, 0.01], [0.4, 0.02]])
+    weights = np.array([0.5, 0.5])
+    objective = MeasureObjective(measure=measure, risk_free_rate=0.1)
+    _, reference = AUTOGRAD_MEASURE_MAPPING[measure]
+    sign = -1 if measure == PerfMeasure.MEAN else 1
+    assert_allclose(
+        objective.loss(weights, returns), sign * reference(returns @ weights)
+    )
