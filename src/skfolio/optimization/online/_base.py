@@ -18,7 +18,7 @@ import numpy as np
 import numpy.typing as npt
 import sklearn.utils.metadata_routing as skm
 from sklearn.base import check_is_fitted, clone
-from sklearn.utils.validation import _check_sample_weight, validate_data
+from sklearn.utils.validation import _check_sample_weight, check_array, validate_data
 
 import skfolio.typing as skt
 from skfolio.optimization._base import BaseOptimization, _has_transaction_cost
@@ -34,7 +34,7 @@ from skfolio.optimization.online._projection import (
     ProjectionConfig,
 )
 from skfolio.portfolio import MultiPeriodPortfolio, Portfolio
-from skfolio.prior import BasePrior
+from skfolio.prior import BasePrior, ReturnDistribution
 from skfolio.utils._array_buffer import _ArrayBuffer
 from skfolio.utils.tools import (
     _call_estimator,
@@ -851,11 +851,24 @@ class BaseOnlineOptimization(BaseOptimization, OnlineParameterConstraintsMixin):
         if strategy is not None and hasattr(strategy, "_mu"):
             strategy._mu = self.weights_.copy()
 
-    def predict(self, X: npt.ArrayLike) -> Portfolio:
+    def predict(self, X: npt.ArrayLike | ReturnDistribution) -> Portfolio:
         """Evaluate a target using skfolio's common accounting implementation."""
         if getattr(self, "_needs_reset", False):
             raise RuntimeError(
                 "A previous update failed; call fit to reset before reuse"
+            )
+        check_is_fitted(self, "weights_")
+        # The final evaluation row may never reach partial_fit. Validate values
+        # here too, retaining the original input for names and portfolio metadata.
+        returns = check_array(
+            X.returns if isinstance(X, ReturnDistribution) else X,
+            dtype=float,
+            accept_sparse=False,
+        )
+        if np.any(returns <= -1):
+            raise ValueError(
+                "Online evaluation requires returns greater than -1; bankrupt assets "
+                "require an explicit universe reset with fit"
             )
         portfolio = super().predict(X)
         assert isinstance(portfolio, Portfolio)

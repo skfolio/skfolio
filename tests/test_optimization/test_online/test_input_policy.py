@@ -12,6 +12,7 @@ from skfolio.optimization.online import (
 )
 from skfolio.optimization.online._loser import FollowTheLoser
 from skfolio.optimization.online._winner import FollowTheWinner
+from skfolio.prior import ReturnDistribution
 
 
 @pytest.mark.parametrize("invalid", [np.nan, np.inf, -1, -1.2])
@@ -98,3 +99,58 @@ def test_evaluation_rejects_invalid_observations_at_every_position(
     returns[position, 0] = invalid_return
     with pytest.raises(ValueError):
         _evaluate(estimator_cls, evaluation_method, returns)
+
+
+@pytest.mark.parametrize("invalid_return", [np.nan, np.inf, -np.inf, -1.0, -1.01])
+def test_invalid_prediction_preserves_fitted_stream(
+    estimator_cls, returns, invalid_return
+):
+    model = estimator_cls(store_weights=True).fit(returns[:2])
+    weights = model.weights_.copy()
+    history = model.all_weights_.copy()
+    count = model.n_observations_
+
+    with pytest.raises(ValueError):
+        model.predict([[invalid_return, 0.03]])
+
+    assert_allclose(model.weights_, weights)
+    assert_allclose(model.all_weights_, history)
+    assert model.n_observations_ == count
+    assert not model._needs_reset
+    model.partial_fit(returns[2:3])
+    assert model.n_observations_ == count + 1
+
+
+def test_prediction_preserves_asset_names(estimator_cls, returns):
+    X = pd.DataFrame(returns, columns=["a", "b"])
+    model = estimator_cls().fit(X.iloc[:2])
+    portfolio = model.predict(X.iloc[2:])
+    np.testing.assert_array_equal(portfolio.X.columns, X.columns)
+
+    with pytest.raises(ValueError, match="feature names"):
+        model.predict(X.iloc[2:][["b", "a"]])
+    assert model.n_observations_ == 2
+    assert not model._needs_reset
+
+
+@pytest.mark.parametrize("invalid_return", [None, np.nan, -1.0])
+def test_prediction_validates_return_distributions(
+    estimator_cls, returns, invalid_return
+):
+    model = estimator_cls().fit(returns[:2])
+    evaluation_returns = returns[2:].copy()
+    if invalid_return is not None:
+        evaluation_returns[-1, 0] = invalid_return
+    distribution = ReturnDistribution(
+        mu=np.zeros(2),
+        covariance=np.eye(2),
+        returns=evaluation_returns,
+    )
+    if invalid_return is not None:
+        with pytest.raises(ValueError):
+            model.predict(distribution)
+    else:
+        assert_allclose(
+            model.predict(distribution).returns,
+            model.predict(evaluation_returns).returns,
+        )
