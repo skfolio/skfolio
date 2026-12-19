@@ -13,7 +13,6 @@ that also depends on the loss assumptions, feasible set and update rule.
 # SPDX-License-Identifier: BSD-3-Clause
 from __future__ import annotations
 
-import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -138,6 +137,16 @@ def _sample_covariance(net_returns: np.ndarray) -> np.ndarray:
     return (centered.T @ centered) / (T - 1) if T > 1 else (centered.T @ centered)
 
 
+def _log_wealth_gross_returns(
+    weights: np.ndarray, net_returns: np.ndarray
+) -> np.ndarray:
+    """Validate the portfolio domain before evaluating or differentiating log wealth."""
+    gross_returns = np.asarray(1.0 + net_returns @ weights)
+    if not np.all(np.isfinite(gross_returns)) or np.any(gross_returns <= 0):
+        raise ValueError("Portfolio gross returns must be finite and strictly positive")
+    return gross_returns
+
+
 def _analytical_log_wealth_gradient(
     weights: np.ndarray, net_returns: np.ndarray, **kwargs: Any
 ) -> np.ndarray:
@@ -158,15 +167,7 @@ def _analytical_log_wealth_gradient(
     ndarray of shape (n_assets,)
         Gradient vector.
     """
-    portfolio_net_return = np.dot(weights, net_returns)
-    gross_return = 1.0 + portfolio_net_return
-    if gross_return <= 0:
-        warnings.warn(
-            "Non-positive portfolio return, returning zero gradient.",
-            UserWarning,
-            stacklevel=2,
-        )
-        return np.zeros_like(weights)
+    gross_return = _log_wealth_gross_returns(weights, net_returns)
     return -net_returns / gross_return
 
 
@@ -1553,6 +1554,8 @@ class MeasureObjective(BaseObjective):
         float
             Loss value.
         """
+        if self.measure == PerfMeasure.LOG_WEALTH:
+            _log_wealth_gross_returns(weights, net_returns)
         return float(self._loss_fn(weights, net_returns, **kwargs))
 
     def grad(
@@ -1575,6 +1578,9 @@ class MeasureObjective(BaseObjective):
         ndarray of shape (n_assets,)
             Gradient vector.
         """
+        if self.use_autograd and self.measure == PerfMeasure.LOG_WEALTH:
+            _log_wealth_gross_returns(weights, net_returns)
+
         # For analytical gradients (except LOG_WEALTH): ensure 2D for consistency
         # For autograd: handles both 1D and 2D internally via _loss_fn
         net_returns_input = net_returns

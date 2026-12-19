@@ -869,9 +869,16 @@ class FollowTheWinner(BaseOnlineOptimization):
         effective_relatives : np.ndarray
             Effective price relatives used for loss computation.
         """
-        # Compute loss for inspection (optional, can be simplified)
-        final_return = 1.0 + np.dot(self._previous_target_, effective_relatives - 1.0)
-        self.loss_ = -np.log(np.maximum(final_return, CLIP_EPSILON))
+        if self.objective is None or self.objective == PerfMeasure.LOG_WEALTH:
+            self.loss_ = self._objective_fn.loss(
+                self._previous_target_, effective_relatives - 1.0
+            )
+        else:
+            # Retain the diagnostic loss convention for non-log-wealth strategies.
+            final_return = 1.0 + np.dot(
+                self._previous_target_, effective_relatives - 1.0
+            )
+            self.loss_ = -np.log(np.maximum(final_return, CLIP_EPSILON))
         self.cumulative_loss_ += self.loss_
         self._t += 1
 

@@ -178,3 +178,11 @@ def test_positive_wealth_under_leverage_is_still_supported(estimator):
     assert estimator.n_observations_ == 1
     assert estimator.loss_ == pytest.approx(-np.log(expected_gross), abs=1e-10)
     assert_allclose(estimator.weights_.sum(), 2.0, atol=1e-7)
+
+
+def test_fees_cannot_hide_portfolio_insolvency(estimator):
+    estimator.set_params(budget=1.0, initial_weights=[0.5, 0.5], management_fees=0.001)
+    with pytest.raises(ValueError, match=r"gross returns.*strictly positive"):
+        estimator.fit([[-0.9998, -0.9998]])
+    with pytest.raises(RuntimeError, match=r"fit.*reset"):
+        estimator.partial_fit([[0.01, 0.01]])

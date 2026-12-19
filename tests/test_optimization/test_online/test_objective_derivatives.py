@@ -8,6 +8,7 @@ from tests.test_optimization.test_online.objective_utils import (
 )
 
 from skfolio.measures import (
+    PerfMeasure,
     RiskMeasure,
     cvar,
     first_lower_partial_moment,
@@ -15,6 +16,7 @@ from skfolio.measures import (
 )
 from skfolio.optimization.online._autograd_objectives import (
     MeasureObjective,
+    _analytical_log_wealth_gradient,
     _drawdowns_and_derivatives,
     _wealth_and_dwealth,
     create_mean_reversion_objective,
@@ -88,6 +90,28 @@ def test_reversion_objective_matches_scalar_loss_and_derivative(kind, epsilon):
 def test_unknown_reversion_objective_rejected():
     with pytest.raises(ValueError, match="Unknown mean-reversion objective"):
         create_mean_reversion_objective("unknown", epsilon=1.0)
+
+
+@pytest.mark.parametrize("gross_return", [0.0, -0.2, np.inf, np.nan])
+@pytest.mark.parametrize("use_autograd", [False, True])
+def test_log_wealth_rejects_invalid_portfolio_domain(gross_return, use_autograd):
+    weights = np.array([1.0, 0.0])
+    returns = np.array([gross_return - 1.0, 0.0])
+    objective = MeasureObjective(PerfMeasure.LOG_WEALTH, use_autograd=use_autograd)
+    for function in (objective.loss, objective.grad, _analytical_log_wealth_gradient):
+        with pytest.raises(ValueError, match=r"gross returns.*strictly positive"):
+            function(weights, returns)
+
+
+@pytest.mark.parametrize("use_autograd", [False, True])
+def test_log_wealth_preserves_strictly_positive_small_gross_return(use_autograd):
+    weights = np.array([1.0, 0.0])
+    returns = np.array([-1.0 + 5e-14, 0.0])
+    objective = MeasureObjective(PerfMeasure.LOG_WEALTH, use_autograd=use_autograd)
+    gross_return = 1.0 + returns @ weights
+    assert 0 < gross_return < 1e-12
+    assert objective.loss(weights, returns) == pytest.approx(-np.log(gross_return))
+    assert_allclose(objective.grad(weights, returns), -returns / gross_return)
 
 
 @pytest.mark.parametrize(
