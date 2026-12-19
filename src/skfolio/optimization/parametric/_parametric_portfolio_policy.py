@@ -343,7 +343,8 @@ class ParametricPortfolioPolicy(BaseOptimization):
         X : DataFrame of shape (n_observations, n_assets)
             Returns of the assets in the investment universe. The columns define the
             assets and their order, and must all be present in `characteristics`. The
-            index must match `characteristics.observations`.
+            index must match `characteristics.observations`. Missing returns are NaN
+            and contribute zero for a held asset; infinite returns raise.
 
         y : Ignored
             Not used, present for API consistency by convention.
@@ -369,6 +370,10 @@ class ParametricPortfolioPolicy(BaseOptimization):
         returns = np.asarray(
             skv.validate_data(self, X, ensure_all_finite=False), dtype=float
         )
+        if np.isinf(returns).any():
+            raise ValueError(
+                "`X` contains infinite returns. Use NaN for missing returns."
+            )
         n_assets = returns.shape[1]
 
         characteristics = self._validate_characteristics(characteristics, X)

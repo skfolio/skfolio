@@ -413,6 +413,23 @@ class TestValidation:
         )
         np.testing.assert_almost_equal(model.weights_.sum(), 1.0)
 
+    @pytest.mark.parametrize("value", [np.inf, -np.inf])
+    def test_infinite_returns_raise(self, value):
+        panel, X = _signal_panel()
+        X.iloc[10, 3] = value
+        with pytest.raises(ValueError, match="infinite returns"):
+            ParametricPortfolioPolicy(characteristics_exposures=_signal_exposure()).fit(
+                X, characteristics=panel
+            )
+
+    def test_missing_returns_are_allowed(self):
+        panel, X = _signal_panel()
+        X.iloc[10, 3] = np.nan
+        model = ParametricPortfolioPolicy(
+            characteristics_exposures=_signal_exposure()
+        ).fit(X, characteristics=panel)
+        assert np.isfinite(model.coef_).all()
+
 
 class TestConstraintsAndCosts:
     def test_long_only_weights(self):
