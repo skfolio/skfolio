@@ -1807,6 +1807,149 @@ def test_vine_plot_marginal_distributions_raise_ndim(small_model):
         small_model.plot_marginal_distributions(X=np.zeros((2, 2, 3)))
 
 
+@pytest.mark.parametrize("reorder", [False, True])
+@pytest.mark.parametrize("string_scalars", ["python", "numpy", "mixed"])
+def test_vine_marginal_plot_rejects_mismatched_history(
+    small_model, small_returns, reorder, string_scalars
+):
+    history = pd.DataFrame(small_returns, columns=["A", "B", "C"])
+    small_model.fit(history)
+    mismatched = (
+        history[["B", "A", "C"]] if reorder else history.rename(columns={"A": "D"})
+    )
+    if string_scalars == "numpy":
+        mismatched.columns = pd.Index(
+            [np.str_(name) for name in mismatched.columns], dtype=object
+        )
+    elif string_scalars == "mixed":
+        first, second, third = mismatched.columns
+        mismatched.columns = pd.Index([first, np.str_(second), third], dtype=object)
+    with pytest.raises(ValueError, match="feature names"):
+        small_model.plot_marginal_distributions(mismatched)
+
+
+@pytest.mark.parametrize(
+    "column_names",
+    [("A", "B", "C"), ("A", np.str_("B"), "C"), (0, 1, 2), ("A", 1, "C")],
+)
+def test_vine_marginal_plot_preserves_empirical_history(
+    small_model, small_returns, column_names
+):
+    small_model.fit(pd.DataFrame(small_returns, columns=["A", "B", "C"]))
+    history = pd.DataFrame(small_returns, columns=pd.Index(column_names, dtype=object))
+    expected = history.iloc[:, 2]
+    before = history.copy(deep=True)
+    figure = small_model.plot_marginal_distributions(history, subset=["C", 0])
+    assert [trace.name for trace in figure.data] == [
+        "C Generated",
+        "C Empirical",
+        "A Generated",
+        "A Empirical",
+    ]
+    support = np.asarray(figure.data[1].x)
+    np.testing.assert_allclose(support[[0, -1]], [expected.min(), expected.max()])
+    pd.testing.assert_frame_equal(history, before)
+
+
+@pytest.mark.parametrize("as_numpy", [False, True])
+@pytest.mark.parametrize("fitted_label", ["A", "A\0"])
+def test_vine_marginal_plot_distinguishes_trailing_nul(
+    small_model, small_returns, fitted_label, as_numpy
+):
+    columns = pd.Index([fitted_label, "B", "C"], dtype=object)
+    small_model.fit(pd.DataFrame(small_returns, columns=columns))
+    renamed_label = "A" if fitted_label.endswith("\0") else "A\0"
+    if as_numpy:
+        renamed_label = np.str_(renamed_label)
+    history = pd.DataFrame(
+        small_returns, columns=pd.Index([renamed_label, "B", "C"], dtype=object)
+    )
+    with pytest.raises(ValueError, match="feature names"):
+        small_model.plot_marginal_distributions(history, subset=[0])
+
+    matching_label = np.str_(fitted_label) if as_numpy else fitted_label
+    history.columns = pd.Index([matching_label, "B", "C"], dtype=object)
+    figure = small_model.plot_marginal_distributions(history, subset=[0])
+    empirical = figure.data[1]
+    assert empirical.name == f"{fitted_label} Empirical"
+    expected = small_returns[:, 0]
+    np.testing.assert_allclose(
+        np.asarray(empirical.x)[[0, -1]], [expected.min(), expected.max()]
+    )
+
+
+@pytest.mark.parametrize(
+    "export_error, exported_names, reject",
+    [
+        (NotImplementedError, (), False),
+        (RuntimeError, (), False),
+        (None, ("B", "A", "C"), True),
+        (None, (), False),
+        (None, ("A", "B"), False),
+        (None, ("A", "B", "C", "D"), False),
+        (None, "AXC", False),
+        (None, {"A", "B", "C"}, False),
+        (None, frozenset(("A", "B", "C")), False),
+        (None, dict.fromkeys(("B", "A", "C")).keys(), True),
+    ],
+)
+def test_vine_marginal_plot_with_optional_dataframe_metadata(
+    small_model, small_returns, export_error, exported_names, reject
+):
+    class History:
+        columns = ("A", "B", "C")
+
+        def __array__(self, dtype=None, copy=None):
+            values = small_returns[:, [1, 0, 2]] if reject else small_returns
+            return (
+                np.array(values, dtype=dtype)
+                if copy
+                else np.asarray(values, dtype=dtype)
+            )
+
+        def __dataframe__(self):
+            if export_error is not None:
+                raise export_error("Metadata is unavailable")
+            return self
+
+        def column_names(self):
+            return exported_names
+
+    fitted_names = ("A", "B", "C")
+    if isinstance(exported_names, (set, frozenset)):
+        names = tuple(exported_names)
+        # Make the former comparison fail independently of hash iteration order.
+        fitted_names = names[1:] + names[:1]
+    small_model.fit(pd.DataFrame(small_returns, columns=list(fitted_names)))
+    if reject:
+        with pytest.raises(ValueError, match="feature names"):
+            small_model.plot_marginal_distributions(History(), subset=[0])
+    else:
+        figure = small_model.plot_marginal_distributions(History(), subset=[0])
+        empirical = figure.data[1]
+        assert empirical.name == f"{fitted_names[0]} Empirical"
+        expected = small_returns[:, 0]
+        np.testing.assert_allclose(
+            np.asarray(empirical.x)[[0, -1]], [expected.min(), expected.max()]
+        )
+
+
+@pytest.mark.filterwarnings("error::DeprecationWarning")
+def test_vine_marginal_plot_uses_native_polars_column_names(small_model, small_returns):
+    pl = pytest.importorskip("polars")
+    small_model.fit(pd.DataFrame(small_returns, columns=["A", "B", "C"]))
+    history = pl.DataFrame(small_returns, schema=["A", "B", "C"])
+    with pytest.raises(ValueError, match="feature names"):
+        small_model.plot_marginal_distributions(history.select("B", "A", "C"))
+    figure = small_model.plot_marginal_distributions(history, subset=[0])
+    empirical = figure.data[1]
+    assert empirical.name == "A Empirical"
+    expected = small_returns[:, 0]
+    np.testing.assert_allclose(
+        np.asarray(empirical.x)[[0, -1]], [expected.min(), expected.max()]
+    )
+
+
 @pytest.mark.parametrize("named", [False, True])
 @pytest.mark.parametrize("with_history", [False, True])
 @pytest.mark.parametrize("selector", ["positions", "names", "mixed", "all"])

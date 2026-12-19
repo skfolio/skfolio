@@ -28,12 +28,14 @@
 from __future__ import annotations
 
 import contextlib
+import sys
 import warnings
 from collections import deque
 from collections.abc import Generator
 from typing import cast
 
 import numpy as np
+import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import sklearn.utils as sku
@@ -1031,7 +1033,9 @@ class VineCopula(BaseMultivariateDist):
         Parameters
         ----------
         X : array-like of shape (n_samples, n_assets), optional
-            Historical data where each column corresponds to an asset.
+            Historical data where each column corresponds to an asset. When the model
+            has fitted feature names and all column labels are strings, the labels must
+            match those names in order. Otherwise, the plot uses column positions.
 
         conditioning : dict[int | str, float | tuple[float, float] | array-like], optional
             A dictionary specifying conditioning information for one or more assets.
@@ -1091,11 +1095,36 @@ class VineCopula(BaseMultivariateDist):
             name="subset",
         )
         if X is not None:
-            X = np.asarray(X)
-            if X.ndim != 2:
+            history = np.asarray(X)
+            if history.ndim != 2:
                 raise ValueError("X should be an 2D array")
-            if X.shape[1] != n_assets:
+            if history.shape[1] != n_assets:
                 raise ValueError(f"X should have {n_assets} columns")
+            if hasattr(self, "feature_names_in_"):
+                feature_names = ()
+                polars_frame = getattr(sys.modules.get("polars"), "DataFrame", None)
+                # Optional metadata should not prevent plotting a valid array.
+                with contextlib.suppress(Exception):
+                    if isinstance(X, pd.DataFrame) or (
+                        polars_frame is not None and isinstance(X, polars_frame)
+                    ):
+                        feature_names = tuple(X.columns)
+                    else:
+                        interchange = getattr(X, "__dataframe__", None)
+                        if callable(interchange):
+                            column_names = interchange().column_names()
+                            if not isinstance(column_names, (str, set, frozenset)):
+                                feature_names = tuple(column_names)
+                if (
+                    len(feature_names) == n_assets
+                    and all(isinstance(name, str) for name in feature_names)
+                    # Keep the original strings, including any trailing NULs.
+                    and feature_names != tuple(self.feature_names_in_)
+                ):
+                    raise ValueError(
+                        "X feature names must match the fitted feature names in order."
+                    )
+            X = history
             if X.shape[0] > n_samples:
                 # We subsample for improved graph readability
                 rng = sku.check_random_state(self.random_state)
