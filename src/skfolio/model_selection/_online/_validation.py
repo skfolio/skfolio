@@ -605,6 +605,7 @@ def _online_walk_forward(
     purged_size: int = 0,
     reduce_test: bool = False,
     refit_last: bool = False,
+    requires_row_aligned_holdings: bool = False,
 ) -> Generator[slice, None, None]:
     """Walk-forward generator shared by :func:`online_predict` and
     :func:`online_score`.
@@ -656,6 +657,10 @@ def _online_walk_forward(
         after yielding the last test window, including any unscored trailing
         observations. Used by the online searches to train the best estimator
         on all available data.
+
+    requires_row_aligned_holdings : bool, default=False
+        Whether regular updates depend on turnover constraints or transaction costs.
+        This must reflect the regular settings before any entry overrides.
 
     Yields
     ------
@@ -720,6 +725,17 @@ def _online_walk_forward(
         )
 
     if getattr(estimator, "_requires_single_period_evaluation", False):
+        if (
+            refit_last
+            and requires_row_aligned_holdings
+            and int(splits[-1][1][-1]) + 1 < _num_samples(X)
+        ):
+            raise ValueError(
+                "Final refitting of an unscored calendar tail requires row-aligned "
+                "holdings for turnover constraints or transaction costs. Use "
+                "observation-based evaluation with freq=None, or trim the final calendar "
+                "window to one observation and set reduce_test=True."
+            )
         expected_start = int(splits[0][0][-1]) + 1
         for train, test in splits:
             if int(test[0]) != expected_start or int(train[-1]) + 1 != expected_start:
@@ -803,6 +819,8 @@ def _online_predict(
     multi_period_portfolio : MultiPeriodPortfolio
         Predicted portfolios aggregated across test windows.
     """
+    from skfolio.optimization._base import _has_transaction_cost
+
     estimator, portfolio_params, explicit_measure_param_names = (
         _resolve_evaluation_portfolio_params(
             estimator, portfolio_params, clone_estimator=False
@@ -810,6 +828,13 @@ def _online_predict(
     )
     last_step = _get_last_step(estimator)
     needs_prev_weights = getattr(last_step, "needs_previous_weights", False)
+    # Drift alone does not prohibit learning from a block. Capture the regular
+    # execution requirements before entry overrides temporarily relax them.
+    requires_row_aligned_holdings = getattr(
+        last_step, "max_turnover", None
+    ) is not None or _has_transaction_cost(
+        getattr(last_step, "transaction_costs", None)
+    )
     original_params = _apply_entry_rebalancing_params(
         estimator, entry_rebalancing_params
     )
@@ -828,6 +853,7 @@ def _online_predict(
             purged_size=purged_size,
             reduce_test=reduce_test,
             refit_last=refit_last,
+            requires_row_aligned_holdings=requires_row_aligned_holdings,
         ):
             portfolio = estimator.predict(X[test_slice])  # ty: ignore[invalid-argument-type, not-subscriptable]
             if needs_prev_weights and isinstance(portfolio, Population):

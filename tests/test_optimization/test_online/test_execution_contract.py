@@ -1,9 +1,13 @@
 """Execution boundaries for the port of Carlo's online framework."""
 
 import numpy as np
+import pandas as pd
 import pytest
 from numpy.testing import assert_allclose
 
+from skfolio.measures import PerfMeasure
+from skfolio.model_selection import OnlineGridSearch
+from skfolio.optimization.online import ExponentiatedGradient
 from skfolio.optimization.online._loser import FollowTheLoser
 from skfolio.optimization.online._winner import FollowTheWinner
 
@@ -297,6 +301,93 @@ def test_grid_search_refits_last_without_extra_execution(kind):
     assert not hasattr(search.best_estimator_, "wealth_")
     path = online_predict(search.best_estimator_, X, warmup_size=4, test_size=1)
     assert len(path.returns) == len(X) - 4
+
+
+@pytest.fixture
+def calendar_returns():
+    index = pd.date_range("2026-01-05", periods=7, freq="W-MON").append(
+        pd.DatetimeIndex(["2026-02-17"])
+    )
+    return pd.DataFrame(
+        np.random.default_rng(42).normal(0, 0.01, (8, 2)),
+        columns=["A", "B"],
+        index=index,
+    )
+
+
+@pytest.mark.parametrize(
+    "execution_params", [{"max_turnover": 0.2}, {"transaction_costs": 0.001}]
+)
+@pytest.mark.parametrize("relax_entry", [False, True])
+def test_calendar_tail_refit_rejected_before_learning(
+    calendar_returns, execution_params, relax_entry, monkeypatch
+):
+    calls = []
+    original = ExponentiatedGradient.partial_fit
+
+    def record_update(self, X, y=None, **params):
+        calls.append(len(X))
+        return original(self, X, y, **params)
+
+    monkeypatch.setattr(ExponentiatedGradient, "partial_fit", record_update)
+    model = ExponentiatedGradient(previous_weights=[0.5, 0.5], **execution_params)
+    search = OnlineGridSearch(
+        model,
+        param_grid={"learning_rate": [0.05]},
+        scoring=PerfMeasure.MEAN,
+        warmup_size=2,
+        test_size=1,
+        freq="W-MON",
+        error_score="raise",
+        entry_rebalancing_params=(
+            {"max_turnover": None, "transaction_costs": 0.0} if relax_entry else None
+        ),
+    )
+    with pytest.raises(ValueError, match=r"unscored calendar tail.*freq=None"):
+        search.fit(calendar_returns)
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "execution_params", [{"max_turnover": 0.2}, {"transaction_costs": 0.001}]
+)
+@pytest.mark.parametrize(
+    "freq", [None, "W-MON"], ids=["observations", "trimmed-calendar"]
+)
+def test_supported_refit_consumes_all_observations(
+    calendar_returns, execution_params, freq
+):
+    if freq is not None:
+        # Leave one row in the final calendar window, then include it explicitly.
+        calendar_returns = calendar_returns.iloc[:-1]
+    search = OnlineGridSearch(
+        ExponentiatedGradient(previous_weights=[0.5, 0.5], **execution_params),
+        param_grid={"learning_rate": [0.05]},
+        scoring=PerfMeasure.MEAN,
+        warmup_size=2,
+        test_size=1,
+        freq=freq,
+        reduce_test=freq is not None,
+        error_score="raise",
+    ).fit(calendar_returns)
+    assert search.best_estimator_.n_observations_ == len(calendar_returns)
+
+
+def test_drift_alone_allows_learning_from_calendar_tail(calendar_returns):
+    model = ExponentiatedGradient(
+        transaction_costs=[0.0, 0.0], portfolio_params={"weight_drift": True}
+    )
+    assert model.needs_previous_weights
+    search = OnlineGridSearch(
+        model,
+        param_grid={"learning_rate": [0.05]},
+        scoring=PerfMeasure.MEAN,
+        warmup_size=2,
+        test_size=1,
+        freq="W-MON",
+        error_score="raise",
+    ).fit(calendar_returns)
+    assert search.best_estimator_.n_observations_ == len(calendar_returns)
 
 
 def test_nonfinite_candidate_invalidates_stream(monkeypatch):

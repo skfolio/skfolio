@@ -23,7 +23,8 @@ def _scaled(
     expression: cp.Expression | float | FloatArray, scale: float | cp.Constant
 ) -> cp.Expression:
     """Avoid an unnecessary CVXPY multiplication when the scale is one."""
-    expression = cp.Expression.cast_to_const(expression)
+    # CVXPY accepts numeric constants despite this method's narrower annotation.
+    expression = cp.Expression.cast_to_const(expression)  # ty: ignore[invalid-argument-type]
     value = scale.value if isinstance(scale, cp.Constant) else scale
     return expression if value == 1 else expression * scale
 
