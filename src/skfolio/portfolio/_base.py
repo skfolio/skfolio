@@ -46,6 +46,7 @@ from types import FunctionType
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import numpy as np
+import numpy.typing as npt
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
@@ -60,7 +61,8 @@ from skfolio.measures import (
     RatioMeasure,
     RiskMeasure,
 )
-from skfolio.typing import FloatArray, IntArray
+from skfolio.typing import AnyArray, FloatArray, IntArray
+from skfolio.utils.figure import format_period
 from skfolio.utils.sorting import dominate
 from skfolio.utils.tools import (
     _validate_positive_integer,
@@ -654,8 +656,41 @@ class BasePortfolio:
                     f"`{type(self).__name__}` object has no attribute '{name}'"
                 ) from None
 
-    def __array__(self) -> FloatArray:
-        return self.returns
+    def __array__(
+        self, dtype: npt.DTypeLike | None = None, copy: bool | None = None
+    ) -> AnyArray:
+        """Return the portfolio returns as a NumPy array.
+
+        Parameters
+        ----------
+        dtype : dtype, optional
+            Requested output dtype. The default keeps the returns' dtype.
+
+        copy : bool, optional
+            If True, always copy. If False, raise when a dtype conversion would
+            require copying. The default (None) copies only when necessary.
+
+        Returns
+        -------
+        returns : ndarray of shape (n_observations,)
+            Portfolio returns in the requested dtype.
+
+        Raises
+        ------
+        ValueError
+            If copy is False and the requested dtype requires copying.
+        """
+        if copy is True:
+            return np.array(self.returns, dtype=dtype, copy=True)
+        if (
+            copy is False
+            and dtype is not None
+            and np.dtype(dtype) != self.returns.dtype
+        ):
+            raise ValueError(
+                "Cannot convert portfolio returns to the requested dtype without copying."
+            )
+        return np.asarray(self.returns, dtype=dtype)
 
     # Private methods
     def _slots(self) -> set[str]:
@@ -954,7 +989,7 @@ class BasePortfolio:
 
         is_ratio = measure.is_ratio
         base_measure = (
-            non_annualized_measure.linked_risk_measure  # ty: ignore[unresolved-attribute]
+            non_annualized_measure.linked_risk_measure  # ty: ignore[missing-union-attribute]
             if is_ratio
             else non_annualized_measure
         )
@@ -1052,7 +1087,7 @@ class BasePortfolio:
             e: skt.Measure
             try:
                 if e.is_ratio:
-                    base_measure = e.linked_risk_measure  # ty: ignore[unresolved-attribute]
+                    base_measure = e.linked_risk_measure  # ty: ignore[missing-union-attribute]
                 else:
                     base_measure = e
                 beta = getattr(self, f"{base_measure.value}_beta")
@@ -1295,8 +1330,15 @@ class BasePortfolio:
         )
         return fig
 
-    def plot_composition(self) -> go.Figure:
+    def plot_composition(self, *, use_period_labels: bool = False) -> go.Figure:
         """Plot the Portfolio composition.
+
+        Parameters
+        ----------
+        use_period_labels : bool, default=False
+            If this is set to True, each bar is labeled with the first and last
+            observations of its portfolio instead of its name. Portfolios with no
+            observations keep their names.
 
         Returns
         -------
@@ -1311,10 +1353,16 @@ class BasePortfolio:
             yaxis_title="Weight",
             legend_title_text="Assets",
         )
+        if use_period_labels and (labels := self._period_labels()):
+            fig.update_xaxes(type="category", labelalias=labels, title_text="Period")
         return fig
 
     def plot_contribution(
-        self, measure: skt.Measure, spacing: float | None = None
+        self,
+        measure: skt.Measure,
+        spacing: float | None = None,
+        *,
+        use_period_labels: bool = False,
     ) -> go.Figure:
         r"""Plot the contribution of each asset to a given measure.
 
@@ -1328,12 +1376,17 @@ class BasePortfolio:
             :math:`contribution(w_i) = w_i \frac{measure(w_i + h) - measure(w_i - h)}{2h}`.
             If `None`, uses `1e-5`.
 
+        use_period_labels : bool, default=False
+            If this is set to True, each bar is labeled with the first and last
+            observations of its portfolio instead of its name. Portfolios with no
+            observations keep their names.
+
         Returns
         -------
         plot : Figure
             The plotly Figure of assets contribution to the measure.
         """
-        df = self.contribution(measure=measure, spacing=spacing, to_df=True).T  # ty: ignore[unresolved-attribute]
+        df = self.contribution(measure=measure, spacing=spacing, to_df=True).T  # ty: ignore[missing-union-attribute]
         fig = px.bar(df, x=df.index, y=df.columns)
         yaxis = {
             "title": "Contribution",
@@ -1348,7 +1401,15 @@ class BasePortfolio:
             yaxis=yaxis,
             legend_title_text="Assets",
         )
+        if use_period_labels and (labels := self._period_labels()):
+            fig.update_xaxes(type="category", labelalias=labels, title_text="Period")
         return fig
+
+    def _period_labels(self) -> dict[str, str]:
+        """Map portfolio bar categories to their period labels."""
+        if not self.n_observations:
+            return {}
+        return {self.name: format_period(self.observations)}
 
     def _get_measure_func(
         self, measure: skt.Measure, *, exclude_args: tuple[str, ...] = ()

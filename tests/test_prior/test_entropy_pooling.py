@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 import scipy.optimize as sco
 import sklearn.utils.metadata_routing as skm
+from sklearn.base import clone
 
 import skfolio.measures as sm
 import skfolio.prior._entropy_pooling as ep_module
@@ -228,6 +229,60 @@ def test_cvar_prior_views(X, solver):
     assert np.all(sw >= 0)
     np.testing.assert_almost_equal(np.sum(sw), 1, 8)
     np.testing.assert_almost_equal(cvar[0], cvar_prior[0] * 1.3, 5)
+
+
+@pytest.mark.parametrize("beta", [0.9, 0.99])
+def test_value_at_risk_views_prior_beta(X, solver, beta):
+    """`prior(...)` is the prior VaR at `value_at_risk_beta`."""
+    model = EntropyPooling(
+        solver=solver,
+        value_at_risk_views=["AAPL == prior(AAPL) * 1.2"],
+        value_at_risk_beta=beta,
+    )
+    model.fit(X)
+
+    sw = model.return_distribution_.sample_weight
+    x = np.array(X)
+    # The view holds when the probability of a loss beyond the new VaR is `1 - beta`.
+    value_at_risk = sm.value_at_risk(x, beta=beta)[0] * 1.2
+    np.testing.assert_almost_equal(sw[x[:, 0] <= -value_at_risk].sum(), 1 - beta, 5)
+
+
+@pytest.mark.parametrize("beta", [0.9, 0.99])
+def test_cvar_prior_views_beta(X, solver, beta):
+    """`prior(...)` is the prior CVaR at `cvar_beta`."""
+    model = EntropyPooling(
+        solver=solver, cvar_views=["AAPL == prior(AAPL) * 1.2"], cvar_beta=beta
+    )
+    model.fit(X)
+
+    sw = model.return_distribution_.sample_weight
+    x = np.array(X)
+    cvar_prior = sm.cvar(x, beta=beta)
+    cvar = sm.cvar(x, beta=beta, sample_weight=sw)
+    np.testing.assert_almost_equal(cvar[0], cvar_prior[0] * 1.2, 4)
+
+
+@pytest.mark.parametrize("measure", ["value_at_risk", "cvar", "skew", "kurtosis"])
+def test_prior_views_weighted_prior(X, measure):
+    """`prior(...)` uses the sample weights of the prior distribution."""
+    prior_estimator = EntropyPooling(variance_views=["AAPL == 2 * prior(AAPL)"])
+    prior_sw = clone(prior_estimator).fit(X).return_distribution_.sample_weight
+
+    model = EntropyPooling(
+        prior_estimator=prior_estimator,
+        **{f"{measure}_views": ["AAPL == prior(AAPL)"]},
+    )
+    model.fit(X)
+
+    sw = model.return_distribution_.sample_weight
+    x = np.array(X["AAPL"])
+    measure_func = getattr(sm, measure)
+    np.testing.assert_allclose(
+        measure_func(x, sample_weight=sw),
+        measure_func(x, sample_weight=prior_sw),
+        rtol=1e-2,
+    )
 
 
 def test_cvar_multiple_views(X, solver):
@@ -520,6 +575,28 @@ def test_correlation_views_prior(X, solver):
     np.testing.assert_almost_equal(corr[0, 1], corr_prior[0, 1] * 1.5, 5)
     np.testing.assert_almost_equal(corr[1, 2], 0.6, 5)
     np.testing.assert_almost_equal(corr[18, 19], corr_prior[18, 19] * 0.3, 5)
+
+
+def test_negative_correlation_views(X, solver):
+    model = EntropyPooling(solver=solver, correlation_views=["(RRC, WMT) == -0.1"])
+    model.fit(X)
+
+    sw = model.return_distribution_.sample_weight
+    corr = sm.correlation(np.array(X), sw)
+    np.testing.assert_almost_equal(corr[16, 18], -0.1, 5)
+
+
+def test_negative_correlation_views_prior(X, solver):
+    model = EntropyPooling(
+        solver=solver, correlation_views=["(AAPL, AMD) == -0.5 * prior(AAPL, AMD)"]
+    )
+    model.fit(X)
+
+    sw = model.return_distribution_.sample_weight
+    x = np.array(X)
+    corr_prior = np.corrcoef(x.T)
+    corr = sm.correlation(x, sw)
+    np.testing.assert_almost_equal(corr[0, 1], -0.5 * corr_prior[0, 1], 5)
 
 
 def test_correlation_views_prior_estimator(X, solver):
@@ -1187,9 +1264,12 @@ def test_value_at_risk_view_error(X, solver):
         model.fit(X)
 
 
-def test_correlation_view_error(X, solver):
-    model = EntropyPooling(solver=solver, correlation_views=["(AAPL,AMD) == 1.5"])
-    with pytest.raises(ValueError, match=r"Correlation views must be between 0 and 1."):
+@pytest.mark.parametrize("view", ["(AAPL,AMD) == 1.5", "(AAPL,AMD) == -1.5"])
+def test_correlation_view_error(X, solver, view):
+    model = EntropyPooling(solver=solver, correlation_views=[view])
+    with pytest.raises(
+        ValueError, match=r"Correlation views must be between -1 and 1."
+    ):
         model.fit(X)
 
 
@@ -1277,6 +1357,23 @@ def test_small_prior():
     model.fit(X)
 
 
+def test_single_asset(X, solver):
+    X = X[["AAPL"]]
+    model = EntropyPooling(solver=solver, mean_views=["AAPL == 0.0015"])
+    model.fit(X)
+    return_distribution = model.return_distribution_
+    sw = return_distribution.sample_weight
+    returns = X.to_numpy()[:, 0]
+    mean = sw @ returns
+    expected_variance = sw @ (returns - mean) ** 2 / (1 - sw @ sw)
+
+    assert return_distribution.covariance.shape == (1, 1)
+    np.testing.assert_almost_equal(return_distribution.mu, [0.0015], 5)
+    np.testing.assert_almost_equal(
+        return_distribution.covariance, [[expected_variance]]
+    )
+
+
 def test_get_metadata_routing():
     router = EntropyPooling(prior_estimator=EmpiricalPrior()).get_metadata_routing()
     assert isinstance(router, skm.MetadataRouter)
@@ -1346,6 +1443,116 @@ def test_conflicting_views_primal_solver_error(X):
         SolverError, match="Primal problem with Solver 'CLARABEL' failed"
     ):
         model.fit(X)
+
+
+def test_tnc_default_and_custom_scale_offset(X, monkeypatch):
+    """TNC uses unit scale with explicit zero offset by default and guards caller scale."""
+    views = ["(RRC, WMT) == -0.1"]
+    captured = {}
+
+    def spy_minimize(*args, **kwargs):
+        if kwargs.get("method") == "TNC":
+            captured["x0"] = kwargs["x0"]
+            captured["options"] = dict(kwargs["options"])
+        return sco.minimize(*args, **kwargs)
+
+    monkeypatch.setattr(
+        ep_module,
+        "sco",
+        types.SimpleNamespace(minimize=spy_minimize, root_scalar=sco.root_scalar),
+    )
+
+    # Default solver_params: unit scale and explicit zero offset matching x0 shape.
+    EntropyPooling(solver="TNC", correlation_views=views).fit(X)
+    x0 = captured["x0"]
+    np.testing.assert_array_equal(captured["options"]["scale"], np.ones_like(x0))
+    np.testing.assert_array_equal(captured["options"]["offset"], np.zeros_like(x0))
+
+    # Caller supplies scale without offset: zero offset is populated on a copy.
+    custom_scale = np.linspace(0.5, 1.5, x0.size)
+    params_no_offset = {
+        "maxfun": 5000,
+        "ftol": 1e-11,
+        "xtol": 1e-8,
+        "gtol": 1e-8,
+        "stepmx": 1,
+        "scale": custom_scale,
+    }
+    EntropyPooling(
+        solver="TNC", correlation_views=views, solver_params=params_no_offset
+    ).fit(X)
+    np.testing.assert_array_equal(captured["options"]["scale"], custom_scale)
+    np.testing.assert_array_equal(captured["options"]["offset"], np.zeros_like(x0))
+    assert "offset" not in params_no_offset
+
+    # Caller supplies scale with offset=None: zero offset is populated on a copy.
+    params_none_offset = {**params_no_offset, "offset": None}
+    EntropyPooling(
+        solver="TNC", correlation_views=views, solver_params=params_none_offset
+    ).fit(X)
+    np.testing.assert_array_equal(captured["options"]["offset"], np.zeros_like(x0))
+    assert params_none_offset["offset"] is None
+
+    # Caller supplies both scale and offset: caller offset is honored unchanged.
+    custom_offset = np.full_like(x0, 0.1)
+    params_custom_offset = {**params_no_offset, "offset": custom_offset}
+    EntropyPooling(
+        solver="TNC", correlation_views=views, solver_params=params_custom_offset
+    ).fit(X)
+    np.testing.assert_array_equal(captured["options"]["offset"], custom_offset)
+
+    # Caller supplies options without scale: replacement semantics are preserved.
+    # Use a mean view (no fixed_equality bounds) so this does not exercise the
+    # unscaled fixed_equality path.
+    params_without_scale = {
+        "maxfun": 5000,
+        "ftol": 1e-11,
+        "xtol": 1e-8,
+        "gtol": 1e-8,
+        "stepmx": 1,
+    }
+    EntropyPooling(
+        solver="TNC",
+        mean_views=["AAPL == 0.001"],
+        solver_params=params_without_scale,
+    ).fit(X)
+    assert "scale" not in captured["options"]
+    assert "offset" not in captured["options"]
+
+
+def test_tnc_fixed_equality_views_match_clarabel(X):
+    """TNC with unit scale matches CLARABEL on correlation and variance views."""
+    # This rounding-level perturbation reproduced the TNC line-search failure in #534.
+    noise = np.random.default_rng(13).standard_normal(X.shape)
+    perturbed = X * (1 + 1e-14 * noise)
+    corr_views = ["(RRC, WMT) == -0.1"]
+    tnc_corr = EntropyPooling(solver="TNC", correlation_views=corr_views).fit(perturbed)
+    clarabel_corr = EntropyPooling(solver="CLARABEL", correlation_views=corr_views).fit(
+        perturbed
+    )
+    corr = sm.correlation(
+        perturbed.to_numpy(), tnc_corr.return_distribution_.sample_weight
+    )
+    rrc, wmt = X.columns.get_indexer(["RRC", "WMT"])
+    np.testing.assert_almost_equal(corr[rrc, wmt], -0.1, 5)
+    np.testing.assert_allclose(
+        tnc_corr.relative_entropy_, clarabel_corr.relative_entropy_, rtol=0, atol=5e-6
+    )
+
+    # Variance views with fixed mean equality constraints.
+    x = X.to_numpy()
+    var_views = ["AAPL == prior(AAPL) * 2", "AMD <= prior(AMD) * 0.8"]
+    tnc_var = EntropyPooling(solver="TNC", variance_views=var_views).fit(X)
+    clarabel_var = EntropyPooling(solver="CLARABEL", variance_views=var_views).fit(X)
+    prior_var = sm.variance(x)
+    post_var = sm.variance(
+        x, sample_weight=tnc_var.return_distribution_.sample_weight, biased=True
+    )
+    np.testing.assert_almost_equal(post_var[0], prior_var[0] * 2, 6)
+    assert post_var[1] <= prior_var[1] * 0.8 + 1e-6
+    np.testing.assert_allclose(
+        tnc_var.relative_entropy_, clarabel_var.relative_entropy_, rtol=0, atol=5e-6
+    )
 
 
 def test_parse_correlation_view_prior_expression_errors():

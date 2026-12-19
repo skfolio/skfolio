@@ -36,20 +36,22 @@ class HierarchicalRiskParity(_PortfolioRiskMixin, _BaseSeriatedOptimization):
     Hierarchical Risk Parity is a portfolio optimization method developed by Marcos
     Lopez de Prado [1]_.
 
-    This algorithm uses a distance matrix to compute hierarchical clusters using the
-    Hierarchical Tree Clustering algorithm. It then employs seriation to rearrange the
-    assets in the dendrogram, minimizing the distance between leaves.
+    By default, this algorithm uses a distance matrix to compute hierarchical clusters
+    using the Hierarchical Tree Clustering algorithm. It then employs seriation to
+    rearrange the assets in the dendrogram, minimizing the distance between adjacent
+    leaves. It also supports :class:`~skfolio.seriation.SpectralSeriation`, which orders
+    assets directly from the distance matrix without building a clustering tree.
 
-    The final step is the recursive bisection where each cluster is split between two
-    sub-clusters by starting with the topmost cluster and traversing in a top-down
-    manner. For each sub-cluster, we compute the total cluster risk of an inverse-risk
-    allocation. A weighting factor is then computed from these two sub-cluster risks,
-    which is used to update the cluster weight.
+    The final step is the recursive bisection of the ordered asset list, where each
+    cluster is split into two sub-clusters in a top-down manner. For each sub-cluster,
+    we compute the total cluster risk of an inverse-risk allocation. A weighting factor
+    is then computed from these two sub-cluster risks, which is used to update the
+    cluster weight.
 
     .. note ::
         The original paper uses the variance as the risk measure and the single-linkage
         method for the Hierarchical Tree Clustering algorithm. Here we generalize it to
-        multiple risk measures and linkage methods.
+        multiple risk measures, linkage methods and seriation methods.
         The default linkage method is set to the Ward
         variance minimization algorithm, which is more stable and has better properties
         than the single-linkage method [2]_.
@@ -108,14 +110,12 @@ class HierarchicalRiskParity(_PortfolioRiskMixin, _BaseSeriatedOptimization):
         for spectral ordering with orientation carried across online updates.
 
     distance_from_prior : bool, default=True
-        If True, fit the distance estimator on the return scenarios produced by
-        the prior. With `CovarianceDistance(covariance_estimator="precomputed")`,
-        use the prior's covariance instead.
-
-        If False, use the `X` argument supplied to this optimizer's `fit(X)` or
-        `partial_fit(X)`, before the prior processes it. In a pipeline, `X` is
-        the output of the preceding steps. Precomputed covariance distances
-        require True.
+        If True, fit the distance estimator on the return scenarios produced by the
+        prior. With `CovarianceDistance(covariance_estimator="precomputed")`, use the
+        prior's covariance instead. Both inputs are restricted to investable assets. If
+        False, use the original `X` supplied to this optimizer's `fit(X)` or
+        `partial_fit(X)`. In a pipeline, `X` is the output of the preceding steps.
+        Precomputed covariance distances require True.
 
         During online learning, True refits the distance estimator on the prior's
         current scenarios or covariance at each update. False updates it from
@@ -124,13 +124,14 @@ class HierarchicalRiskParity(_PortfolioRiskMixin, _BaseSeriatedOptimization):
         See :ref:`asset_seriation`.
 
     min_weights : float | dict[str, float] | array-like of shape (n_assets, ), default=0.0
-        Minimum assets weights (weights lower bounds). The default is 0.0 (no short
-        selling). Negative weights are not allowed. If a float is provided, it is
-        applied to each asset. `None` is equivalent to the default `0.0`. If a
-        dictionary is provided, its (key/value) pair must be the (asset name/asset
-        minimum weight) and the input `X` of the `fit` methods must be a DataFrame with
-        the asset names in columns. When using a dictionary, assets values that are not
-        provided are assigned the default  minimum weight of `0.0`.
+        Minimum asset weights (lower bounds). The default is 0.0 (no short selling).
+        Negative weights are not allowed. Lower bounds apply only to investable assets
+        and excluded assets receive zero weight. If a float is provided, it is applied
+        to each asset. `None` is equivalent to the default `0.0`. If a dictionary is
+        provided, its (key/value) pair must be the (asset name/asset minimum weight) and
+        the input `X` of the `fit` methods must be a DataFrame with the asset names in
+        columns. When using a dictionary, assets values that are not provided are
+        assigned the default minimum weight of `0.0`.
 
         Example:
 
@@ -271,12 +272,14 @@ class HierarchicalRiskParity(_PortfolioRiskMixin, _BaseSeriatedOptimization):
         Weights of the assets.
 
     distance_estimator_ : BaseDistance or None
-        Fitted `distance_estimator`. None when `distance_from_prior=True` and
-        fewer than two assets are investable.
+        Fitted `distance_estimator`. Uses only investable assets when
+        `distance_from_prior=True`, and all assets in `X` otherwise. None when
+        `distance_from_prior=True` and fewer than two assets are investable.
 
     seriation_estimator_ : BaseSeriation
         Fitted ordering estimator. Its `ordering_` contains positions in the
-        full input schema. Hierarchical linkage diagnostics are available through
+        full input schema. When using :class:`~skfolio.seriation.HierarchicalSeriation`,
+        hierarchical linkage diagnostics are available through
         `seriation_estimator_.hierarchical_clustering_estimator_`.
 
     hierarchical_clustering_estimator_ : HierarchicalClustering or None
@@ -351,10 +354,11 @@ class HierarchicalRiskParity(_PortfolioRiskMixin, _BaseSeriatedOptimization):
     def __init__(
         self,
         risk_measure: RiskMeasure | ExtraRiskMeasure = RiskMeasure.VARIANCE,
-        prior_estimator: BasePrior | None = None,
-        distance_estimator: BaseDistance | None = None,
+        prior_estimator: skt.Estimator[BasePrior] | None = None,
+        distance_estimator: skt.Estimator[BaseDistance] | None = None,
         # TODO remove deprecated hierarchical_clustering_estimator in v2.0
-        hierarchical_clustering_estimator: HierarchicalClustering | None = None,
+        hierarchical_clustering_estimator: skt.Estimator[HierarchicalClustering]
+        | None = None,
         min_weights: skt.MultiInput | None = 0.0,
         max_weights: skt.MultiInput | None = 1.0,
         transaction_costs: skt.MultiInput = 0.0,
@@ -364,7 +368,7 @@ class HierarchicalRiskParity(_PortfolioRiskMixin, _BaseSeriatedOptimization):
         fallback: skt.Fallback = None,
         raise_on_failure: bool = True,
         *,
-        seriation_estimator: BaseSeriation | None = None,
+        seriation_estimator: skt.Estimator[BaseSeriation] | None = None,
         distance_from_prior: bool = True,
     ) -> None:
         super().__init__(
@@ -400,8 +404,11 @@ class HierarchicalRiskParity(_PortfolioRiskMixin, _BaseSeriatedOptimization):
             to the distance estimator. Prior scenarios do not receive this target.
 
         **fit_params : dict
-            Metadata routed to the underlying estimators. Metadata supplied to
-            a distance fitted on prior scenarios must align with those scenarios.
+            Parameters passed to the underlying estimators. Requires
+            `enable_metadata_routing=True`. Panels and graph series must contain the
+            same observations as `X`. For distances fitted on prior return scenarios,
+            sample weights come from the prior and other arrays must match those
+            scenarios.
 
         Returns
         -------
@@ -433,9 +440,13 @@ class HierarchicalRiskParity(_PortfolioRiskMixin, _BaseSeriatedOptimization):
             to the distance estimator.
 
         **fit_params : dict
-            Metadata routed to the underlying estimators. Requires metadata
-            routing to be enabled. Observation metadata is not forwarded to
-            distances fitted on the prior's return scenarios or covariance.
+            Parameters passed to the underlying estimators. Requires
+            `enable_metadata_routing=True`. Panels and graph series must contain the
+            new observations in `X`.
+            With `distance_from_prior=True`, the distance estimator accepts only sample
+            weights, `AssetPanel`, `AssetPanelView` and `GraphSeries` metadata. Sample
+            weights come from the prior. Distances fitted on the prior's covariance do
+            not accept additional fitting parameters.
 
         Returns
         -------

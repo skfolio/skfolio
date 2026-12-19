@@ -12,6 +12,7 @@ import numpy as np
 import sklearn as sk
 import sklearn.base as skb
 import sklearn.utils.parallel as skp
+from sklearn.frozen import FrozenEstimator
 
 from skfolio.linear_model._cross_sectional._base import (
     BaseCSLinearModel,
@@ -130,6 +131,10 @@ class CSLinearRegressorWrapper(BaseCSLinearModel):
         self : CSLinearRegressorWrapper
             Fitted estimator.
         """
+        if isinstance(self.regressor, FrozenEstimator):
+            raise TypeError(
+                "A frozen regressor cannot be fitted separately for each observation."
+            )
         X, y, cs_weights = validate_cross_sectional_data(
             self,
             X=X,

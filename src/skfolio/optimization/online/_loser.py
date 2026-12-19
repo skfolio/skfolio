@@ -749,9 +749,9 @@ class FollowTheLoser(BaseOnlineOptimization):
         final_return = 1.0 + float(np.dot(trade_w, x_t - 1.0))
         return -np.log(max(final_return, CLIP_EPSILON))
 
-    def _update_one(self, x_t_gross: np.ndarray) -> None:
+    def _update_one(self, gross_relatives: np.ndarray) -> None:
         """Update the mean-reversion strategy with one validated observation."""
-        d = int(x_t_gross.shape[0])
+        d = int(gross_relatives.shape[0])
 
         # Initialize components
         if not self._is_initialized:
@@ -763,7 +763,7 @@ class FollowTheLoser(BaseOnlineOptimization):
         self._initialize_components(d)
 
         # Apply management fees to gross relatives
-        x_t = self._compute_effective_relatives(x_t_gross)
+        x_t = self._compute_effective_relatives(gross_relatives)
 
         # Retain the previous algorithm target; this does not execute a trade.
         trade_w = self.weights_.copy()
@@ -771,7 +771,9 @@ class FollowTheLoser(BaseOnlineOptimization):
 
         # Compute effective predictor (OLMAR only)
         phi = self._compute_predictor(
-            x_t_gross if self.strategy in (FTLStrategy.OLMAR, FTLStrategy.RMR) else x_t,
+            gross_relatives
+            if self.strategy in (FTLStrategy.OLMAR, FTLStrategy.RMR)
+            else x_t,
             d,
         )
 

@@ -1288,13 +1288,13 @@ class AdaBarronsBarrierMap(DynamicMirrorMap):
         """Initialize numerical state for the specified asset dimension."""
         self._ensure(d)
 
-    def update_state(self, w: np.ndarray) -> None:
+    def update_state(self, g: np.ndarray) -> None:
         """
         Update barrier coefficients based on weight proximity to boundaries.
 
         Parameters
         ----------
-        w : ndarray of shape (d,)
+        g : ndarray of shape (d,)
             Current weight vector (not gradient!).
 
         Notes
@@ -1302,9 +1302,9 @@ class AdaBarronsBarrierMap(DynamicMirrorMap):
         Accumulates (1 - w_i) for each coordinate, increasing barrier strength
         for weights that stay closer to 1.
         """
-        self._ensure(w.shape[0])
+        self._ensure(g.shape[0])
         # Accumulate proximity to upper boundary: (1 - w_i)
-        self._proximity_sum += 1.0 - w
+        self._proximity_sum += 1.0 - g
 
     def _get_D(self) -> np.ndarray:
         """Current barrier coefficients: D_i = barrier_coef + alpha * proximity_sum_i."""

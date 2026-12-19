@@ -19,6 +19,15 @@ from skfolio.typing import AnyArray, BoolArray, FloatArray, StrArray
 from skfolio.utils.equations import equations_to_matrix
 
 
+def _scaled(
+    expression: cp.Expression | float | FloatArray, scale: float | cp.Constant
+) -> cp.Expression:
+    """Avoid an unnecessary CVXPY multiplication when the scale is one."""
+    expression = cp.Expression.cast_to_const(expression)
+    value = scale.value if isinstance(scale, cp.Constant) else scale
+    return expression if value == 1 else expression * scale
+
+
 def weight_constraints(
     w: cp.Variable,
     factor: skt.Factor | float,
@@ -38,22 +47,26 @@ def weight_constraints(
                 f"{owner} must have non negative `min_weights` "
                 f"constraint otherwise the problem becomes non-convex."
             )
-        constraints.append(w * scale >= min_weights * factor * scale)
+        constraints.append(_scaled(w, scale) >= _scaled(min_weights * factor, scale))
 
     if max_weights is not None:
-        constraints.append(w * scale <= max_weights * factor * scale)
+        constraints.append(_scaled(w, scale) <= _scaled(max_weights * factor, scale))
 
     if max_long is not None:
         max_long = float(max_long)
         if max_long <= 0:
             raise ValueError("`max_long` must be strictly positive")
-        constraints.append(cp.sum(cp.pos(w)) * scale <= max_long * factor * scale)
+        constraints.append(
+            _scaled(cp.sum(cp.pos(w)), scale) <= _scaled(max_long * factor, scale)
+        )
 
     if max_short is not None:
         max_short = float(max_short)
         if max_short <= 0:
             raise ValueError("`max_short` must be strictly positive")
-        constraints.append(cp.sum(cp.neg(w)) * scale <= max_short * factor * scale)
+        constraints.append(
+            _scaled(cp.sum(cp.neg(w)), scale) <= _scaled(max_short * factor, scale)
+        )
 
     return constraints
 
@@ -69,10 +82,14 @@ def budget_constraints(
     """Constrain the equality budget or lower and upper budget limits."""
     constraints = []
     if min_budget is not None:
-        constraints.append(cp.sum(w) * scale >= float(min_budget) * factor * scale)
+        constraints.append(
+            _scaled(cp.sum(w), scale) >= _scaled(float(min_budget) * factor, scale)
+        )
 
     if max_budget is not None:
-        constraints.append(cp.sum(w) * scale <= float(max_budget) * factor * scale)
+        constraints.append(
+            _scaled(cp.sum(w), scale) <= _scaled(float(max_budget) * factor, scale)
+        )
 
     if budget is not None:
         if max_budget is not None:
@@ -83,7 +100,9 @@ def budget_constraints(
             raise ValueError(
                 "`min_budget`and `budget` cannot be provided at the same time"
             )
-        constraints.append(cp.sum(w) * scale == float(budget) * factor * scale)
+        constraints.append(
+            _scaled(cp.sum(w), scale) == _scaled(float(budget) * factor, scale)
+        )
 
     return constraints
 
@@ -98,6 +117,8 @@ def linear_constraints(
     return_distribution: ReturnDistribution | None = None,
     scale: float | cp.Constant = 1.0,
     raise_if_group_missing: bool = False,
+    include_asset_names: bool = True,
+    required_exposures: list[tuple[FloatArray, float]] | None = None,
 ) -> list[cpc.Constraint]:
     """Build named asset, group and factor constraints on the aligned universe."""
     constraints = []
@@ -112,6 +133,14 @@ def linear_constraints(
                 groups = np.asarray([assets_names])
             else:
                 groups = np.asarray([assets_names[investable_mask]])
+        elif assets_names is not None and include_asset_names:
+            names = (
+                assets_names
+                if investable_mask is None
+                else assets_names[investable_mask]
+            )
+            if not np.any(np.all(groups.astype(str) == names, axis=1)):
+                groups = np.vstack([names, groups])
 
         # Extract factor info from return_distribution for factor constraints
         loading_matrix = None
@@ -137,6 +166,9 @@ def linear_constraints(
             loading_matrix=loading_matrix,
             factor_groups=factor_groups,
         )
+        if required_exposures is not None:
+            required_exposures.extend(zip(a_eq, abs(b_eq), strict=True))
+            required_exposures.extend(zip(a_ineq, -b_ineq, strict=True))
         if len(a_eq) != 0:
             constraints.append(a_eq @ w * scale - b_eq * factor * scale == 0)
         if len(a_ineq) != 0:
@@ -157,7 +189,7 @@ def call_custom_function(
 ) -> _ResultT:
     """Call the shared one- or two-argument optimization callback interface."""
     try:
-        func_code = func.__code__  # ty: ignore[unresolved-attribute]
+        func_code = func.__code__  # ty: ignore[missing-attribute]
     except AttributeError as err:
         raise ValueError("Custom functions is invalid") from err
 

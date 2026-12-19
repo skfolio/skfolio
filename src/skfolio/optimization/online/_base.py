@@ -192,7 +192,7 @@ class BaseOnlineOptimization(BaseOptimization, OnlineParameterConstraintsMixin):
 
     # Online updates initialize an array and propagate failures instead of using
     # the base fallback path that can assign None to weights_.
-    weights_: np.ndarray  # ty: ignore[invalid-mutable-override]
+    weights_: np.ndarray  # ty: ignore[incompatible-mutable-override]
 
     def __init__(
         self,
@@ -652,7 +652,7 @@ class BaseOnlineOptimization(BaseOptimization, OnlineParameterConstraintsMixin):
                     hasattr(X, "index")
                     and hasattr(y, "index")
                     and not callable(y.index)
-                    and not X.index.equals(y.index)  # ty: ignore[unresolved-attribute]
+                    and not X.index.equals(y.index)  # ty: ignore[missing-attribute]
                 ):
                     raise ValueError("X and y must have aligned indices")
         if sample_weight is not None:

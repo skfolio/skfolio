@@ -17,6 +17,7 @@ import scipy.linalg as scl
 import sklearn.utils.metadata_routing as skm
 import sklearn.utils.validation as skv
 
+import skfolio.typing as skt
 from skfolio.moments.covariance._base import BaseCovariance
 from skfolio.moments.covariance._empirical_covariance import EmpiricalCovariance
 from skfolio.typing import ArrayLike, FloatArray
@@ -152,11 +153,11 @@ class GeodesicShrinkageCovariance(BaseCovariance):
         SIAM Journal on Matrix Analysis and Applications.
     """
 
-    covariance_estimator_: BaseCovariance
+    covariance_estimator_: skt.Estimator[BaseCovariance]
 
     def __init__(
         self,
-        covariance_estimator: BaseCovariance | None = None,
+        covariance_estimator: skt.Estimator[BaseCovariance] | None = None,
         shrinkage: float = 0.1,
         target: GeodesicShrinkageTarget
         | ArrayLike = GeodesicShrinkageTarget.SCALED_IDENTITY,

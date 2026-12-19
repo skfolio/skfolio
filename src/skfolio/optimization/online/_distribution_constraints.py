@@ -126,14 +126,11 @@ def distribution_constraints(
     factor = cp.Constant(1.0)
     constraints = []
     if config.min_return is not None:
-        expected = (
-            context._cvx_expected_return(return_distribution=distribution, w=w)
-            - context._cvx_transaction_cost(
-                return_distribution=distribution, w=w, factor=factor
-            )
-            - context._cvx_management_fee(return_distribution=distribution, w=w)
+        expected, _ = context._cvx_expected_return(
+            return_distribution=distribution, w=w
         )
-        constraints.append(expected >= config.min_return)
+        costs_and_fees, _, _ = context._cvx_costs_and_fees(w, factor)
+        constraints.append(expected - costs_and_fees >= config.min_return)
     for measure, limit in config.risk_limits.items():
         function = getattr(context, f"_{measure.value}_risk")
         inputs = {"return_distribution": distribution, "w": w, "factor": factor}

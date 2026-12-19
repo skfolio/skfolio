@@ -123,6 +123,11 @@ With :math:`risk_{i}` a risk measure among:
     * Ulcer Index
     * Gini Mean Difference
 
+When `target_weights` is set, risk measures apply to active returns, while
+`transaction_costs` and `management_fees` apply to the asset weights. Tail and
+drawdown measures (CVaR, EVaR, worst realization, and drawdowns) include
+transaction costs and management fees.
+
 It supports the following parameters:
 
     * Weight Constraints
@@ -364,6 +369,35 @@ estimators use a lifted semidefinite formulation, while
 :class:`~skfolio.uncertainty_set.OrthogonalCovarianceUncertaintySet` uses a compact
 representation in the factor model's orthogonal space.
 
+.. _custom_portfolio_constraints:
+
+Custom Constraints
+==================
+
+With `add_constraints`, you can define custom constraints on the asset weights.
+The function takes the weights `w` and returns a CVXPY constraint or a list of
+constraints. It can also take the estimator as a second argument to access
+fitted attributes.
+
+In this example, we limit the combined weight of the three largest positions
+in a minimum variance portfolio to 30%.
+
+.. code-block:: python
+
+    import cvxpy as cp
+
+    from skfolio.datasets import load_sp500_dataset
+    from skfolio.optimization import MeanRisk
+    from skfolio.preprocessing import prices_to_returns
+
+    X = prices_to_returns(load_sp500_dataset())
+    model = MeanRisk(add_constraints=lambda w: cp.sum_largest(w, 3) <= 0.30)
+    model.fit(X)
+    print(sum(sorted(model.weights_)[-3:]))
+
+The :ref:`Custom Constraint <sphx_glr_auto_examples_mean_risk_plot_custom_constraint.py>`
+tutorial shows how to apply the UCITS 5/10/40 rule.
+
 
 Going Further
 =============
@@ -487,15 +521,28 @@ ratio of the weighted volatilities over the total volatility.
 Distributionally Robust CVaR
 ****************************
 
-The :class:`DistributionallyRobustCVaR` constructs a Wasserstein ball in the space of
-multivariate and non-discrete probability distributions centered at the uniform
-distribution on the training samples and finds the allocation that minimizes the CVaR
-of the worst-case distribution within this Wasserstein ball.
-Esfahani and Kuhn proved that for piecewise linear objective functions,
-which is the case of CVaR, the distributionally robust optimization problem
-over a Wasserstein ball can be reformulated as finite convex programs.
+:class:`DistributionallyRobustCVaR` maximizes the worst-case value of expected return
+minus `risk_aversion` times CVaR. Both quantities are evaluated under the same
+distribution.
 
-A solver like `Mosek` that can handle a high number of constraints is preferred.
+The model considers a Wasserstein ball centered on the joint distribution of asset
+returns from the fitted prior. Each scenario has the same probability unless the prior
+provides `sample_weight`. The worst-case distribution can include returns that were
+never observed in the sample.
+
+The radius of the Wasserstein ball is controlled by `wasserstein_ball_radius`. A radius
+of zero means that only the fitted distribution is considered. Increasing the radius
+allows for more uncertainty about the distribution of returns. In the
+:ref:`S&P 500 example <distributionally_robust_examples>`, this brings the weights
+closer to those of the equally weighted portfolio.
+
+Mohajerin Esfahani and Kuhn (2018) showed how to reformulate this optimization over
+distributions as a finite convex program. With the piecewise linear representation of
+CVaR by Rockafellar and Uryasev (2000), the problem is a linear program.
+
+As in :class:`MeanRisk`, transaction costs and management fees reduce expected return
+and increase CVaR by the same amount. The L1 and L2 penalties apply only to the
+optimization objective. Adding L2 regularization makes the objective quadratic.
 
 **Example:**
 
@@ -527,21 +574,23 @@ Hierarchical Risk Parity
 The :class:`HierarchicalRiskParity` (HRP) is a portfolio optimization method developed
 by Marcos Lopez de Prado.
 
-This algorithm uses a distance matrix to compute hierarchical clusters using the
-Hierarchical Tree Clustering algorithm then employs seriation to rearrange the assets
-in the dendrogram, minimizing the distance between leaves.
+By default, this algorithm uses a distance matrix to compute hierarchical clusters
+using the Hierarchical Tree Clustering algorithm. It then employs seriation to
+rearrange the assets in the dendrogram, minimizing the distance between adjacent
+leaves. It also supports :class:`~skfolio.seriation.SpectralSeriation`, which orders
+assets directly from the distance matrix without building a clustering tree.
 
-The final step is the recursive bisection where each cluster is split between two
-sub-clusters by starting with the topmost cluster and traversing in a top-down
-manner. For each sub-cluster, we compute the total cluster risk of an inverse-risk
-allocation. A weighting factor is then computed from these two sub-cluster risks,
-which is used to update the cluster weight.
+The final step is the recursive bisection of the ordered asset list, where each
+cluster is split into two sub-clusters in a top-down manner. For each sub-cluster,
+we compute the total cluster risk of an inverse-risk allocation. A weighting factor
+is then computed from these two sub-cluster risks, which is used to update the
+cluster weight.
 
 .. note ::
 
     The original paper uses the variance as the risk measure and the single-linkage
     method for the Hierarchical Tree Clustering algorithm. Here we generalize it to
-    multiple risk measures and linkage methods.
+    multiple risk measures, linkage methods and seriation methods.
     The default linkage method is set to the Ward
     variance minimization algorithm, which is more stable and has better properties
     than the single-linkage method.
@@ -552,8 +601,8 @@ as well as weight constraints.
 
 It also supports all :ref:`distance estimators <distance>` through the
 `distance_estimator` parameter. It fits a distance model for the
-estimation of the codependence and the distance matrix used to compute the linkage
-matrix:
+estimation of the codependence and the distance matrix used by the seriation
+estimator:
 
     * :class:`~skfolio.distance.PearsonDistance`
     * :class:`~skfolio.distance.KendallDistance`
@@ -561,6 +610,7 @@ matrix:
     * :class:`~skfolio.distance.CovarianceDistance`
     * :class:`~skfolio.distance.DistanceCorrelation`
     * :class:`~skfolio.distance.MutualInformation`
+    * :class:`~skfolio.distance.GraphDistance`
 
 **Example:**
 
@@ -620,14 +670,15 @@ The distance estimator can use three different inputs:
   `fit` and `partial_fit`.
 
 * **Input returns.** Set `distance_from_prior=False` to fit the distance estimator
-  on the `X` argument supplied to the optimization estimator's `fit(X)` or
-  `partial_fit(X)`, before the prior processes it. In a pipeline, `X` is the output
-  of the earlier steps. For `fit`, the same distance estimators as in the prior
-  return scenarios option are supported. For `partial_fit`, the distance must
-  support incremental learning, as described below.
+  on the original `X` supplied to the optimization estimator's `fit(X)` or
+  `partial_fit(X)`. In a pipeline, `X` is the output of the earlier steps.
+  For `fit`, the same distance estimators as in the prior return scenarios option
+  are supported. For `partial_fit`, the distance must support incremental learning,
+  as described below.
 
 In all three cases, portfolio allocation uses the prior's moments and return
-scenarios.
+scenarios. Distances fitted from the prior use only investable assets. Excluded
+assets receive zero weight.
 
 For example, a factor-model prior can supply the allocation covariance while a
 separate covariance estimator measures dependence from input returns:
@@ -692,7 +743,10 @@ spectral estimator's history. See :ref:`seriation` for their respective behavior
 
 The prior needs enough warm-up observations to produce valid moments. A separate
 distance estimator must also provide the required distances for every investable
-asset.
+asset. With `distance_from_prior=True` and `CovarianceDistance("precomputed")`,
+distances use the prior's covariance and share its warm-up period.
+
+Weight bounds apply to investable assets.
 
 With the default `PearsonDistance`, update cost grows with the prior's stored history.
 For long runs, `CovarianceDistance("precomputed")` avoids repeated estimation, or the
@@ -715,7 +769,7 @@ The final step is the top-down recursive division of the dendrogram, where the a
 weights are updated using a naive risk parity within clusters.
 
 It differs from the Hierarchical Risk Parity by exploiting the dendrogram shape
-during the top-down recursive division instead of bisecting it.
+during the top-down recursive division instead of bisecting the ordered asset list.
 
 .. note ::
 
@@ -738,6 +792,7 @@ matrix:
     * :class:`~skfolio.distance.CovarianceDistance`
     * :class:`~skfolio.distance.DistanceCorrelation`
     * :class:`~skfolio.distance.MutualInformation`
+    * :class:`~skfolio.distance.GraphDistance`
 
 **Example:**
 
@@ -842,6 +897,39 @@ The `cv` parameter can also be a combinatorial cross-validation, such as
 out-of-sample outputs are a collection of multiple paths instead of one single path.
 The selected out-of-sample path among this collection of paths is chosen according to
 the `quantile` and `quantile_measure` parameters.
+
+.. _graph_based_allocation:
+
+Allocation with Graph Distances
+*******************************
+
+:class:`~skfolio.distance.GraphDistance` measures similarity between assets'
+dependencies. This supports diversification across underlying vulnerabilities,
+including risks that have not materialized historically and are not captured by
+return correlations.
+
+Return-based distances reflect the dependence observed over the estimation period.
+A graph also describes exposures to events that may be rare or absent in that
+history, such as a prolonged supplier outage.
+
+For example, suppose three car manufacturers source batteries from Supplier A and two
+from Supplier B. Their returns may be correlated because they respond to the same
+automotive demand. A production outage at Supplier A disrupts the first three
+manufacturers. Graph-based clustering groups the manufacturers by supplier, allowing
+allocation across groups to diversify exposure to supply disruptions.
+
+**HRP** uses graph distance to order the manufacturers by dependency similarity. It
+then splits that order into halves and allocates between the resulting groups
+according to risks estimated from their returns. With Supplier A's customers first,
+the initial split places two of them in one group and the remaining three
+manufacturers in the other. **HERC** preserves the selected supplier-based groups and
+allocates between them according to their risks. **NCO** builds a portfolio for each
+group, then allocates between those portfolios. Equal allocation at this stage gives
+each group 50%, regardless of its number of manufacturers. **Schur** uses HRP's
+grouping approach and also accounts for covariance between groups.
+
+See :ref:`graph_distances` for graph construction and an HRP example.
+
 
 Stacking Optimization
 *********************

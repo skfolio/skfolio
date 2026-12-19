@@ -78,7 +78,7 @@ def discrete_constraints(
         cardinality=cardinality, group_cardinalities=group_cardinalities or None
     )
     context._set_scale_constraints(default=1.0)
-    return context._mixed_integer_constraints(
+    constraints, _ = context._mixed_integer_constraints(
         n_assets=w.shape[0],
         w=w,
         factor=cp.Constant(1.0),
@@ -90,3 +90,4 @@ def discrete_constraints(
         threshold_short=None,
         groups=None if groups is None else np.asarray(groups),
     )
+    return constraints

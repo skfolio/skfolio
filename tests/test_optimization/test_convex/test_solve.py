@@ -15,7 +15,42 @@ from skfolio.optimization import (
     ObjectiveFunction,
     RiskBudgeting,
 )
-from skfolio.optimization.convex._base import _solve
+from skfolio.optimization.convex._base import _solve, _solve_error_message
+from skfolio.prior import ReturnDistribution
+
+
+@pytest.mark.parametrize("params_string", ["", " with parameters 0.1"])
+@pytest.mark.parametrize(
+    ("status", "expected", "reduced_accuracy"),
+    [
+        (cp.INFEASIBLE, "no solution satisfies all constraints", False),
+        (cp.UNBOUNDED, "the objective can improve without limit", False),
+        (cp.INFEASIBLE_INACCURATE, "reports infeasibility", True),
+        (cp.UNBOUNDED_INACCURATE, "reports unboundedness", True),
+        (
+            cp.settings.INFEASIBLE_OR_UNBOUNDED,
+            "but cannot distinguish between the two",
+            False,
+        ),
+        (cp.SOLVER_ERROR, "Solver 'CLARABEL' failed", False),
+        (cp.USER_LIMIT, "Solver 'CLARABEL' failed", False),
+        (None, "Solver 'CLARABEL' failed", False),
+    ],
+)
+def test_solve_error_message_depends_on_status(
+    status, expected, reduced_accuracy, params_string
+):
+    message = _solve_error_message("CLARABEL", status, params_string)
+    assert expected in message
+    assert "Solver 'CLARABEL'" in message
+    if params_string:
+        assert params_string in message
+    else:
+        assert "with parameters" not in message
+    assert ("reduced numerical accuracy" in message) == reduced_accuracy
+    if reduced_accuracy:
+        assert "Check solver settings and problem scaling" in message
+        assert "try another solver" in message
 
 
 @pytest.fixture
@@ -25,7 +60,7 @@ def solve_kwargs():
     return dict(
         w=weights,
         factor=cp.Constant(1),
-        expressions={},
+        reporting_expressions={},
         problem=problem,
         solver="CLARABEL",
         solver_params={},
@@ -55,7 +90,7 @@ def test_invalid_normalization_factor_is_rejected(solve_kwargs, value):
     factor = cp.Variable()
     factor.save_value(None if value is None else np.asarray(value))
     solve_kwargs["factor"] = factor
-    with pytest.raises(ConvexOptimizationError, match="invalid homogeneous"):
+    with pytest.raises(ConvexOptimizationError, match="invalid homogenization factor"):
         _solve(**solve_kwargs)
 
 
@@ -80,9 +115,9 @@ def test_ratio_with_zero_normalization_factor_is_rejected(
         save_problem=True,
     )
     expectation = (
-        pytest.raises(ConvexOptimizationError, match="invalid homogeneous")
+        pytest.raises(ConvexOptimizationError, match="invalid homogenization factor")
         if raise_on_failure
-        else pytest.warns(UserWarning, match="invalid homogeneous")
+        else pytest.warns(UserWarning, match="invalid homogenization factor")
     )
     with expectation:
         model.fit(pd.DataFrame(returns, columns=["A", "B", "C"]))
@@ -107,9 +142,12 @@ def test_non_finite_solver_weights_are_rejected(
         _solve(**solve_kwargs)
 
 
-@pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
-def test_non_finite_reported_values_are_rejected(solve_kwargs, value):
-    solve_kwargs["expressions"] = {"risk": cp.Constant(value)}
+@pytest.mark.parametrize(
+    "expression",
+    [cp.Constant(np.nan), cp.Constant(np.inf), cp.Constant(-np.inf), cp.Variable()],
+)
+def test_non_finite_reported_values_are_rejected(solve_kwargs, expression):
+    solve_kwargs["reporting_expressions"] = {"risk": expression}
     with pytest.raises(ConvexOptimizationError, match="non-finite 'risk'"):
         _solve(**solve_kwargs)
 
@@ -117,7 +155,7 @@ def test_non_finite_reported_values_are_rejected(solve_kwargs, value):
 def test_reported_value_normalization_overflow_is_rejected(solve_kwargs):
     factor = cp.Constant(1e-11)
     solve_kwargs["factor"] = factor
-    solve_kwargs["expressions"] = {"risk": cp.Constant(1e308) / factor}
+    solve_kwargs["reporting_expressions"] = {"risk": cp.Constant(1e308) / factor}
     with pytest.raises(ConvexOptimizationError, match="non-finite 'risk'"):
         _solve(**solve_kwargs)
 
@@ -125,16 +163,90 @@ def test_reported_value_normalization_overflow_is_rejected(solve_kwargs):
 def test_quadratic_risk_normalization_overflow_is_rejected(solve_kwargs):
     factor = cp.Constant(1e-5)
     solve_kwargs["factor"] = factor
-    solve_kwargs["expressions"] = {"risk": cp.Constant(1e300) / factor / factor}
+    solve_kwargs["reporting_expressions"] = {
+        "risk": cp.Constant(1e300) / factor / factor
+    }
     with pytest.raises(ConvexOptimizationError, match="non-finite 'risk'"):
         _solve(**solve_kwargs)
+
+
+@pytest.mark.parametrize(
+    "risk_measure,first_weight",
+    [
+        pytest.param(RiskMeasure.WORST_REALIZATION, 3.0, id="scenario-returns"),
+        pytest.param(RiskMeasure.MAX_DRAWDOWN, 2.0, id="cumulative-returns"),
+        pytest.param(RiskMeasure.EVAR, 2.0, id="loss-spread"),
+    ],
+)
+def test_sweep_continues_after_risk_reporting_overflows(risk_measure, first_weight):
+    model = MeanRisk(risk_measure=risk_measure, raise_on_failure=False)
+    model._set_scales()
+    model._set_solver_params(default=None)
+    distribution = ReturnDistribution(
+        mu=np.zeros(1),
+        covariance=np.eye(1),
+        returns=np.array([[8e307], [8e307], [-4e307]]),
+    )
+    w = cp.Variable(1)
+    target_weight = cp.Parameter()
+    factor = cp.Constant(16)
+    risk = model._cvx_reported_risk(cp.Constant(0), distribution, w, factor)
+    # Both scaled holdings overflow in the first scenario. In portfolio units,
+    # only the first allocation overflows during reporting.
+    problem = cp.Problem(cp.Minimize(0), [w[0] == target_weight * factor])
+    with pytest.warns(UserWarning, match="non-finite 'risk'"):
+        model._solve_problem(
+            problem,
+            w,
+            factor,
+            parameters_values=[(target_weight, [first_weight, 0.25])],
+            reporting_expressions={"risk": risk},
+        )
+    assert np.isnan(model.weights_[0]).all()
+    assert model.problem_values_[0] is None
+    assert model.problem_values_[1]["risk"] == pytest.approx(1e307)
+    np.testing.assert_allclose(model.weights_[1], [0.25])
+
+
+def test_sweep_continues_after_risk_reporting_measure_error(monkeypatch):
+    def flaky_cvar(returns, beta=0.95, sample_weight=None):
+        if returns[0] > 0.02:
+            raise ValueError("bracket failure")
+        return float(-np.min(returns))
+
+    monkeypatch.setattr("skfolio.measures.cvar", flaky_cvar)
+    model = MeanRisk(risk_measure=RiskMeasure.CVAR, raise_on_failure=False)
+    model._set_scales()
+    model._set_solver_params(default=None)
+    distribution = ReturnDistribution(
+        mu=np.zeros(1),
+        covariance=np.eye(1),
+        returns=np.array([[0.05], [-0.01], [0.02]]),
+    )
+    w = cp.Variable(1)
+    target_weight = cp.Parameter()
+    factor = cp.Constant(1)
+    risk = model._cvx_reported_risk(cp.Constant(0), distribution, w, factor)
+    problem = cp.Problem(cp.Minimize(0), [w[0] == target_weight])
+    with pytest.warns(UserWarning, match="Failed to compute reported 'risk'"):
+        model._solve_problem(
+            problem,
+            w,
+            factor,
+            parameters_values=[(target_weight, [1.0, 0.2])],
+            reporting_expressions={"risk": risk},
+        )
+    assert np.isnan(model.weights_[0]).all()
+    assert model.problem_values_[0] is None
+    assert model.problem_values_[1]["risk"] == pytest.approx(0.002)
+    np.testing.assert_allclose(model.weights_[1], [0.2])
 
 
 def test_reporting_expression_does_not_enter_problem(solve_kwargs):
     weights = solve_kwargs["w"]
     factor = cp.Constant(2)
     solve_kwargs["factor"] = factor
-    solve_kwargs["expressions"] = {
+    solve_kwargs["reporting_expressions"] = {
         "reported": cp.norm1(weights - [0.2, 0.8]) / factor,
         "risk": cp.Constant(3),
         "factor": factor,
@@ -151,6 +263,51 @@ def test_reporting_expression_does_not_enter_problem(solve_kwargs):
 def reporting_returns():
     returns = np.random.default_rng(7).normal(0, 0.01, (32, 4))
     return returns + np.linspace(0.001, 0.003, 4) - returns.mean(axis=0)
+
+
+@pytest.mark.parametrize(
+    "optimizer", [MeanRisk, RiskBudgeting, DistributionallyRobustCVaR]
+)
+@pytest.mark.parametrize("name", ["scale_objective", "scale_constraints"])
+@pytest.mark.parametrize("value", [0, -1, np.inf, np.nan])
+def test_invalid_scale(reporting_returns, optimizer, name, value):
+    model = optimizer(**{name: value})
+    with pytest.raises(ValueError, match=name):
+        model.fit(reporting_returns)
+
+
+@pytest.mark.parametrize(
+    "risk_measure, limits",
+    [
+        (RiskMeasure.VARIANCE, [0.03**2, 0.01**2]),
+        (RiskMeasure.STANDARD_DEVIATION, [0.03, 0.01]),
+    ],
+)
+def test_maximize_return_reports_covariance_risk(
+    fixed_return_distribution_prior, risk_measure, limits
+):
+    covariance = np.diag([0.01, 0.02]) ** 2
+    target = np.array([0.25, 0.75])
+    # Only the second limit prevents investing the full budget in the first asset.
+    model = MeanRisk(
+        objective_function=ObjectiveFunction.MAXIMIZE_RETURN,
+        risk_measure=risk_measure,
+        prior_estimator=fixed_return_distribution_prior(
+            mu=[0.002, 0.001], covariance=covariance
+        ),
+        target_weights=target,
+        **{f"max_{risk_measure.value}": limits},
+    ).fit(np.zeros((2, 2)))
+
+    for weights, values in zip(model.weights_, model.problem_values_, strict=True):
+        active = weights - target
+        variance = active @ covariance @ active
+        expected = (
+            np.sqrt(variance)
+            if risk_measure == RiskMeasure.STANDARD_DEVIATION
+            else variance
+        )
+        assert values["risk"] == pytest.approx(expected, rel=1e-10)
 
 
 @pytest.mark.parametrize("optimizer", [MeanRisk, RiskBudgeting])
@@ -182,6 +339,7 @@ def test_reporting_uses_normalized_portfolio(
         risk_measure=risk_measure, scale_objective=3, save_problem=True, **params
     ).fit(reporting_returns)
     values = model.problem_values_
+    assert all(isinstance(value, float) for value in values.values())
     portfolio = model.predict(reporting_returns)
     active_portfolio = Portfolio(X=reporting_returns, weights=model.weights_ - target)
     np.testing.assert_allclose(values["expected_return"], portfolio.mean, atol=1e-12)

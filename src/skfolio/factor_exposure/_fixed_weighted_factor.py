@@ -324,12 +324,14 @@ class FixedWeightedFactor(BaseFactorExposure, BaseDescriptorComposition):
             self.outlier_transformer,
             default=CSWinsorizer(),
             check_type=BaseCSTransformer,
+            allow_frozen=False,
         )
 
         self.scoring_transformer_ = check_estimator(
             self.scoring_transformer,
             default=CSStandardScaler(),
             check_type=BaseCSTransformer,
+            allow_frozen=False,
         )
 
         if self.weights is None:

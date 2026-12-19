@@ -9,8 +9,6 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 import sklearn.covariance as skc
 
 from skfolio.moments.covariance._base import BaseCovariance
@@ -123,7 +121,7 @@ class LedoitWolf(BaseCovariance, skc.LedoitWolf):
             block_size=block_size,
         )
 
-    def fit(self, X: ArrayLike, y: None = None, **fit_params: Any) -> LedoitWolf:
+    def fit(self, X: ArrayLike, y: None = None) -> LedoitWolf:
         """Fit the Ledoit-Wolf shrunk covariance model to X.
 
         Parameters

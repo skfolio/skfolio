@@ -282,6 +282,31 @@ def test_weighted_evar_independent_minimization(losses, weights, beta):
     )
 
 
+def test_weighted_evar_returns_maximum_loss_at_large_inverse_temperature():
+    # The maximum loss holds slightly less than the tail mass, and a loss just below
+    # it holds most of the rest, so the objective keeps decreasing past the search's
+    # initial upper bound. It is then within 1e-12 of the maximum loss.
+    probability = 0.05 * (1 - 1e-5)
+    losses = np.array([1.0, 1.0 - 1e-8, 0.0])
+    weights = np.array([probability, 0.5, 0.5 - probability])
+    beta = 0.95
+    log_weights = np.log(weights) - logsumexp(np.log(weights))
+
+    def objective(log_temperature):
+        temperature = np.exp(log_temperature)
+        return temperature * (
+            logsumexp(log_weights + losses / temperature) - np.log1p(-beta)
+        )
+
+    reference = minimize_scalar(
+        objective, bounds=(-30, 10), method="bounded", options={"xatol": 1e-13}
+    )
+    assert reference.success
+    actual = mt.evar(-losses, beta=beta, sample_weight=weights)
+    assert actual == 1.0
+    np.testing.assert_allclose(actual, reference.fun, rtol=0, atol=1e-12)
+
+
 def test_weighted_evar_support_and_endpoints():
     returns = np.array([-0.9, -0.2, -0.2, 0.1])
     weights = np.array([0.0, 0.02, 0.03, 0.95])
@@ -295,7 +320,7 @@ def test_weighted_evar_support_and_endpoints():
 
 
 @pytest.mark.parametrize("beta", [1e-16, 1e-12])
-@pytest.mark.parametrize("probability", [0.01, 0.2, 0.7])
+@pytest.mark.parametrize("probability", [0.01, 0.2, 0.5, 0.7])
 @pytest.mark.parametrize("scale", [1e-300, 1.0, 1e300])
 def test_weighted_evar_small_confidence_level(beta, probability, scale):
     # For a Bernoulli loss, EVaR approaches mean + sqrt(2 * variance * -log(1-beta)).
@@ -366,3 +391,20 @@ def test_weighted_drawdown_risk_ordering_and_fractional_tail():
     entropic = mt.edar(drawdowns, beta=0.8, sample_weight=weights)
     np.testing.assert_allclose(conditional, 0.15)
     assert value_at_risk <= conditional <= entropic <= 0.2
+
+
+@pytest.mark.parametrize("measure", [mt.variance, mt.semi_variance])
+@pytest.mark.parametrize("scale", [1e-10, 0.5, 1.0, 2.0, 1e10])
+def test_weighted_variance_with_concentrated_weights(measure, scale):
+    weights = np.array([0.9999999999999999, 1e-34]) * scale
+
+    assert measure([-0.01, -0.01], sample_weight=weights) == 0.0
+    assert measure([-0.01, -0.02], sample_weight=weights) == pytest.approx(
+        0.00005, rel=1e-12
+    )
+
+    matrix = np.array([[-0.01, -0.01, np.nan], [-0.01, -0.02, np.nan]])
+    result = measure(matrix, sample_weight=weights)
+    assert result[0] == 0.0
+    assert result[1] == pytest.approx(0.00005, rel=1e-12)
+    assert np.isnan(result[2])

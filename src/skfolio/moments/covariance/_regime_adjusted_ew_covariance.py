@@ -17,13 +17,18 @@ import scipy.special as scs
 import sklearn.utils as sku
 import sklearn.utils.validation as skv
 
+from skfolio.moments._utils import (
+    _ewma_weight_sum,
+    _update_hac_buffer,
+    _update_hac_variance,
+)
 from skfolio.moments.covariance._base import BaseCovariance
+from skfolio.moments.covariance._utils import _repair_partial_ew_update
 from skfolio.typing import ArrayLike, BoolArray, FloatArray, IntArray
 from skfolio.utils.stats import (
     corr_to_cov,
     inverse_volatility_weights,
     squared_mahalanobis_dist,
-    squared_standardized_euclidean_dist,
     symmetrize,
 )
 from skfolio.utils.tools import AutoEnum, _validate_mask, half_life_to_decay_factor
@@ -155,48 +160,62 @@ class RegimeAdjustedEWCovariance(BaseCovariance):
     delistings, and holidays using EWMA updates together with `active_mask`. An asset
     with `active_mask=True` is treated as active at time :math:`t`. If its return is
     finite, the EWMA is updated normally. If its return is NaN, the observation is
-    treated as a holiday and covariance entries involving this asset are kept unchanged.
+    treated as a holiday.
     An asset with `active_mask=False` is treated as inactive, for example during
     pre-listing or post-delisting periods, and covariance entries involving this asset
     are set to NaN.
 
     * **Active with valid return**: Normal EWMA update.
-    * **Active with NaN return (holiday)**: Freeze; covariance entries involving this
-      asset are kept unchanged.
+    * **Active with NaN return (holiday)**: The asset's EWMA variance is frozen.
+      Without HAC, its raw covariance or correlation entries stay frozen unless the
+      updated matrix is no longer positive semidefinite. In that case, only entries
+      linking this asset to active assets with valid returns are scaled by the square
+      root of the corresponding decay factor to restore positive semidefiniteness. With
+      HAC, this scaling always applies. If the asset on holiday has valid returns in
+      the previous `hac_lags` observations, the update also pairs them with the other
+      assets' current returns. The regime multiplier applies to all assets, so this
+      asset's reported variance can still change.
     * **Inactive** (`active_mask=False`): Covariance entries involving this asset are
-      set to NaN.
+      set to NaN and its prior history (including lagged returns when `hac_lags` is set)
+      is cleared.
 
-    When `active_mask` is not provided, trailing NaN returns are ambiguous: they could
-    correspond either to holidays, in which case covariance is frozen, or to inactive
-    periods, in which case covariance is set to NaN.
+    Without `active_mask`, the estimator treats trailing NaN returns as holidays
+    because it cannot distinguish them from a delisting. Encode pre-listing and
+    inactive periods as NaN with `active_mask=False`, as zero returns count as
+    valid observations.
 
     The `min_observations` parameter controls a warm-up period: an asset's
     covariance entries remain NaN in the output until it has accumulated enough valid
     observations for a reliable estimate.
 
+    Assets with EWMA variance at or below :math:`10^{-12}` are excluded from the STVU
+    statistic. With separate half-lives, assets whose bias-corrected variance or
+    correlation state diagonal is at or below this threshold have zero off-diagonal
+    covariances. Active assets with final variance below :math:`10^{-15}` raise
+    :class:`~skfolio.exceptions.NonPositiveVarianceError`.
+
     **Late-listing bias correction:**
 
-    The EWMA recursion is initialized at zero for every asset. This guarantees that
-    the internal covariance state remains positive semi-definite at every step, but
-    introduces a transient downward scale bias: after :math:`n_i` observations, the
-    raw EWMA for asset :math:`i` is damped by a factor :math:`(1 - \lambda^{n_i})`.
-    At output time, a per-asset correction removes this bias:
+    The EWMA recursion is initialized at zero for every asset. On complete data, the
+    internal covariance state remains positive semidefinite at every step, with or
+    without HAC. After :math:`n_i` valid observations, the weights on squared returns
+    sum to :math:`1 - \lambda^{n_i}`. With a single half-life, a per-asset correction
+    removes this initial downward bias.
 
     .. math::
 
         \hat{\Sigma}_{ij} = \frac{S_{ij}}{\sqrt{(1 - \lambda^{n_i})(1 - \lambda^{n_j})}}
 
     where :math:`S` is the raw internal EWMA. This is a congruence transform
-    :math:`D S D` with :math:`D = \text{diag}(1 / \sqrt{1 - \lambda^{n_i}})`,
-    which preserves positive semi-definiteness while restoring the correct variance
-    scale.
+    :math:`D S D` with :math:`D = \text{diag}(1 / \sqrt{1 - \lambda^{n_i}})`, which
+    preserves positive semi-definiteness whenever :math:`S` is positive semi-definite.
 
-    When `corr_half_life` is provided, the same bias correction is applied independently
-    to the variance state (using :math:`\lambda`) and the correlation state (using
-    :math:`\lambda_c`), then the covariance is reconstructed from the corrected
-    components. The correlation bias correction uses pairwise co-observation counts
-    rather than per-asset counts, so asynchronous late listings, holidays, and
-    delistings are corrected at the pair level.
+    When `corr_half_life` differs from `half_life`, each return is standardized by its
+    bias-corrected EWMA volatility at that observation. Variances use per-asset
+    observation counts. With HAC, correlations are normalized using the diagonal of the
+    HAC matrix. Without HAC, correlations are corrected using pairwise co-observation
+    counts. This pairwise correction can make the output indefinite when assets have
+    asynchronous histories. Keep `nearest=True` if positive definiteness is required.
 
     **Estimation universe for STVU:**
 
@@ -260,24 +279,23 @@ class RegimeAdjustedEWCovariance(BaseCovariance):
         responsive) half-life for variance can better capture regime changes.
 
     hac_lags : int, optional
-        Number of lags for Newey-West HAC (Heteroskedasticity and Autocorrelation
-        Consistent) correction. If None (default), no HAC correction is applied.
+        Number of lags :math:`L` for the Newey-West HAC correction. Must be a positive
+        integer. If None (default), no correction is applied.
 
-        When enabled, the covariance update uses HAC-adjusted cross-products instead
-        of simple outer products, accounting for autocorrelation in returns:
+        With complete data and a single half-life, the covariance update replaces
+        :math:`r_t r_t^\top` with
 
         .. math::
 
-            r_t r_t^T + \sum_{j=1}^{L} w_j (r_t r_{t-j}^T + r_{t-j} r_t^T)
+            r_t r_t^\top + \sum_{j=1}^L w_j (r_t r_{t-j}^\top + r_{t-j} r_t^\top)
 
-        where :math:`w_j = 1 - j/(L+1)` is the Bartlett kernel weight.
+        where :math:`w_j = (1 - j/(L+1))\lambda^{j/2}` combines the Bartlett weight with
+        the EWMA decay factor :math:`\lambda` to preserve positive semidefiniteness.
+        Missing returns count toward the lag but leave the asset's EWMA weights
+        unchanged.
 
-        Typical values:
-            * Daily equity data: 3-5 lags (weak autocorrelation from microstructure)
-            * High-frequency data: 5-10 lags (stronger autocorrelation)
-            * Monthly data: 1-2 lags
-
-        Must be a positive integer if specified.
+        HAC adjusts the reported covariance without affecting the STVU multiplier. More
+        lags can increase sampling noise.
 
     regime_half_life : float, optional
         Half-life for smoothing the volatility regime signal, in number of
@@ -327,7 +345,7 @@ class RegimeAdjustedEWCovariance(BaseCovariance):
         without being affected by noise in uninvestable eigenvector directions (unlike
         `MAHALANOBIS`).
 
-        Weights are automatically normalized so each row sums to 1.
+        The estimator normalizes each set of asset weights to sum to 1.
 
         For equal-weight calibration, pass
         `regime_portfolio_weights=np.ones(n_assets)/n_assets`.
@@ -568,14 +586,14 @@ class RegimeAdjustedEWCovariance(BaseCovariance):
         active_mask : array-like of shape (n_observations, n_assets), optional
             Boolean mask indicating whether each asset is structurally active at
             each observation. Use this to distinguish between holidays
-            (`active_mask=True` and NaN return: covariance is frozen) and
+            (`active_mask=True` and NaN return: EWMA variance is frozen) and
             inactive periods such as pre-listing or post-delisting
             (`active_mask=False`: covariance is set to NaN). If `None`
-            (default), all pairs are assumed active.
+            (default), all assets are assumed active.
 
         estimation_mask : array-like of shape (n_observations, n_assets), optional
-            Boolean mask indicating which active assets should belong to the
-            estimation universe for the STVU statistic computation on each day.
+            Boolean mask indicating which active assets contribute to the STVU statistic
+            at each observation.
 
             - If None (default), all active assets with finite returns and finite
               covariance estimates are used.
@@ -627,14 +645,13 @@ class RegimeAdjustedEWCovariance(BaseCovariance):
         active_mask : array-like of shape (n_observations, n_assets), optional
             Boolean mask indicating whether each asset is structurally active at each
             observation. Use this to distinguish between holidays (`active_mask=True`
-            and NaN return: covariance is frozen) and inactive periods such as
+            and NaN return: EWMA variance is frozen) and inactive periods such as
             pre-listing or post-delisting (`active_mask=False`: covariance is set to
-            NaN). If `None` (default), all pairs are assumed active.
+            NaN). If `None` (default), all assets are assumed active.
 
         estimation_mask : array-like of shape (n_observations, n_assets), optional
-            Boolean mask indicating which active assets should belong to the
-            estimation universe for the STVU statistic computation on each day.
-            See `fit` for details.
+            Boolean mask indicating which active assets contribute to the STVU statistic
+            at each observation. See `fit` for details.
 
         Returns
         -------
@@ -664,16 +681,11 @@ class RegimeAdjustedEWCovariance(BaseCovariance):
         # Produce output covariance with bias correction
         covariance = self._bias_correct_covariance()
 
-        # NaN-mask assets below min_observations threshold
+        # Inactive assets have zero observations, so the same mask covers them.
         not_ready = self._obs_count < self._min_observations
         if np.any(not_ready):
             covariance[not_ready, :] = np.nan
             covariance[:, not_ready] = np.nan
-
-        if not self.assume_centered:
-            inactive = self._obs_count < 1
-            if np.any(inactive):
-                self.location_[inactive] = np.nan
 
         # Re-symmetrize active submatrix to prevent floating-point drift
         symmetrize(covariance, where=np.isfinite(np.diag(covariance)))
@@ -811,7 +823,6 @@ class RegimeAdjustedEWCovariance(BaseCovariance):
         n_assets = self.n_features_in_
         self._n_regime_observations = 0
         self._obs_count = np.zeros(n_assets, dtype=int)
-        self._is_active = np.ones(n_assets, dtype=bool)
 
         if self.regime_portfolio_weights is not None:
             w = np.atleast_2d(
@@ -834,11 +845,20 @@ class RegimeAdjustedEWCovariance(BaseCovariance):
             self._separate_var_corr = False
             self._corr_decay = self._decay
 
-        # Zero-seeded accumulators
-        self._cov = np.zeros((n_assets, n_assets))
-        if self._separate_var_corr:
+        self._ewma_diagonal_only = (
+            self.hac_lags is not None
+            and self.regime_target == RegimeAdjustmentTarget.DIAGONAL
+        )
+
+        if self._separate_var_corr or self._ewma_diagonal_only:
             self._var = np.zeros(n_assets)
+        else:
+            self._cov = np.zeros((n_assets, n_assets))
+
+        if self._separate_var_corr and not self._ewma_diagonal_only:
             self._corr_state = np.zeros((n_assets, n_assets))
+
+        if self._separate_var_corr and self.hac_lags is None:
             self._pair_obs_count = np.zeros((n_assets, n_assets), dtype=np.uint32)
 
         if self.assume_centered:
@@ -858,96 +878,81 @@ class RegimeAdjustedEWCovariance(BaseCovariance):
             self._regime_min_observations = self.regime_min_observations
 
         if self.hac_lags is not None:
-            self._return_buffer = deque(maxlen=self.hac_lags)
+            self._hac_state = np.zeros((n_assets, n_assets))
+            self._return_buffer = deque(maxlen=int(self.hac_lags))
         else:
             self._return_buffer = None
 
-    def _bias_correct_covariance(self) -> FloatArray:
-        """Return a bias-corrected output covariance.
+        if self._return_buffer is not None and self._separate_var_corr:
+            self._hac_var = np.zeros(n_assets)
+            self._standardized_return_buffer = deque(maxlen=self._return_buffer.maxlen)
 
-        For the direct path, applies the congruence transform to the raw
-        accumulator. For the separate var/corr path, bias-corrects variance
-        and correlation independently, then reconstructs covariance.
+    def _bias_correct_covariance(self) -> FloatArray:
+        """Return the bias-corrected output covariance matrix.
+
+        With separate half-lives, the HAC matrix is normalized by its own diagonal
+        because pairwise observation counts do not account for lagged products.
+
+        Returns
+        -------
+        covariance : ndarray of shape (n_assets, n_assets)
+            Bias-corrected covariance before applying the regime multiplier.
         """
         if not self._separate_var_corr:
-            covariance = self._cov.copy()
-            bc = np.where(
-                self._obs_count > 0,
-                1.0 / np.sqrt(np.maximum(1.0 - self._decay**self._obs_count, 1e-15)),
-                1.0,
-            )
-            covariance *= np.outer(bc, bc)
-            # NaN out inactive assets
-            inactive = ~self._is_active
-            if np.any(inactive):
-                covariance[inactive, :] = np.nan
-                covariance[:, inactive] = np.nan
-            return covariance
+            state = self._cov if self.hac_lags is None else self._hac_state
+            bc = 1.0 / np.sqrt(_ewma_weight_sum(self._decay, self._obs_count))
+            return state * np.outer(bc, bc)
 
-        # Separate var/corr path: bias-correct each independently
         n_assets = self.n_features_in_
         covariance = np.full((n_assets, n_assets), np.nan)
 
-        active = self._is_active & (self._obs_count > 0)
+        active = self._obs_count > 0
         if not np.any(active):
             return covariance
 
-        active_idx = np.where(active)[0]
+        active_idx = np.flatnonzero(active)
 
-        # Bias-correct variance
-        var_bc = self._var[active_idx].copy()
-        var_bc_factor = 1.0 / np.maximum(
-            1.0 - self._decay ** self._obs_count[active_idx], 1e-15
+        variance = self._var if self.hac_lags is None else self._hac_var
+        var_bc = variance[active_idx] / _ewma_weight_sum(
+            self._decay, self._obs_count[active_idx]
         )
-        var_bc *= var_bc_factor
-        std_bc = np.sqrt(np.maximum(var_bc, _NUMERICAL_THRESHOLD))
 
-        # Bias-correct correlation state using pairwise co-observation counts.
         ix = np.ix_(active_idx, active_idx)
-        corr_raw = self._corr_state[ix].copy()
-        corr_counts = self._pair_obs_count[ix]
-        corr_bc = 1.0 / np.maximum(1.0 - self._corr_decay**corr_counts, 1e-15)
-        corr_raw *= corr_bc
+        if self.hac_lags is None:
+            corr_bc = 1.0 / _ewma_weight_sum(self._corr_decay, self._pair_obs_count[ix])
+            corr_raw = self._corr_state[ix] * corr_bc
+        else:
+            corr_raw = self._hac_state if active.all() else self._hac_state[ix]
 
-        # Normalize to proper correlation matrix
-        diag_sqrt = np.sqrt(np.clip(np.diag(corr_raw), _NUMERICAL_THRESHOLD, None))
-        inv_diag_sqrt = 1.0 / diag_sqrt
-        corr = corr_raw * (inv_diag_sqrt[:, None] * inv_diag_sqrt[None, :])
-        corr = np.clip(corr, -1.0, 1.0)
-        corr = 0.5 * (corr + corr.T)
-        np.fill_diagonal(corr, 1.0)
-
-        covariance[ix] = corr_to_cov(corr, std_bc)
+        covariance[ix] = _reconstruct_dcc_covariance(corr_raw, var_bc)
         return covariance
 
     def _get_bias_corrected_cov_for_regime(self, regime_idx: IntArray) -> FloatArray:
-        """Return a bias-corrected covariance submatrix for STVU computation.
+        """Return a bias-corrected covariance submatrix for STVU calibration.
 
-        This helper is used only for STVU calibration, not for the final
-        `covariance_` output.
-
-        It applies exact per-asset variance bias correction to the internally
-        maintained `_cov` matrix. In the DCC path, the normalized correlation
-        already embedded in `_cov` is reused without pairwise pair-count
-        correction. This keeps STVU fast; exact pairwise correction is still
-        applied in :meth:`_bias_correct_covariance` for the final output.
-
-        For synchronous data, this is exact because the scalar correlation bias
-        cancels during normalization. For asynchronous data, off-diagonal
-        correlations are mildly shrunk towards zero for uneven pair histories,
-        affecting only transient STVU calibration.
+        STVU uses the previous EWMA estimate without HAC or pairwise bias correction.
 
         Parameters
         ----------
-        regime_idx : ndarray
+        regime_idx : ndarray of shape (n_regime_assets,)
             Indices of regime-eligible assets.
+
+        Returns
+        -------
+        covariance : ndarray of shape (n_regime_assets, n_regime_assets)
+            Bias-corrected covariance submatrix for the selected assets.
         """
-        cov_raw = self._cov[np.ix_(regime_idx, regime_idx)].copy()
-        bc = 1.0 / np.sqrt(
-            np.maximum(1.0 - self._decay ** self._obs_count[regime_idx], 1e-15)
-        )
-        cov_raw *= np.outer(bc, bc)
-        return cov_raw
+        state = self._corr_state if self._separate_var_corr else self._cov
+        if regime_idx.size != self.n_features_in_:
+            state = state[np.ix_(regime_idx, regime_idx)]
+
+        weight_sum = _ewma_weight_sum(self._decay, self._obs_count[regime_idx])
+        if not self._separate_var_corr:
+            bc = 1.0 / np.sqrt(weight_sum)
+            return state * np.outer(bc, bc)
+
+        var_bc = self._var[regime_idx] / weight_sum
+        return _reconstruct_dcc_covariance(state, var_bc)
 
     def _process_return_row(
         self,
@@ -970,79 +975,99 @@ class RegimeAdjustedEWCovariance(BaseCovariance):
         """
         valid = ~np.isnan(returns) & active_row
 
-        # Replace NaN with 0 so arithmetic doesn't propagate NaN
-        filled_returns = np.where(valid, returns, 0.0)
+        # We clear inactive assets' past returns before forming lagged products.
+        newly_inactive = ~active_row & (self._obs_count > 0)
+        if np.any(newly_inactive):
+            self._clear_inactive_assets(newly_inactive)
 
-        # Compute demeaned returns and update mean
-        if self.assume_centered:
-            ret = filled_returns
-        else:
-            # Fill NaN location entries with 0 (new assets start from 0 mean)
-            filled_location = np.where(np.isnan(self.location_), 0.0, self.location_)
-            # Deviation from LAGGED mean to avoid systematic downward bias
-            ret = filled_returns - filled_location
-            # Update mean for valid assets only (holiday: freeze)
-            self.location_ = np.where(
-                valid,
-                self._decay * filled_location + (1.0 - self._decay) * filled_returns,
-                self.location_,
+        innovation = np.where(valid, returns, 0.0)
+        if not self.assume_centered:
+            # We use the previous EWMA mean to avoid biasing the variance downward.
+            loc = np.where(np.isnan(self.location_), 0.0, self.location_)
+            innovation[valid] -= loc[valid]
+            self.location_[valid] = (
+                self._decay * loc[valid] + (1.0 - self._decay) * returns[valid]
             )
 
-        ret = np.where(valid, ret, 0.0)
-
-        # STVU update (one-step-ahead: uses previous state before covariance update)
-        self._update_regime(ret, valid, estimation_row)
-
-        # Compute outer product (with HAC correction if enabled)
-        outer_product = self._compute_hac_outer(ret)
-
-        pair_valid = np.outer(valid, valid)
-
-        if self._separate_var_corr:
-            self._update_var_corr(outer_product, valid, pair_valid)
-        else:
-            self._cov = np.where(
-                pair_valid,
-                self._decay * self._cov + (1.0 - self._decay) * outer_product,
-                self._cov,
-            )
+        # STVU uses the previous EWMA estimate and observation counts. The correlation
+        # update standardizes each return using the updated EWMA variance.
+        self._update_regime(innovation, valid, estimation_row)
         self._obs_count[valid] += 1
 
-        # Store returns in HAC buffer
+        if self._separate_var_corr or self._ewma_diagonal_only:
+            self._var = np.where(
+                valid,
+                self._decay * self._var + (1.0 - self._decay) * innovation**2,
+                self._var,
+            )
+
+        inv_std = None
+        if self._separate_var_corr:
+            has_var = valid & (self._var > _NUMERICAL_THRESHOLD)
+            weight_sum = _ewma_weight_sum(self._decay, self._obs_count[has_var])
+            inv_std = np.zeros_like(innovation)
+            inv_std[has_var] = np.sqrt(weight_sum / self._var[has_var])
+
+        if not self._ewma_diagonal_only and valid.any():
+            self._update_ewma_covariance(innovation, valid, inv_std)
+
         if self._return_buffer is not None:
-            buffered_ret = ret.copy()
-            buffered_ret[~valid] = np.nan
-            self._return_buffer.append(buffered_ret)
+            if inv_std is not None:
+                _update_hac_variance(
+                    self._hac_var, self._return_buffer, innovation, valid, self._decay
+                )
+                innovation = innovation * inv_std
+                return_buffer = self._standardized_return_buffer
+            else:
+                return_buffer = self._return_buffer
+            self._update_hac_covariance(innovation, valid, return_buffer)
 
-        # Track active/inactive transitions
-        newly_inactive = self._is_active & ~active_row
-        if np.any(newly_inactive):
-            self._cov[newly_inactive, :] = 0.0
-            self._cov[:, newly_inactive] = 0.0
-            self._obs_count[newly_inactive] = 0
-            if self._separate_var_corr:
-                self._var[newly_inactive] = 0.0
-                self._corr_state[newly_inactive, :] = 0.0
-                self._corr_state[:, newly_inactive] = 0.0
-                self._pair_obs_count[newly_inactive, :] = 0
-                self._pair_obs_count[:, newly_inactive] = 0
-            if not self.assume_centered:
-                self.location_[newly_inactive] = np.nan
-        self._is_active[:] = active_row
-
-    def _update_regime(
-        self,
-        ret: FloatArray,
-        valid: BoolArray,
-        estimation_row: BoolArray | None = None,
-    ) -> None:
-        """Compute STVU statistic using bias-corrected covariance and update
-        regime state. Only ready assets participate.
+    def _clear_inactive_assets(self, newly_inactive: BoolArray) -> None:
+        """Clear the history of assets that have just become inactive.
 
         Parameters
         ----------
-        ret : ndarray of shape (n_assets,)
-            Demeaned (or raw) return vector, zeroed for invalid assets.
+        newly_inactive : ndarray of bool of shape (n_assets,)
+            Inactive assets with at least one valid return since their last reset.
+        """
+        self._obs_count[newly_inactive] = 0
+        if not self.assume_centered:
+            self.location_[newly_inactive] = np.nan
+
+        if self._separate_var_corr or self._ewma_diagonal_only:
+            self._var[newly_inactive] = 0.0
+
+        if not self._ewma_diagonal_only:
+            state = self._corr_state if self._separate_var_corr else self._cov
+            state[newly_inactive, :] = 0.0
+            state[:, newly_inactive] = 0.0
+
+        if self._return_buffer is not None:
+            self._hac_state[newly_inactive, :] = 0.0
+            self._hac_state[:, newly_inactive] = 0.0
+            for past_innovation in self._return_buffer:
+                past_innovation[newly_inactive] = np.nan
+            if self._separate_var_corr:
+                self._hac_var[newly_inactive] = 0.0
+                for past_innovation in self._standardized_return_buffer:
+                    past_innovation[newly_inactive] = np.nan
+        elif self._separate_var_corr:
+            self._pair_obs_count[newly_inactive, :] = 0
+            self._pair_obs_count[:, newly_inactive] = 0
+
+    def _update_regime(
+        self,
+        innovation: FloatArray,
+        valid: BoolArray,
+        estimation_row: BoolArray | None = None,
+    ) -> None:
+        """Update the STVU regime state using the previous bias-corrected EWMA estimate.
+
+        Parameters
+        ----------
+        innovation : ndarray of shape (n_assets,)
+            Raw returns or deviations from the lagged EWMA mean, zeroed for invalid
+            observations.
 
         valid : ndarray of shape (n_assets,)
             Boolean mask of assets with valid returns and active status.
@@ -1050,85 +1075,82 @@ class RegimeAdjustedEWCovariance(BaseCovariance):
         estimation_row : ndarray of shape (n_assets,) or None
             Boolean mask restricting which assets contribute to STVU.
         """
-        ready = self._is_active & (self._obs_count >= self._min_observations)
-        regime_valid = valid & ready
+        raw_var = (
+            self._var
+            if self._separate_var_corr or self._ewma_diagonal_only
+            else np.diag(self._cov)
+        )
+        regime_valid = (
+            valid
+            & (self._obs_count >= self._min_observations)
+            & (raw_var > _NUMERICAL_THRESHOLD)
+        )
         if estimation_row is not None:
             regime_valid &= estimation_row
-        n_active = int(np.sum(regime_valid))
-
-        min_active = _MIN_ACTIVE_FOR_REGIME[self.regime_target]
-        if n_active < min_active:
+        active_idx = np.flatnonzero(regime_valid)
+        n_active = active_idx.size
+        if n_active < _MIN_ACTIVE_FOR_REGIME[self.regime_target]:
             return
 
-        active_idx = np.where(regime_valid)[0]
-        ret_active = ret[active_idx]
+        innovation_active = innovation[active_idx]
 
-        # Use bias-corrected covariance for calibrated STVU
-        cov_active = self._get_bias_corrected_cov_for_regime(active_idx)
-
-        try:
-            match self.regime_target:
-                case RegimeAdjustmentTarget.MAHALANOBIS:
-                    regime_statistic = squared_mahalanobis_dist(
-                        X=ret_active, covariance=cov_active
-                    )
-                case RegimeAdjustmentTarget.DIAGONAL:
-                    regime_statistic = squared_standardized_euclidean_dist(
-                        returns=ret_active, covariance=cov_active
-                    )
-                case RegimeAdjustmentTarget.PORTFOLIO:
-                    if self._regime_portfolio_weights is not None:
-                        w = self._regime_portfolio_weights[:, active_idx]
-                        row_sums = w.sum(axis=1)
-                        keep = row_sums > 0
-                        if not np.any(keep):
-                            return
-                        w = w[keep]
-                        w = w / w.sum(axis=1, keepdims=True)
-                    else:
-                        w = inverse_volatility_weights(cov_active)[np.newaxis, :]
-                    r_ptf = w @ ret_active
-                    var_ptf = np.sum((w @ cov_active) * w, axis=1)
-                    var_ptf = np.maximum(var_ptf, _NUMERICAL_THRESHOLD)
-                    regime_statistic = n_active * (r_ptf**2) / var_ptf
-        except (ValueError, np.linalg.LinAlgError):
-            # Submatrix not yet PD (late-listed asset); skip STVU update
-            return
-
-        # Dynamic kappa based on n_active
         match self.regime_target:
-            case RegimeAdjustmentTarget.MAHALANOBIS | RegimeAdjustmentTarget.DIAGONAL:
-                kappa = scs.digamma(0.5 * n_active) + np.log(2.0)
+            case RegimeAdjustmentTarget.MAHALANOBIS:
+                cov_active = self._get_bias_corrected_cov_for_regime(active_idx)
+                try:
+                    regime_statistic = squared_mahalanobis_dist(
+                        X=innovation_active, covariance=cov_active
+                    )
+                except (ValueError, np.linalg.LinAlgError):
+                    # A failed Cholesky decomposition leaves no usable distance.
+                    return
+            case RegimeAdjustmentTarget.DIAGONAL:
+                weight_sum = _ewma_weight_sum(self._decay, self._obs_count[active_idx])
+                if self._separate_var_corr:
+                    var_bc = raw_var[active_idx] / weight_sum
+                else:
+                    # This matches the diagonal of the single-half-life transform.
+                    var_bc = raw_var[active_idx] * (1.0 / np.sqrt(weight_sum)) ** 2
+                regime_statistic = np.sum((innovation_active / np.sqrt(var_bc)) ** 2)
             case RegimeAdjustmentTarget.PORTFOLIO:
-                kappa = np.log(n_active) + scs.digamma(0.5) + np.log(2.0)
+                cov_active = self._get_bias_corrected_cov_for_regime(active_idx)
+                if self._regime_portfolio_weights is not None:
+                    w = self._regime_portfolio_weights[:, active_idx]
+                    keep = np.any(w > 0, axis=1)
+                    if not np.any(keep):
+                        return
+                    w = w[keep]
+                    w = w / w.sum(axis=1, keepdims=True)
+                else:
+                    w = inverse_volatility_weights(cov_active)[np.newaxis, :]
+                r_ptf = w @ innovation_active
+                var_ptf = np.sum((w @ cov_active) * w, axis=1)
+                var_ptf = np.maximum(var_ptf, _NUMERICAL_THRESHOLD)
+                regime_statistic = n_active * (r_ptf**2) / var_ptf
 
-        # Transform STVU statistic for regime state EWMA.
-        # For PORTFOLIO with multiple portfolios, each per-portfolio statistic
-        # is transformed independently and then averaged. This preserves the
-        # correct expectation because E[mean(f(X_k))] = f_target when each
-        # X_k has the same marginal distribution.
+        # Each portfolio needs its own transformation because the square root and
+        # logarithm are nonlinear.
         stats = np.atleast_1d(regime_statistic)
         match self.regime_method:
             case RegimeAdjustmentMethod.RMS:
                 transformed_values = stats / n_active
             case RegimeAdjustmentMethod.FIRST_MOMENT:
                 sqrt_stats = np.sqrt(np.maximum(stats, 0.0))
-                match self.regime_target:
-                    case RegimeAdjustmentTarget.PORTFOLIO:
-                        denom = np.sqrt(n_active) * np.sqrt(2.0 / np.pi)
-                    case (
-                        RegimeAdjustmentTarget.MAHALANOBIS
-                        | RegimeAdjustmentTarget.DIAGONAL
-                    ):
-                        # E[chi_n] avoids the sqrt(n) bias for independent standard normal returns.
-                        # DIAGONAL calibration remains approximate with correlation,
-                        # non-Gaussian returns, or estimated variances.
-                        denom = np.sqrt(2.0) * np.exp(
-                            scs.gammaln(0.5 * (n_active + 1))
-                            - scs.gammaln(0.5 * n_active)
-                        )
+                if self.regime_target == RegimeAdjustmentTarget.PORTFOLIO:
+                    denom = np.sqrt(n_active) * np.sqrt(2.0 / np.pi)
+                else:
+                    # E[chi_n] avoids the sqrt(n) bias for independent standard normal
+                    # returns. DIAGONAL calibration is approximate for correlated or
+                    # non-Gaussian returns and estimated variances.
+                    denom = np.sqrt(2.0) * np.exp(
+                        scs.gammaln(0.5 * (n_active + 1)) - scs.gammaln(0.5 * n_active)
+                    )
                 transformed_values = sqrt_stats / denom
             case RegimeAdjustmentMethod.LOG:
+                if self.regime_target == RegimeAdjustmentTarget.PORTFOLIO:
+                    kappa = np.log(n_active) + scs.digamma(0.5) + np.log(2.0)
+                else:
+                    kappa = scs.digamma(0.5 * n_active) + np.log(2.0)
                 transformed_values = (
                     np.log(np.maximum(stats, _NUMERICAL_THRESHOLD)) - kappa
                 )
@@ -1143,102 +1165,139 @@ class RegimeAdjustedEWCovariance(BaseCovariance):
             )
         self._n_regime_observations += 1
 
-    def _update_var_corr(
-        self,
-        outer_product: FloatArray,
-        valid: BoolArray,
-        pair_valid: BoolArray,
+    def _update_ewma_covariance(
+        self, innovation: FloatArray, valid: BoolArray, inv_std: FloatArray | None
     ) -> None:
-        """Pairwise update of separate variance and correlation (DCC-style).
+        """Update the EWMA covariance or correlation state without HAC.
 
         Parameters
         ----------
-        outer_product : ndarray of shape (n_assets, n_assets)
-            HAC-adjusted outer product (or simple outer product).
+        innovation : ndarray of shape (n_assets,)
+            Raw returns or deviations from the lagged EWMA mean, zeroed for invalid
+            observations.
 
-        valid : ndarray of shape (n_assets,)
-            Boolean mask of assets with valid returns and active status.
+        valid : ndarray of bool of shape (n_assets,)
+            Active assets with valid returns at the current observation.
 
-        pair_valid : ndarray of shape (n_assets, n_assets)
-            Outer product of valid mask.
+        inv_std : ndarray of shape (n_assets,) or None
+            Inverse EWMA volatilities for separate half-lives, zero for assets at or
+            below the variance threshold. None for a single half-life.
         """
-        # Update variance (zero-seeded)
-        hac_var = np.maximum(np.diag(outer_product), 0.0)
-        self._var = np.where(
-            valid,
-            self._decay * self._var + (1.0 - self._decay) * hac_var,
-            self._var,
-        )
+        outer = np.outer(innovation, innovation)
+        if inv_std is None:
+            state = self._cov
+        else:
+            state = self._corr_state
+            outer *= inv_std
+            outer *= inv_std[:, None]
 
-        # Standardize outer product for correlation update
-        has_positive_var = valid & (self._var > _NUMERICAL_THRESHOLD)
-        guarded_var = np.where(has_positive_var, self._var, 1.0)
-        inv_std = np.where(has_positive_var, 1.0 / np.sqrt(guarded_var), 0.0)
-        outer_std = outer_product * (inv_std[:, None] * inv_std[None, :])
+        decay = self._corr_decay
+        outer *= 1.0 - decay
+        if valid.all():
+            state *= decay
+            state += outer
+            if self._separate_var_corr and self.hac_lags is None:
+                self._pair_obs_count += 1
+        else:
+            pair_valid = np.outer(valid, valid)
+            np.multiply(state, decay, out=state, where=pair_valid)
+            np.add(state, outer, out=state, where=pair_valid)
+            if self._separate_var_corr and self.hac_lags is None:
+                self._pair_obs_count[pair_valid] += 1
+            _repair_partial_ew_update(state, valid, self._obs_count, decay)
 
-        # Update correlation state (zero-seeded)
-        self._corr_state = np.where(
-            pair_valid,
-            self._corr_decay * self._corr_state + (1.0 - self._corr_decay) * outer_std,
-            self._corr_state,
-        )
-        self._pair_obs_count[pair_valid] += 1
-
-        # Reconstruct _cov from raw (uncorrected) state for internal bookkeeping.
-        # This is used only for symmetrization; output uses _bias_correct_covariance.
-        active = self._is_active & (self._var > 0)
-        if np.any(active):
-            active_idx = np.where(active)[0]
-            ix = np.ix_(active_idx, active_idx)
-
-            std_active = np.sqrt(self._var[active_idx])
-            corr_raw = self._corr_state[ix]
-
-            diag_vals = np.diag(corr_raw)
-            if np.all(diag_vals > _NUMERICAL_THRESHOLD):
-                diag_sqrt = np.sqrt(np.clip(diag_vals, _NUMERICAL_THRESHOLD, None))
-                inv_diag_sqrt = 1.0 / diag_sqrt
-                corr = corr_raw * (inv_diag_sqrt[:, None] * inv_diag_sqrt[None, :])
-                corr = np.clip(corr, -1.0, 1.0)
-                corr = 0.5 * (corr + corr.T)
-                np.fill_diagonal(corr, 1.0)
-                self._cov[ix] = corr_to_cov(corr, std_active)
-
-    def _compute_hac_outer(self, ret: FloatArray) -> FloatArray:
-        """Compute HAC-adjusted outer product using Newey-West (Bartlett kernel).
+    def _update_hac_covariance(
+        self, innovation: FloatArray, valid: BoolArray, return_buffer: deque[FloatArray]
+    ) -> None:
+        """Update the Bartlett matrix of exponentially weighted innovations in place.
 
         Parameters
         ----------
-        ret : ndarray of shape (n_assets,)
-            Current (possibly demeaned) return vector, zeroed for invalid assets.
+        innovation : ndarray of shape (n_assets,)
+            Current innovations, standardized when using separate half-lives and zeroed
+            for invalid observations.
 
-        Returns
-        -------
-        ndarray of shape (n_assets, n_assets)
-            HAC-adjusted outer product. If hac_lags is None, returns simple
-            outer product.
+        valid : ndarray of bool of shape (n_assets,)
+            Active assets with valid returns at the current observation.
+
+        return_buffer : deque of ndarray of shape (n_assets,)
+            Past innovations on the same scale as `innovation`, oldest first.
         """
-        outer = np.outer(ret, ret)
+        decay = self._corr_decay
+        lag_sum = _update_hac_buffer(return_buffer, innovation, valid, decay)
+        if not valid.any():
+            return
 
-        if self._return_buffer is None or len(self._return_buffer) == 0:
-            return outer
+        # EW weights decay only for assets with valid returns. An asset with a missing
+        # return can still contribute its past returns to the current lagged products.
+        if valid.all():
+            self._hac_state *= decay
+        else:
+            scale = np.where(valid, np.sqrt(decay), 1.0)
+            self._hac_state *= scale
+            self._hac_state *= scale[:, None]
 
-        for j, past_ret in enumerate(reversed(self._return_buffer), start=1):
-            w_j = 1.0 - j / (self.hac_lags + 1)  # ty: ignore[unsupported-operator]
-            # Zero out NaN entries in lagged returns for pairwise HAC
-            filled_past_ret = np.where(np.isnan(past_ret), 0.0, past_ret)
-            cross = np.outer(ret, filled_past_ret)
-            outer += w_j * (cross + cross.T)
-
-        return outer
+        # We split the lag-zero term equally between the two symmetric terms so one
+        # outer product suffices for all lags.
+        cross = np.outer(innovation, (1.0 - decay) * (0.5 * innovation + lag_sum))
+        self._hac_state += cross + cross.T
 
     def _reset(self) -> None:
-        """Reset fitted state."""
-        if hasattr(self, _FITTED_ATTR):
-            delattr(self, _FITTED_ATTR)
+        """Clear the fitted marker and optional state a refit may leave unused."""
+        for attr in (
+            _FITTED_ATTR,
+            "_cov",
+            "_var",
+            "_corr_state",
+            "_pair_obs_count",
+            "_hac_state",
+            "_hac_var",
+            "_standardized_return_buffer",
+        ):
+            if hasattr(self, attr):
+                delattr(self, attr)
 
     def __sklearn_tags__(self) -> sku.Tags:
         """Declare support for missing observations and inactive assets."""
         tags = super().__sklearn_tags__()
         tags.input_tags.allow_nan = True
         return tags
+
+
+def _reconstruct_dcc_covariance(
+    corr_state: FloatArray, variance: FloatArray
+) -> FloatArray:
+    """Reconstruct a covariance matrix from a DCC correlation state and variances.
+
+    Assets with `variance` or `corr_state` diagonal at or below
+    `_NUMERICAL_THRESHOLD` have their off-diagonal covariances set to zero.
+
+    Parameters
+    ----------
+    corr_state : ndarray of shape (n_assets, n_assets)
+        Raw or bias-corrected DCC correlation accumulator.
+
+    variance : ndarray of shape (n_assets,)
+        Per-asset variances.
+
+    Returns
+    -------
+    covariance : ndarray of shape (n_assets, n_assets)
+        Reconstructed covariance matrix.
+    """
+    variance = np.maximum(variance, 0.0)
+    diag_corr = np.diag(corr_state)
+    valid = (variance > _NUMERICAL_THRESHOLD) & (diag_corr > _NUMERICAL_THRESHOLD)
+
+    inv_diag_sqrt = np.zeros_like(diag_corr)
+    inv_diag_sqrt[valid] = 1.0 / np.sqrt(diag_corr[valid])
+
+    corr = corr_state * inv_diag_sqrt
+    corr *= inv_diag_sqrt[:, None]
+    np.clip(corr, -1.0, 1.0, out=corr)
+    corr = 0.5 * (corr + corr.T)
+    np.fill_diagonal(corr, 1.0)
+
+    cov = corr_to_cov(corr, np.sqrt(variance))
+    np.fill_diagonal(cov, variance)
+    return cov

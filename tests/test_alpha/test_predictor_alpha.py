@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 from sklearn import config_context
 from sklearn.base import BaseEstimator
+from sklearn.frozen import FrozenEstimator
 from sklearn.linear_model import Ridge, SGDRegressor
 
 from skfolio._constants import (
@@ -26,6 +27,22 @@ def _make_signal_model(**overrides):
     )
     kwargs.update(overrides)
     return PredictorAlpha(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "parameter",
+    [
+        "outlier_transformer",
+        "scoring_transformer",
+        "target_outlier_transformer",
+        "target_scoring_transformer",
+    ],
+)
+def test_frozen_alpha_transformers(alpha_deterministic_panel, parameter):
+    transformer = CSWinsorizer().fit(alpha_deterministic_panel["signal"])
+    model = _make_signal_model(**{parameter: FrozenEstimator(transformer)})
+    with pytest.raises(TypeError, match="frozen CSWinsorizer"):
+        model.fit(alpha_deterministic_panel)
 
 
 class MethodAwareDescriptor(BaseDescriptor):

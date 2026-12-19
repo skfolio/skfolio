@@ -188,7 +188,7 @@ class Population(list):
             )
         df = pd.concat(returns, axis=1, sort=False)
         # Sort index because pd.concat unsort NaNs at the end
-        df.sort_index(inplace=True)
+        df = df.sort_index()
         df.columns = deduplicate_names(names)
         return df
 
@@ -222,7 +222,7 @@ class Population(list):
             )
         df = pd.concat(cumulative_returns, axis=1, sort=False)
         # Sort index because pd.concat unsort NaNs at the end
-        df.sort_index(inplace=True)
+        df = df.sort_index()
         df.columns = deduplicate_names(names)
         return df
 
@@ -251,7 +251,7 @@ class Population(list):
             )
         df = pd.concat(drawdowns, axis=1)
         # Sort index because pd.concat unsort NaNs at the end
-        df.sort_index(inplace=True)
+        df = df.sort_index()
         df.columns = deduplicate_names(names)
         return df
 
@@ -436,7 +436,8 @@ class Population(list):
             The portfolio measure.
 
         q : float
-            The quantile value.
+            The quantile value between 0 and 1. For `q=0.5` and an even number
+            of portfolios, the lower of the two middle portfolios is returned.
 
         Returns
         -------
@@ -446,7 +447,8 @@ class Population(list):
         if not 0 <= q <= 1:
             raise ValueError("The quantile`q` must be between 0 and 1")
         sorted_portfolios = self.sort_measure(measure=measure, reverse=False)
-        k = max(0, int(np.round(len(sorted_portfolios) * q)) - 1)
+        n = len(sorted_portfolios)
+        k = min(n - 1, max(0, int(np.floor(n * q + 0.5)) - 1))
         return sorted_portfolios[k]
 
     def min_measure(
@@ -541,12 +543,9 @@ class Population(list):
             comp = ptf.composition
             if display_sub_ptf_name:
                 if isinstance(ptf, MultiPeriodPortfolio):
-                    comp.rename(
-                        columns={c: f"{ptf.name}_{c}" for c in comp.columns},
-                        inplace=True,
-                    )
+                    comp.columns = [f"{ptf.name}_{c}" for c in comp.columns]
             else:
-                comp.rename(columns={c: ptf.name for c in comp.columns}, inplace=True)
+                comp.columns = [ptf.name] * len(comp.columns)
             res.append(comp)
 
         df = pd.concat(res, axis=1)
@@ -592,14 +591,11 @@ class Population(list):
             )
             if display_sub_ptf_name:
                 if isinstance(ptf, MultiPeriodPortfolio):
-                    contribution.rename(
-                        columns={c: f"{ptf.name}_{c}" for c in contribution.columns},
-                        inplace=True,
-                    )
+                    contribution.columns = [
+                        f"{ptf.name}_{c}" for c in contribution.columns
+                    ]
             else:
-                contribution.rename(
-                    columns={c: ptf.name for c in contribution.columns}, inplace=True
-                )
+                contribution.columns = [ptf.name] * len(contribution.columns)
             res.append(contribution)
 
         df = pd.concat(res, axis=1)
@@ -650,7 +646,7 @@ class Population(list):
         df = pd.concat(rolling_measures, axis=1)
         df.columns = deduplicate_names(names)
         # Sort index because pd.concat unsort NaNs at the end
-        df.sort_index(inplace=True)
+        df = df.sort_index()
         return df
 
     def plot_distribution(

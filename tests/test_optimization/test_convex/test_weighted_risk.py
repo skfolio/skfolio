@@ -1,6 +1,7 @@
 """Compare weighted convex risk expressions with independent numerical references."""
 
 import numpy as np
+import pandas as pd
 import pytest
 from scipy.optimize import minimize_scalar
 from scipy.special import logsumexp
@@ -21,11 +22,17 @@ RISK_MEASURES = [
 def _risk_reference(returns, weights, risk_measure, beta=0.8):
     if weights is None:
         weights = np.full(len(returns), 1 / len(returns))
-    if risk_measure in [RiskMeasure.CVAR, RiskMeasure.EVAR]:
+    if risk_measure in [
+        RiskMeasure.CVAR,
+        RiskMeasure.EVAR,
+        RiskMeasure.WORST_REALIZATION,
+    ]:
         losses = -returns
     else:
         cumulative = np.cumsum(returns)
         losses = np.maximum.accumulate(np.r_[0, cumulative])[1:] - cumulative
+    if risk_measure in [RiskMeasure.WORST_REALIZATION, RiskMeasure.MAX_DRAWDOWN]:
+        return losses.max()
     positive = weights > 0
     losses, weights = losses[positive], weights[positive]
     weights = weights / weights.sum()
@@ -102,12 +109,14 @@ def test_weighted_fixed_allocation_risk(
     )
 
 
-def test_weighted_evar_preserves_transaction_cost_relaxation(
-    weighted_scenarios, fixed_return_distribution_prior
+@pytest.mark.filterwarnings("error:The EVaR problem will be relaxed")
+@pytest.mark.parametrize("optimizer", [MeanRisk, RiskBudgeting])
+def test_weighted_evar_includes_transaction_costs(
+    weighted_scenarios, fixed_return_distribution_prior, optimizer
 ):
     returns, weights = weighted_scenarios
     allocation = np.array([0.2, 0.3, 0.5])
-    model = MeanRisk(
+    model = optimizer(
         risk_measure=RiskMeasure.EVAR,
         prior_estimator=fixed_return_distribution_prior(
             weights @ returns, np.cov(returns.T), weights
@@ -120,12 +129,80 @@ def test_weighted_evar_preserves_transaction_cost_relaxation(
         evar_beta=0.8,
         solver_params={"tol_gap_abs": 1e-9, "tol_feas": 1e-9},
     )
-    with pytest.warns(UserWarning, match="EVaR problem will be relaxed"):
-        model.fit(returns)
-    expected = _risk_reference(returns @ allocation - 0.001, weights, RiskMeasure.EVAR)
+    model.fit(returns)
+    expected = _risk_reference(
+        returns @ allocation - 0.001 - 0.002, weights, RiskMeasure.EVAR
+    )
     np.testing.assert_allclose(
         model.problem_values_["risk"], expected, rtol=2e-5, atol=2e-8
     )
+    np.testing.assert_allclose(
+        model.problem_values_["objective"] / model.problem_values_["factor"],
+        expected,
+        rtol=2e-5,
+        atol=2e-8,
+    )
+
+
+@pytest.mark.parametrize(
+    "risk_measure",
+    [
+        RiskMeasure.WORST_REALIZATION,
+        RiskMeasure.CVAR,
+        RiskMeasure.EVAR,
+        RiskMeasure.MAX_DRAWDOWN,
+        RiskMeasure.AVERAGE_DRAWDOWN,
+        RiskMeasure.CDAR,
+        RiskMeasure.EDAR,
+        RiskMeasure.ULCER_INDEX,
+    ],
+)
+def test_active_net_risk_uses_actual_trades_and_fees(
+    weighted_scenarios, fixed_return_distribution_prior, risk_measure
+):
+    returns, probabilities = weighted_scenarios
+    X = pd.DataFrame(returns, columns=["A", "B", "C"])
+    holdings = np.array([0.2, 0.3, 0.5])
+    target = np.array([0.4, 0.4, 0.2])
+    fees = np.array([0.001, 0.002, 0.0005])
+    previous = {"A": 0.1, "B": 0.3, "C": 0.4, "sold": 0.2}
+    # The trade buys A and C and liquidates the entire position in "sold".
+    cost = 0.1 * 0.002 + 0.1 * 0.004 + 0.2 * 0.003
+    net_returns = returns @ (holdings - target) - cost - fees @ holdings
+    expected = _risk_reference(net_returns, probabilities, risk_measure)
+    model = MeanRisk(
+        objective_function=ObjectiveFunction.MAXIMIZE_RATIO,
+        risk_measure=risk_measure,
+        prior_estimator=fixed_return_distribution_prior(
+            [0.01, 0.02, 0.03], np.cov(returns.T), probabilities
+        ),
+        min_weights=holdings,
+        max_weights=holdings,
+        target_weights=target,
+        transaction_costs={"A": 0.002, "B": 0.001, "C": 0.004, "sold": 0.003},
+        previous_weights=previous,
+        management_fees=fees,
+        cvar_beta=0.8,
+        evar_beta=0.8,
+        cdar_beta=0.8,
+        edar_beta=0.8,
+    ).fit(X)
+    values = model.problem_values_
+    assert values["risk"] == pytest.approx(expected, rel=2e-5, abs=1e-8)
+    assert values["objective"] / values["factor"] == pytest.approx(
+        expected, rel=2e-5, abs=1e-8
+    )
+    model.set_params(
+        objective_function=ObjectiveFunction.MAXIMIZE_RETURN,
+        raise_on_failure=False,
+        **{f"max_{risk_measure.value}": [1.1 * expected, 0.9 * expected]},
+    )
+    with pytest.warns(UserWarning, match="infeasible"):
+        model.fit(X)
+    assert model.problem_values_[0]["risk"] == pytest.approx(
+        expected, rel=2e-5, abs=1e-8
+    )
+    assert model.problem_values_[1] is None
 
 
 @pytest.mark.parametrize("risk_measure", RISK_MEASURES)
@@ -211,6 +288,34 @@ def test_entropic_cone_tiny_probability(fixed_return_distribution_prior, risk_me
     np.testing.assert_allclose(
         model.problem_values_["risk"], expected, rtol=1e-5, atol=1e-9
     )
+    np.testing.assert_allclose(
+        model.problem_values_["objective"], expected, rtol=1e-5, atol=1e-9
+    )
+
+
+@pytest.mark.parametrize("risk_measure", [RiskMeasure.EVAR, RiskMeasure.EDAR])
+def test_entropic_risk_sweep_near_zero_confidence(
+    fixed_return_distribution_prior, risk_measure
+):
+    # A single loss on the last date gives EVaR and EDaR the same loss series.
+    returns = np.array([[0, 0], [0, 0], [-0.03, -0.03]])
+    beta = 1e-16
+    model = MeanRisk(
+        risk_measure=risk_measure,
+        objective_function=ObjectiveFunction.MAXIMIZE_RETURN,
+        prior_estimator=fixed_return_distribution_prior([0.001, 0.001], np.eye(2)),
+        min_return=[0.0, 0.0005],
+        min_weights=[0.5, 0.5],
+        max_weights=[0.5, 0.5],
+        evar_beta=beta,
+        edar_beta=beta,
+        raise_on_failure=False,
+    ).fit(returns)
+    assert model.error_ == [None, None]
+    for weights, values in zip(model.weights_, model.problem_values_, strict=True):
+        losses = -(returns @ weights)
+        expected = losses.mean() + losses.std() * np.sqrt(-2 * np.log1p(-beta))
+        assert values["risk"] == pytest.approx(expected, rel=0, abs=1e-13)
 
 
 @pytest.mark.parametrize(

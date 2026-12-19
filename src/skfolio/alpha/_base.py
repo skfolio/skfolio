@@ -127,12 +127,14 @@ class BaseAlphaDescriptorComposition(BaseDescriptorComposition, ABC):
             self.outlier_transformer,
             default=CSWinsorizer(),
             check_type=BaseCSTransformer,
+            allow_frozen=False,
         )
 
         self.scoring_transformer_ = check_estimator(
             self.scoring_transformer,
             default=CSStandardScaler(),
             check_type=BaseCSTransformer,
+            allow_frozen=False,
         )
 
     def _compute_scores(
@@ -214,7 +216,7 @@ class BaseAlphaDescriptorComposition(BaseDescriptorComposition, ABC):
             third_axis_labels=list(self.named_descriptors_),  # ty: ignore[invalid-argument-type]
             inactive_policy=InactivePolicy.IGNORE,
         )
-        return panel  # ty: ignore[invalid-return-type]
+        return panel  # ty: ignore[invalid-explicit-return]
 
     def _prepend_buffer(self, current: AssetPanel) -> AssetPanel:
         """Prepend pending rows to the current compact training panel."""

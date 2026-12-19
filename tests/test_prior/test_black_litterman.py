@@ -4,8 +4,15 @@ import numpy as np
 import pytest
 from sklearn import config_context
 
+from skfolio import RiskMeasure
 from skfolio.moments import ImpliedCovariance
-from skfolio.prior import BlackLitterman, EmpiricalPrior, TimeSeriesFactorModel
+from skfolio.optimization import MeanRisk
+from skfolio.prior import (
+    BlackLitterman,
+    EmpiricalPrior,
+    EntropyPooling,
+    TimeSeriesFactorModel,
+)
 from skfolio.utils.equations import equations_to_matrix
 
 
@@ -613,6 +620,32 @@ def test_black_litterman_factor_model(X, factors):
     assert model.return_distribution_.covariance.shape == (20, 20)
 
 
+def test_black_litterman_keeps_prior_sample_weight(X):
+    default_model = BlackLitterman(views=["AAPL == 0.001"]).fit(X)
+    assert default_model.return_distribution_.sample_weight is None
+
+    prior = EntropyPooling(cvar_views=["AMD == 0.12"])
+    model = BlackLitterman(views=["AAPL == 0.001"], prior_estimator=prior)
+    model.fit(X)
+    expected = model.prior_estimator_.return_distribution_.sample_weight
+    assert expected is not None
+    assert np.ptp(expected) > 0
+    np.testing.assert_array_equal(model.return_distribution_.sample_weight, expected)
+
+    # Downstream scenario-based optimization uses the forwarded sample weights
+    X_sub = X.iloc[-500:, :8]
+    opt_prior = MeanRisk(risk_measure=RiskMeasure.CVAR, prior_estimator=prior).fit(
+        X_sub
+    )
+    opt_bl = MeanRisk(
+        risk_measure=RiskMeasure.CVAR,
+        prior_estimator=BlackLitterman(views=["AAPL == 0.001"], prior_estimator=prior),
+    ).fit(X_sub)
+    opt_unweighted = MeanRisk(risk_measure=RiskMeasure.CVAR).fit(X_sub)
+    np.testing.assert_allclose(opt_bl.weights_, opt_prior.weights_, atol=1e-5)
+    assert not np.allclose(opt_bl.weights_, opt_unweighted.weights_, atol=1e-3)
+
+
 def test_metadata_routing(X, implied_vol):
     views = ["AAPL - BBY == 0.03 ", "MSFT == 0.06 "]
 
@@ -665,6 +698,21 @@ def test_black_litterman_view_confidences(X):
     assert np.linalg.norm(posterior.mu - prior_mu) < np.linalg.norm(
         ref.return_distribution_.mu - prior_mu
     )
+
+
+@pytest.mark.parametrize("view_confidences", [[1, 0], np.array([1.0, 0.0])])
+def test_black_litterman_view_confidences_zero(X, view_confidences):
+    views = ["AAPL - BBY == 0.03", "MSFT == 0.06"]
+    ref = BlackLitterman(views=views, view_confidences=[1.0, 0.0]).fit(X)
+    model = BlackLitterman(views=views, view_confidences=view_confidences).fit(X)
+    # Integer confidences give the same posterior and the input is not modified
+    np.testing.assert_almost_equal(
+        model.return_distribution_.mu, ref.return_distribution_.mu
+    )
+    np.testing.assert_almost_equal(
+        model.return_distribution_.covariance, ref.return_distribution_.covariance
+    )
+    np.testing.assert_array_equal(model.view_confidences, [1.0, 0.0])
 
 
 @pytest.mark.parametrize("view_confidences", [[1.5, 0.5], [-0.1, 0.5]])

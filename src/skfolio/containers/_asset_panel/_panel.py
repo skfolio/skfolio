@@ -6,8 +6,6 @@
 
 from __future__ import annotations
 
-import json
-import shutil
 from collections.abc import Collection, Generator, Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -26,9 +24,6 @@ from skfolio.containers._asset_panel._fields import (
     Field3D,
     FieldCategorical,
     InactivePolicy,
-    _as_observation_array,
-    _as_pickle_safe_array,
-    _validate_unique_labels,
 )
 from skfolio.containers._asset_panel._utils import (
     _as_field,
@@ -36,7 +31,6 @@ from skfolio.containers._asset_panel._utils import (
     _format_observation_range,
     _materialize_selector,
     _normalize_field_names,
-    _normalize_positional_selector,
     _positions_from_unique_labels,
     _raise_if_raw_replaces_typed_field,
     _selector_length,
@@ -45,15 +39,31 @@ from skfolio.containers._asset_panel._utils import (
     _validate_active_observations,
     _validate_field_against_axes,
     _validate_field_name,
+    _validate_field_shape,
 )
 from skfolio.containers._asset_panel._view import AssetPanelView
+from skfolio.containers._io import (
+    _decode_observations,
+    _encode_observations,
+    _prepare_save_directory,
+    _read_manifest,
+    _validate_save_directory,
+    _write_manifest,
+)
+from skfolio.containers._utils import (
+    _as_observation_array,
+    _as_pickle_safe_array,
+    _as_string_labels,
+    _normalize_positional_selector,
+    _observation_key,
+    _validate_unique_labels,
+)
 from skfolio.typing import AnyArray, ArrayLike, BoolArray, IntArray, StrArray
 
 __all__ = ["AssetPanel"]
 
 
-_METADATA_FILENAME = "_metadata.json"
-_SAVE_VERSION = 1
+_SAVE_VERSION = 2
 
 
 @dataclass(slots=True)
@@ -91,11 +101,12 @@ class AssetPanel(_BaseAssetPanel):
 
     observations : ndarray of shape (n_observations,)
         Unique observation labels for the sample axis. NumPy dtypes are preserved.
-        Object-dtype datetime-like labels are converted with NumPy, object-dtype string
-        labels are converted to strings and mixed object labels are rejected.
+        Dates with a timezone retain it and must share one timezone. Object-dtype
+        dates without a timezone are converted to NumPy datetimes. Mixed string and
+        non-string object labels are rejected.
 
     asset_names : ndarray of shape (n_assets,)
-        Unique asset labels. Object-dtype labels are converted to strings.
+        Unique string asset names. Object arrays containing strings are accepted.
 
     active_mask : boolean ndarray of shape (n_observations, n_assets), optional
         Boolean mask indicating whether each asset belongs to the universe at each
@@ -295,7 +306,7 @@ class AssetPanel(_BaseAssetPanel):
             _validate_field_name(name)
 
         self.observations = _as_observation_array(self.observations)
-        self.asset_names = _as_pickle_safe_array(self.asset_names)
+        self.asset_names = _as_string_labels(values=self.asset_names, name="assets")
         expected_shape = (self.n_observations, self.n_assets)
         if self.active_mask is None:
             self.active_mask = np.ones(expected_shape, dtype=np.bool_)
@@ -309,14 +320,11 @@ class AssetPanel(_BaseAssetPanel):
         # validate observations and assets
         if self.observations.ndim != 1:
             raise ValueError("observations must be a 1D array.")
-        if self.asset_names.ndim != 1:
-            raise ValueError("assets must be a 1D array.")
         if self.observations.shape != (self.n_observations,):
             raise ValueError(f"observations must have shape ({self.n_observations},).")
         if self.asset_names.shape != (self.n_assets,):
             raise ValueError(f"assets must have shape ({self.n_assets},).")
         _validate_unique_labels(self.observations, name="observations")
-        _validate_unique_labels(self.asset_names, name="assets")
 
         self._validate_masks_shape_and_type()
         self._enforce_estimation_mask_subset()
@@ -324,6 +332,11 @@ class AssetPanel(_BaseAssetPanel):
         if self._validate_on_init:
             for name, field in self.fields.items():
                 self._validate_field(name, field)
+        else:
+            for name, field in self.fields.items():
+                _validate_field_shape(
+                    name=name, field=field, expected_shape=expected_shape
+                )
         self._lock_masks()
 
     def __len__(self) -> int:
@@ -346,6 +359,7 @@ class AssetPanel(_BaseAssetPanel):
         key : str, int, slice or array-like
             If `key` is a string, return the underlying field array. Otherwise,
             interpret `key` as an observation selector and return an `AssetPanelView`.
+            `panel[rows, ...]` is equivalent to `panel[rows]`.
 
         Returns
         -------
@@ -353,15 +367,12 @@ class AssetPanel(_BaseAssetPanel):
             For a string key, the underlying field array (no copy). For an observation
             selector, an `AssetPanelView` whose field arrays are views into this panel.
         """
-        if isinstance(key, tuple):
-            raise TypeError(
-                "AssetPanel supports field access by name or one-dimensional "
-                "observation selectors. Use isel(..., assets=...) or "
-                "sel(..., assets=...) to select assets."
-            )
+        key = _observation_key(key)
         if isinstance(key, str):
             return self.fields[key].values
-        selector = _normalize_positional_selector(self.n_observations, key)
+        selector = _normalize_positional_selector(
+            length=self.n_observations, selector=key
+        )
         return AssetPanelView(owner=self, observation_selector=selector)
 
     def __setitem__(self, name: str, value: BaseField | ArrayLike) -> None:
@@ -517,12 +528,15 @@ class AssetPanel(_BaseAssetPanel):
             return a new panel.
         """
         observation_selector = _normalize_positional_selector(
-            self.n_observations, slice(None) if observations is None else observations
+            length=self.n_observations,
+            selector=slice(None) if observations is None else observations,
         )
         if assets is None:
             return AssetPanelView(owner=self, observation_selector=observation_selector)
 
-        asset_selector = _normalize_positional_selector(self.n_assets, assets)
+        asset_selector = _normalize_positional_selector(
+            length=self.n_assets, selector=assets
+        )
         return self._subset(
             observation_selector=observation_selector, asset_selector=asset_selector
         )
@@ -699,6 +713,9 @@ class AssetPanel(_BaseAssetPanel):
             Output format used when `fields` is not a single string. In long format,
             rows are indexed by `(observation, asset)` and filtered by `active_mask`.
             In wide format, columns are indexed by `(field, asset)`.
+            Both formats include `estimation_mask`. Wide format also includes
+            `active_mask`. A column name conflict raises `ValueError`.
+            Pass the field name as a string to export it separately.
 
         decode_categoricals : bool, default=True
             If `True`, categorical codes are decoded to labels.
@@ -850,10 +867,15 @@ class AssetPanel(_BaseAssetPanel):
     ) -> AssetPanel:
         """Forward fill NaN values along the observation axis.
 
+        For each asset, NaN values are filled only where `active_mask` is True.
+        Values are not carried forward across inactive observations. Inactive values
+        are left unchanged, regardless of the field's inactive policy.
+
         Parameters
         ----------
         fields : str or iterable of str
-            Numeric `Field2D` names to fill.
+            Names of fields to fill. Each field must be a `Field2D` with floating-point
+            values.
 
         limit : int or None, optional
             Maximum number of consecutive NaN values to fill. If `None`, all consecutive
@@ -868,12 +890,7 @@ class AssetPanel(_BaseAssetPanel):
         panel : AssetPanel
             Modified panel or copied panel.
         """
-        return self._fill(
-            fields,
-            method="ffill",
-            limit=limit,
-            inplace=inplace,
-        )
+        return self._fill(fields, method="ffill", limit=limit, inplace=inplace)
 
     def bfill(
         self,
@@ -884,10 +901,15 @@ class AssetPanel(_BaseAssetPanel):
     ) -> AssetPanel:
         """Backward fill NaN values along the observation axis.
 
+        For each asset, NaN values are filled only where `active_mask` is True.
+        Values are not carried backward across inactive observations. Inactive values
+        are left unchanged, regardless of the field's inactive policy.
+
         Parameters
         ----------
         fields : str or iterable of str
-            Numeric `Field2D` names to fill.
+            Names of fields to fill. Each field must be a `Field2D` with floating-point
+            values.
 
         limit : int or None, optional
             Maximum number of consecutive NaN values to fill. If `None`, all consecutive
@@ -902,12 +924,7 @@ class AssetPanel(_BaseAssetPanel):
         panel : AssetPanel
             Modified panel or copied panel.
         """
-        return self._fill(
-            fields,
-            method="bfill",
-            limit=limit,
-            inplace=inplace,
-        )
+        return self._fill(fields, method="bfill", limit=limit, inplace=inplace)
 
     def align_active_mask_to(self, fields: str | Iterable[str]) -> int:
         """Align active periods to valid field values.
@@ -940,7 +957,15 @@ class AssetPanel(_BaseAssetPanel):
         rows = np.arange(self.n_observations)[:, np.newaxis]
 
         for name in field_names:
-            valid = ~self.fields[name].missing_mask
+            field = self.fields[name]
+            if np.issubdtype(field.dtype, np.inexact):
+                valid = np.isfinite(field.values)
+            else:
+                valid = ~field.missing_mask
+
+            if field.ndim > 2:
+                component_axes = tuple(range(2, field.ndim))
+                valid = valid.all(axis=component_axes)
             valid_active = valid & new_active_mask
             has_active = new_active_mask.any(axis=0)
             has_valid = valid_active.any(axis=0)
@@ -991,8 +1016,8 @@ class AssetPanel(_BaseAssetPanel):
 
         The directory contains one `.npy` file per field, small metadata files for
         categorical and third-axis labels and a `_metadata.json` manifest.
-        Object-dtype axis labels and field metadata labels are converted to strings
-        so the panel is loaded with `allow_pickle=False`.
+        Timezone-aware observations retain their timezone when loaded. Object-dtype
+        field metadata labels are converted to strings. Files use `allow_pickle=False`.
         Field names must be unique ignoring case to keep saved files distinct on
         case-insensitive filesystems.
 
@@ -1003,30 +1028,17 @@ class AssetPanel(_BaseAssetPanel):
 
         overwrite : bool, default=False
             If `True`, replace an existing saved panel at `path`. Existing directories
-            that do not contain `_metadata.json` are never overwritten.
+            that do not contain a saved AssetPanel are never overwritten.
 
         Raises
         ------
         ValueError
             If `path` is a file or an existing directory that is not a saved panel,
-            or a field name is invalid or conflicts with another name ignoring case.
+            a field name is invalid or conflicts with another name ignoring case,
+            or the observations' timezone cannot be saved.
         """
         path = Path(path)
-        path_exists = path.exists()
-        if path_exists:
-            if path.is_file():
-                raise ValueError(f"Path '{path}' is a file, not a directory.")
-            if not (path / _METADATA_FILENAME).exists():
-                raise ValueError(
-                    f"Directory '{path}' exists but is not a saved AssetPanel "
-                    f"(missing {_METADATA_FILENAME})."
-                )
-            if not overwrite:
-                raise FileExistsError(
-                    f"Directory '{path}' already contains a saved AssetPanel. "
-                    "Use overwrite=True to replace it."
-                )
-
+        _validate_save_directory(path, overwrite=overwrite, container="AssetPanel")
         # Validate every field path before removing an existing saved panel.
         file_names: dict[str, str] = {}
         for name in self.fields:
@@ -1039,16 +1051,15 @@ class AssetPanel(_BaseAssetPanel):
                 )
             file_names[folded_name] = name
 
-        if path_exists:
-            shutil.rmtree(path)
-        path.mkdir(parents=True)
+        observations, timezone = _encode_observations(observations=self.observations)
+        _prepare_save_directory(path)
         fields_dir = path / "fields"
         fields_dir.mkdir()
         levels_dir = path / "levels"
         third_axis_dir = path / "third_axis"
 
-        np.save(path / "observations.npy", _as_pickle_safe_array(self.observations))
-        np.save(path / "assets.npy", _as_pickle_safe_array(self.asset_names))
+        np.save(path / "observations.npy", observations, allow_pickle=False)
+        np.save(path / "assets.npy", self.asset_names)
 
         active_mask_storage = "all_true"
         if not self.active_mask.all():
@@ -1089,16 +1100,17 @@ class AssetPanel(_BaseAssetPanel):
 
             field_metadata[name] = entry
 
-        metadata = {
-            "version": _SAVE_VERSION,
-            "n_observations": self.n_observations,
-            "n_assets": self.n_assets,
-            "active_mask": active_mask_storage,
-            "estimation_mask": estimation_mask_storage,
-            "fields": field_metadata,
-        }
-        with open(path / _METADATA_FILENAME, "w", encoding="utf-8") as f:
-            json.dump(metadata, f, indent=2)
+        _write_manifest(
+            path,
+            container="AssetPanel",
+            version=_SAVE_VERSION if timezone is not None else 1,
+            n_observations=self.n_observations,
+            n_assets=self.n_assets,
+            active_mask=active_mask_storage,
+            estimation_mask=estimation_mask_storage,
+            fields=field_metadata,
+            **({"observations_timezone": timezone} if timezone is not None else {}),
+        )
 
     @classmethod
     def load(
@@ -1126,28 +1138,24 @@ class AssetPanel(_BaseAssetPanel):
         -------
         panel : AssetPanel
             Loaded panel.
+
+        Notes
+        -----
+        Panels saved with numeric asset names require migration using an earlier skfolio
+        version. The asset names must be converted to strings before saving again.
         """
         path = Path(path)
-        metadata_path = path / _METADATA_FILENAME
-        if not metadata_path.exists():
-            raise FileNotFoundError(
-                f"Not a saved AssetPanel: '{path}' (missing {_METADATA_FILENAME})."
-            )
-
-        with open(metadata_path, encoding="utf-8") as f:
-            metadata = json.load(f)
-
-        if metadata["version"] > _SAVE_VERSION:
-            raise ValueError(
-                f"Unsupported AssetPanel format version {metadata['version']}."
-            )
+        metadata = _read_manifest(
+            path, container="AssetPanel", max_version=_SAVE_VERSION
+        )
 
         n_observations = metadata["n_observations"]
         n_assets = metadata["n_assets"]
-        observations = _as_observation_array(
-            np.load(path / "observations.npy", allow_pickle=False)
+        observations = _decode_observations(
+            observations=np.load(path / "observations.npy", allow_pickle=False),
+            timezone=metadata.get("observations_timezone"),
         )
-        assets = _as_pickle_safe_array(np.load(path / "assets.npy", allow_pickle=False))
+        assets = np.load(path / "assets.npy", allow_pickle=False)
 
         if metadata["active_mask"] == "all_true":
             active_mask = np.ones((n_observations, n_assets), dtype=np.bool_)
@@ -1356,22 +1364,21 @@ class AssetPanel(_BaseAssetPanel):
         """Fill floating 2D fields along observations."""
         field_names = [fields] if isinstance(fields, str) else list(fields)
         panel = self if inplace else self.copy()
+        replacements = {}
         for name in field_names:
             if name not in panel.fields:
                 raise KeyError(f"Field '{name}' not found.")
-            field = panel.fields[name]
+            # If a field is listed again, use the values from its previous fill.
+            field = replacements.get(name, panel.fields[name])
             if not isinstance(field, Field2D) or isinstance(field, FieldCategorical):
                 raise TypeError(f"{method} only supports numeric Field2D entries.")
             if not np.issubdtype(field.values.dtype, np.floating):
                 raise TypeError(f"{method} only supports floating Field2D entries.")
             values = _fill_2d(
-                field.values,
-                method=method,
-                limit=limit,
-                mask=panel.active_mask,
+                field.values, method=method, limit=limit, mask=panel.active_mask
             )
-            values[~panel.active_mask] = np.nan
-            panel.fields[name] = field.with_values(values)
+            replacements[name] = field.with_values(values)
+        panel.fields.update(replacements)
         return panel
 
 

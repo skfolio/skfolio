@@ -61,11 +61,13 @@ class SchurComplementary(_BaseSeriatedOptimization):
     smoothly interpolates from the heuristic divide-and-conquer allocation of HRP
     (`gamma = 0`) to the MVP solution (`gamma -> 1`).
 
-    The algorithm begins by computing a distance matrix and performing hierarchical
-    clustering, then applies seriation to reorder assets in the dendrogram so that
-    adjacent leaves have minimal distance.
+    By default, the algorithm begins by computing a distance matrix and performing
+    hierarchical clustering, then applies seriation to reorder assets in the dendrogram
+    so that adjacent leaves have minimal distance. It also supports
+    :class:`~skfolio.seriation.SpectralSeriation`, which orders assets directly from the
+    distance matrix without building a clustering tree.
 
-    Next, it uses recursive bisection: starting with the top-level cluster, each cluster
+    Next, it uses recursive bisection: starting with the ordered asset list, each cluster
     is split into two sub-clusters in a top-down traversal.
 
     For each sub-cluster, an augmented covariance matrix is built based on the Schur
@@ -128,12 +130,12 @@ class SchurComplementary(_BaseSeriatedOptimization):
         for spectral ordering with orientation carried across online updates.
 
     distance_from_prior : bool, default=True
-        If True, fit the distance estimator on the return scenarios produced by
-        the prior. With `CovarianceDistance(covariance_estimator="precomputed")`,
-        use the prior's covariance instead.
-
-        If False, use the `X` argument supplied to this optimizer's `fit(X)` or
-        `partial_fit(X)`, before the prior processes it.
+        If True, fit the distance estimator on the return scenarios produced by the
+        prior. With `CovarianceDistance(covariance_estimator="precomputed")`, use the
+        prior's covariance instead. Both inputs are restricted to investable assets. If
+        False, use the original `X` supplied to this optimizer's `fit(X)` or
+        `partial_fit(X)`. In a pipeline, `X` is the output of the preceding steps.
+        Precomputed covariance distances require True.
 
         During online learning, True refits the distance estimator on the prior's
         current scenarios or covariance at each update. False updates it from
@@ -142,13 +144,14 @@ class SchurComplementary(_BaseSeriatedOptimization):
         See :ref:`asset_seriation`.
 
     min_weights : float | dict[str, float] | array-like of shape (n_assets, ), default=0.0
-        Minimum assets weights (weights lower bounds). The default is 0.0 (no short
-        selling). Negative weights are not allowed. If a float is provided, it is
-        applied to each asset. `None` is equivalent to the default `0.0`. If a
-        dictionary is provided, its (key/value) pair must be the (asset name/asset
-        minimum weight) and the input `X` of the `fit` methods must be a DataFrame with
-        the asset names in columns. When using a dictionary, assets values that are not
-        provided are assigned the default  minimum weight of `0.0`.
+        Minimum asset weights (lower bounds). The default is 0.0 (no short selling).
+        Negative weights are not allowed. Lower bounds apply only to investable assets
+        and excluded assets receive zero weight. If a float is provided, it is applied
+        to each asset. `None` is equivalent to the default `0.0`. If a dictionary is
+        provided, its (key/value) pair must be the (asset name/asset minimum weight) and
+        the input `X` of the `fit` methods must be a DataFrame with the asset names in
+        columns. When using a dictionary, assets values that are not provided are
+        assigned the default minimum weight of `0.0`.
 
         Example:
 
@@ -240,12 +243,14 @@ class SchurComplementary(_BaseSeriatedOptimization):
         allocation.
 
     distance_estimator_ : BaseDistance or None
-        Fitted `distance_estimator`. None when `distance_from_prior=True` and
-        fewer than two assets are investable.
+        Fitted `distance_estimator`. Uses only investable assets when
+        `distance_from_prior=True`, and all assets in `X` otherwise. None when
+        `distance_from_prior=True` and fewer than two assets are investable.
 
     seriation_estimator_ : BaseSeriation
         Fitted ordering estimator. Its `ordering_` contains positions in the
-        full input schema. Hierarchical linkage diagnostics are available through
+        full input schema. When using :class:`~skfolio.seriation.HierarchicalSeriation`,
+        hierarchical linkage diagnostics are available through
         `seriation_estimator_.hierarchical_clustering_estimator_`.
 
     hierarchical_clustering_estimator_ : HierarchicalClustering or None
@@ -363,10 +368,11 @@ class SchurComplementary(_BaseSeriatedOptimization):
         self,
         gamma: float = 0.5,
         keep_monotonic: bool = True,
-        prior_estimator: BasePrior | None = None,
-        distance_estimator: BaseDistance | None = None,
+        prior_estimator: skt.Estimator[BasePrior] | None = None,
+        distance_estimator: skt.Estimator[BaseDistance] | None = None,
         # TODO remove deprecated hierarchical_clustering_estimator in v2.0
-        hierarchical_clustering_estimator: HierarchicalClustering | None = None,
+        hierarchical_clustering_estimator: skt.Estimator[HierarchicalClustering]
+        | None = None,
         min_weights: skt.MultiInput | None = 0.0,
         max_weights: skt.MultiInput | None = 1.0,
         transaction_costs: skt.MultiInput = 0.0,
@@ -376,7 +382,7 @@ class SchurComplementary(_BaseSeriatedOptimization):
         fallback: skt.Fallback = None,
         raise_on_failure: bool = True,
         *,
-        seriation_estimator: BaseSeriation | None = None,
+        seriation_estimator: skt.Estimator[BaseSeriation] | None = None,
         distance_from_prior: bool = True,
     ) -> None:
         super().__init__(
@@ -413,8 +419,11 @@ class SchurComplementary(_BaseSeriatedOptimization):
             to the distance estimator.
 
         **fit_params : dict
-            Metadata routed to the underlying estimators. Metadata supplied to
-            a distance fitted on prior scenarios must align with those scenarios.
+            Parameters passed to the underlying estimators. Requires
+            `enable_metadata_routing=True`. Panels and graph series must contain the
+            same observations as `X`. For distances fitted on prior return scenarios,
+            sample weights come from the prior and other arrays must match those
+            scenarios.
 
         Returns
         -------
@@ -446,9 +455,13 @@ class SchurComplementary(_BaseSeriatedOptimization):
             to the distance estimator.
 
         **fit_params : dict
-            Metadata routed to the underlying estimators. Requires metadata
-            routing to be enabled. Observation metadata is not forwarded to
-            distances fitted on the prior's return scenarios or covariance.
+            Parameters passed to the underlying estimators. Requires
+            `enable_metadata_routing=True`. Panels and graph series must contain the
+            new observations in `X`.
+            With `distance_from_prior=True`, the distance estimator accepts only sample
+            weights, `AssetPanel`, `AssetPanelView` and `GraphSeries` metadata. Sample
+            weights come from the prior. Distances fitted on the prior's covariance do
+            not accept additional fitting parameters.
 
         Returns
         -------
@@ -762,7 +775,7 @@ def _compute_weights(
         Regularization factor.
 
     sorted_assets : ndarray of shape (n_assets,)
-        Asset indices in dendrogram order.
+        Asset indices in the order produced by seriation.
 
     covariance : ndarray of shape (n_assets, n_assets)
         Asset covariance matrix.

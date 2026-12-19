@@ -7,12 +7,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
 import pandas as pd
 import scipy.special as scs
-import scipy.special as sp
 import sklearn as sk
 import sklearn.utils as sku
 import sklearn.utils.metadata_routing as skm
@@ -20,6 +20,7 @@ import sklearn.utils.parallel as skp
 import sklearn.utils.validation as skv
 
 import skfolio.measures as sm
+import skfolio.typing as skt
 from skfolio.base import BaseComposition
 from skfolio.prior._base import BasePrior
 from skfolio.prior._model import ReturnDistribution
@@ -48,10 +49,10 @@ class OpinionPooling(BasePrior, BaseComposition):
 
     Parameters
     ----------
-    estimators : list of (str, BasePrior)
-        A list of :ref:`prior estimators <prior>` representing opinions to be pooled
+    estimators : sequence of (str, BasePrior)
+        A sequence of :ref:`prior estimators <prior>` representing opinions to be pooled
         into a single consensus.
-        Each element of the list is defined as a tuple of string (i.e. name) and an
+        Each element of the sequence is defined as a tuple of string (i.e. name) and an
         estimator instance. Each must expose `sample_weight` such as in
         :class:`~skfolio.prior.EntropyPooling`.
 
@@ -236,18 +237,18 @@ class OpinionPooling(BasePrior, BaseComposition):
     >>> stressed_ptf = model.predict(stressed_dist)
     """
 
-    estimators_: list[BasePrior]
-    named_estimators_: dict[str, BasePrior]
+    estimators_: list[skt.Estimator[BasePrior]]
+    named_estimators_: dict[str, skt.Estimator[BasePrior]]
     opinion_probabilities_: FloatArray
-    prior_estimator_: BasePrior
+    prior_estimator_: skt.Estimator[BasePrior]
     n_features_in_: int
     feature_names_in_: StrArray
 
     def __init__(
         self,
-        estimators: list[tuple[str, BasePrior]],
+        estimators: Sequence[tuple[str, skt.Estimator[BasePrior]]],
         opinion_probabilities: list[float] | None = None,
-        prior_estimator: BasePrior | None = None,
+        prior_estimator: skt.Estimator[BasePrior] | None = None,
         is_linear_pooling: bool = True,
         divergence_penalty: float = 0.0,
         n_jobs: int | None = None,
@@ -271,7 +272,7 @@ class OpinionPooling(BasePrior, BaseComposition):
 
     def _validate_estimators(
         self,
-    ) -> tuple[tuple[str, ...], tuple[BasePrior, ...]]:
+    ) -> tuple[tuple[str, ...], tuple[skt.Estimator[BasePrior], ...]]:
         """Validate the `estimators` parameter.
 
         Returns
@@ -283,7 +284,7 @@ class OpinionPooling(BasePrior, BaseComposition):
         """
         if self.estimators is None or len(self.estimators) == 0:
             raise ValueError(
-                "Invalid 'estimators' attribute, 'estimators' should be a list"
+                "Invalid 'estimators' attribute, 'estimators' should be a nonempty sequence"
                 " of (string, estimator) tuples."
             )
         names, estimators = zip(*self.estimators, strict=True)
@@ -348,16 +349,19 @@ class OpinionPooling(BasePrior, BaseComposition):
     def get_metadata_routing(self) -> skm.MetadataRouter:
         """Get metadata routing for this estimator.
 
-        Routes metadata passed to `fit` to the `fit` method of each estimator in
-        `estimators`.
+        Routes metadata passed to `fit` to the `fit` method of `prior_estimator`
+        and each estimator in `estimators`.
 
         Returns
         -------
         routing : MetadataRouter
             Metadata routing configuration.
         """
-        router = skm.MetadataRouter(owner=self.__class__.__name__)
-        for name, estimator in self.estimators:
+        router = skm.MetadataRouter(owner=self.__class__.__name__).add(
+            prior_estimator=self.prior_estimator,
+            method_mapping=skm.MethodMapping().add(caller="fit", callee="fit"),
+        )
+        for name, estimator in self.estimators or ():
             router.add(
                 **{name: estimator},
                 method_mapping=skm.MethodMapping().add(caller="fit", callee="fit"),
@@ -454,15 +458,18 @@ class OpinionPooling(BasePrior, BaseComposition):
         if self.is_linear_pooling:
             sample_weight = opinion_probabilities @ sample_weights
         else:
+            active = opinion_probabilities != 0
             # let exact 0 in sample weights flow through
             with np.errstate(divide="ignore"):
-                u = opinion_probabilities @ np.log(sample_weights)
-                sample_weight = np.exp(u - sp.logsumexp(u))
+                u = opinion_probabilities[active] @ np.log(sample_weights[active])
+                sample_weight = np.exp(u - scs.logsumexp(u))
 
         self.opinion_probabilities_ = opinion_probabilities
         self.return_distribution_ = ReturnDistribution(
             mu=sm.mean(returns, sample_weight=sample_weight),  # ty: ignore[invalid-argument-type]
-            covariance=np.cov(returns, rowvar=False, aweights=sample_weight),
+            covariance=np.atleast_2d(
+                np.cov(returns, rowvar=False, aweights=sample_weight)
+            ),
             returns=returns,
             sample_weight=sample_weight,
         )
@@ -482,7 +489,11 @@ class OpinionPooling(BasePrior, BaseComposition):
                 f"does not match number of estimators ({n_opinions})."
             )
 
-        if np.any(opinion_probabilities < 0) or np.any(opinion_probabilities > 1):
+        if (
+            not np.all(np.isfinite(opinion_probabilities))
+            or np.any(opinion_probabilities < 0)
+            or np.any(opinion_probabilities > 1)
+        ):
             raise ValueError(
                 "The entries of `opinion_probabilities` must be between 0 and 1"
             )
@@ -504,9 +515,13 @@ class OpinionPooling(BasePrior, BaseComposition):
         if self.divergence_penalty == 0:
             return opinion_probabilities
 
-        consensus = opinion_probabilities @ sample_weights
-        divergences = np.sum(scs.rel_entr(sample_weights, consensus), axis=1)
-        opinion_probabilities = opinion_probabilities * np.exp(
-            -self.divergence_penalty * divergences
+        active = opinion_probabilities != 0
+        consensus = opinion_probabilities[active] @ sample_weights[active]
+        divergences = np.sum(scs.rel_entr(sample_weights[active], consensus), axis=1)
+        log_probs = (
+            np.log(opinion_probabilities[active])
+            - self.divergence_penalty * divergences
         )
-        return opinion_probabilities / opinion_probabilities.sum()
+        robust_probabilities = np.zeros_like(opinion_probabilities)
+        robust_probabilities[active] = np.exp(log_probs - scs.logsumexp(log_probs))
+        return robust_probabilities

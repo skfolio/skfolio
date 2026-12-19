@@ -22,8 +22,10 @@ from skfolio.optimization import (
     EqualWeighted,
     MeanRisk,
     ObjectiveFunction,
+    RiskBudgeting,
 )
-from skfolio.optimization.convex._mean_risk import _optimal_homogenization_factor
+from skfolio.optimization.convex._base import _scaled
+from skfolio.optimization.convex._utils import _ratio_normalization_target
 from skfolio.prior import (
     BlackLitterman,
     EmpiricalPrior,
@@ -184,45 +186,76 @@ def mean_risk_params_coef(request):
     return request.param
 
 
+def test_scale_expression():
+    parameter = cp.Parameter(value=1.0)
+    assert _scaled(parameter, cp.Constant(1)) is parameter
+    scaled = _scaled(parameter, cp.Constant(2))
+    parameter.value = 3.0
+    assert scaled.value == 6.0
+
+
 def test_cvx_cache(X):
     _n_observations, n_assets = X.shape
 
-    model = MeanRisk()
+    model = MeanRisk(
+        target_weights=np.full(n_assets, 1 / n_assets),
+        transaction_costs=0.001,
+        management_fees=0.0005,
+    )
     model.fit(X)
+    return_distribution = model.prior_estimator_.return_distribution_
     w = cp.Variable(n_assets)
     factor = cp.Constant(1)
     model._clear_models_cache()
-    res = model._cvx_drawdown(
-        return_distribution=model.prior_estimator_.return_distribution_,
-        w=w,
-        factor=factor,
+
+    active_weights = model._cvx_active_weights(w, factor)
+    assert model._cvx_active_weights(w, factor) is active_weights
+    active_returns = model._cvx_active_returns(return_distribution, w, factor)
+    assert model._cvx_active_returns(return_distribution, w, factor) is active_returns
+    costs_and_fees, _, _ = model._cvx_costs_and_fees(w, factor)
+    cached_costs_and_fees, _, _ = model._cvx_costs_and_fees(w, factor)
+    assert cached_costs_and_fees is costs_and_fees
+
+    drawdown, constraints = model._cvx_drawdown(return_distribution, w, factor)
+    assert isinstance(constraints, tuple) and constraints
+    cached_drawdown, cached_constraints = model._cvx_drawdown(
+        return_distribution, w, factor
     )
-    a = res[0]
-    assert len(res[1]) != 0
-    res = model._cvx_drawdown(
-        return_distribution=model.prior_estimator_.return_distribution_,
-        w=w,
-        factor=factor,
+    assert cached_drawdown is drawdown
+    assert cached_constraints is constraints
+
+    for risk_func in (model._max_drawdown_risk, model._cdar_risk):
+        _, risk_constraints = risk_func(return_distribution, w, factor)
+        assert risk_constraints[:-1] == list(constraints)
+
+    model.set_params(cdar_beta=1)
+    for risk_func in (
+        model._average_drawdown_risk,
+        model._cdar_risk,
+        model._ulcer_index_risk,
+    ):
+        _, risk_constraints = risk_func(return_distribution, w, factor)
+        assert risk_constraints == list(constraints)
+        risk_constraints.clear()
+        _, next_constraints = risk_func(return_distribution, w, factor)
+        assert next_constraints == list(constraints)
+
+    other_drawdown, other_constraints = model._cvx_drawdown(
+        return_distribution, -w, factor
     )
-    b = res[0]
-    assert len(res[1]) == 0
-    assert "__cvx_drawdown" in model._cvx_cache
-    assert hash(a) == hash(b)
+    assert other_drawdown is not drawdown
+    assert len(other_constraints) == len(constraints)
+    assert set(constraints).isdisjoint(other_constraints)
+
     model._clear_models_cache()
     assert len(model._cvx_cache) == 0
-    res = model._cvx_returns(
-        return_distribution=model.prior_estimator_.return_distribution_, w=w
-    )
+    res = model._cvx_returns(return_distribution, w)
     assert "_cvx_returns" in model._cvx_cache
-    res2 = model._cvx_returns(
-        return_distribution=model.prior_estimator_.return_distribution_, w=w
-    )
-    assert hash(res) == hash(res2)
+    res2 = model._cvx_returns(return_distribution, w)
+    assert res2 is res
     model._clear_models_cache()
-    res3 = model._cvx_returns(
-        return_distribution=model.prior_estimator_.return_distribution_, w=w
-    )
-    assert hash(res) != hash(res3)
+    res3 = model._cvx_returns(return_distribution, w)
+    assert res3 is not res
 
 
 def test_mean_risk_minimize_risk(
@@ -281,6 +314,32 @@ def test_mean_risk_drawdown_from_first_observation(X, risk_measure):
     )
 
 
+@pytest.mark.parametrize(
+    "max_drawdown,max_cdar,binding_measure",
+    [(0.01, 0.5, "max_drawdown"), (0.5, 0.01, "cdar")],
+)
+def test_mean_risk_joint_active_drawdown_limits(
+    X, max_drawdown, max_cdar, binding_measure
+):
+    target_weights = np.full(X.shape[1], 1 / X.shape[1])
+    model = MeanRisk(
+        objective_function=ObjectiveFunction.MAXIMIZE_RETURN,
+        target_weights=target_weights,
+        max_max_drawdown=max_drawdown,
+        max_cdar=max_cdar,
+        save_problem=True,
+    ).fit(X)
+
+    active_portfolio = Portfolio(X=X, weights=model.weights_ - target_weights)
+    assert active_portfolio.max_drawdown <= max_drawdown + 1e-7
+    assert active_portfolio.cdar <= max_cdar + 1e-7
+    assert getattr(active_portfolio, binding_measure) == pytest.approx(0.01, abs=1e-7)
+    constraints = model.problem_.constraints
+    assert len({id(c) for c in constraints}) == len(constraints)
+    # Both limits refer to one drawdown series, including its initial zero.
+    assert sum(v.shape == (len(X) + 1,) for v in model.problem_.variables()) == 1
+
+
 def test_mean_risk_minimize_risk_2(
     X_small,
     precisions,
@@ -330,7 +389,9 @@ def test_mean_risk_under_risk_and_return_constraint(
     )
 
     min_risk_model_ptf = min_risk_model.fit_predict(X)
-    risk_constraint = min_risk_model.problem_values_["risk"] * 1.05
+    # When cash is feasible, the minimum risk is zero. We want a positive cap
+    # so the two optimizations can reach the same point on the frontier.
+    risk_constraint = max(min_risk_model.problem_values_["risk"] * 1.05, 1e-7)
 
     # Maximize return under upper risk constraint
     max_return_model = MeanRisk(
@@ -587,6 +648,221 @@ def test_mean_risk_ratio_convergence(
     pop = model.fit_predict(X)
     expected_ratio = max([p.mean / getattr(p, risk_measure_verify) for p in pop])
     np.testing.assert_almost_equal(ratio, expected_ratio, 4)
+
+
+@pytest.mark.parametrize(
+    "squared_measure,root_measure",
+    [
+        (RiskMeasure.VARIANCE, RiskMeasure.STANDARD_DEVIATION),
+        (RiskMeasure.SEMI_VARIANCE, RiskMeasure.SEMI_DEVIATION),
+    ],
+)
+def test_mean_risk_ratio_squared_risk_limit(X, squared_measure, root_measure):
+    # A limit on a squared measure must bind like the same limit on its root.
+    tangency = MeanRisk(
+        objective_function=ObjectiveFunction.MAXIMIZE_RATIO
+    ).fit_predict(X)
+    root_limit = 0.9 * getattr(tangency, root_measure.value)
+    limit = root_limit**2
+
+    p = MeanRisk(
+        objective_function=ObjectiveFunction.MAXIMIZE_RATIO,
+        **{f"max_{squared_measure.value}": limit},
+    ).fit_predict(X)
+    p_root = MeanRisk(
+        objective_function=ObjectiveFunction.MAXIMIZE_RATIO,
+        **{f"max_{root_measure.value}": root_limit},
+    ).fit_predict(X)
+
+    assert getattr(tangency, squared_measure.value) > limit
+    assert getattr(p, squared_measure.value) <= limit * (1 + 1e-6)
+    np.testing.assert_almost_equal(p.weights, p_root.weights, 4)
+
+    # several limits at once
+    model = MeanRisk(
+        objective_function=ObjectiveFunction.MAXIMIZE_RATIO,
+        **{f"max_{squared_measure.value}": [limit, 0.8 * limit]},
+    )
+    population = model.fit_predict(X)
+    for p_i, limit_i in zip(population, [limit, 0.8 * limit], strict=True):
+        assert getattr(p_i, squared_measure.value) <= limit_i * (1 + 1e-6)
+
+
+@pytest.mark.parametrize("risk_aversion", [-1, np.nan, np.inf])
+def test_invalid_risk_aversion(X_tiny, risk_aversion):
+    model = MeanRisk(
+        objective_function=ObjectiveFunction.MAXIMIZE_UTILITY,
+        risk_measure=RiskMeasure.STANDARD_DEVIATION,
+        risk_aversion=risk_aversion,
+        max_variance=0.02**2,
+    )
+    with pytest.raises(ValueError, match="risk_aversion"):
+        model.fit(X_tiny)
+
+
+def test_zero_risk_aversion_maximizes_return(X_tiny):
+    model = MeanRisk(
+        objective_function=ObjectiveFunction.MAXIMIZE_UTILITY,
+        risk_measure=RiskMeasure.STANDARD_DEVIATION,
+        risk_aversion=0,
+        max_variance=0.02**2,
+    ).fit(X_tiny)
+    assert model.problem_values_["objective"] == pytest.approx(
+        X_tiny.mean().max(), abs=1e-8
+    )
+
+
+def test_mean_risk_shares_volatility_cone(X_tiny, fixed_return_distribution_prior):
+    prior = fixed_return_distribution_prior(
+        mu=np.array([0.01, 0.02]), covariance=0.01 * np.eye(2)
+    )
+    model = MeanRisk(
+        objective_function=ObjectiveFunction.MAXIMIZE_RETURN,
+        prior_estimator=prior,
+        max_variance=[0.0052, 0.0068],
+        max_standard_deviation=[0.09, np.sqrt(0.0058)],
+        save_problem=True,
+    ).fit(X_tiny.iloc[:, :2])
+
+    # The variance constraint binds first, then the standard deviation constraint.
+    np.testing.assert_allclose(model.weights_, [[0.4, 0.6], [0.3, 0.7]], atol=1e-6)
+    assert sum(isinstance(c, cp.SOC) for c in model.problem_.constraints) == 1
+
+
+def test_mean_risk_ratio_shares_nominal_variance_cone(
+    X_tiny, fixed_return_distribution_prior
+):
+    mu = np.array([0.01, 0.02])
+    covariance = 0.01 * np.eye(2)
+    prior = fixed_return_distribution_prior(mu=mu, covariance=covariance)
+    model = MeanRisk(
+        objective_function=ObjectiveFunction.MAXIMIZE_RATIO,
+        risk_measure=RiskMeasure.VARIANCE,
+        max_variance=[0.0052, 0.006],
+        max_standard_deviation=0.1,
+        prior_estimator=prior,
+        save_problem=True,
+    ).fit(X_tiny.iloc[:, :2])
+
+    # The tighter cap binds at 60% in the second asset. With the looser cap,
+    # the portfolio can reach the unconstrained maximum Sharpe ratio.
+    np.testing.assert_allclose(model.weights_[0], [0.4, 0.6], atol=1e-7)
+    weights = model.weights_[1]
+    sharpe = (mu @ weights) / np.sqrt(weights @ covariance @ weights)
+    max_sharpe = np.sqrt(mu @ np.linalg.solve(covariance, mu))
+    assert sharpe == pytest.approx(max_sharpe, abs=1e-9)
+    for weights, values, limit in zip(
+        model.weights_, model.problem_values_, model.max_variance, strict=True
+    ):
+        variance = weights @ covariance @ weights
+        assert variance <= limit + 1e-9
+        assert values["risk"] == pytest.approx(variance, abs=1e-9)
+    assert sum(isinstance(c, cp.SOC) for c in model.problem_.constraints) == 1
+
+
+@pytest.mark.parametrize(
+    "risk_measure", [RiskMeasure.VARIANCE, RiskMeasure.SEMI_VARIANCE]
+)
+@pytest.mark.parametrize(
+    "risk_limit",
+    [
+        pytest.param(np.array([1e-4, 2e-4], dtype=object), id="object-array"),
+        pytest.param(pd.Series([1e-4, 2e-4], dtype="Float64"), id="nullable-series"),
+        pytest.param(pd.array([1e-4, 2e-4], dtype="Float64"), id="nullable-array"),
+    ],
+)
+def test_mean_risk_ratio_squared_risk_limit_numeric_arrays(
+    X_tiny, risk_measure, risk_limit
+):
+    params = {
+        "objective_function": ObjectiveFunction.MAXIMIZE_RATIO,
+        "risk_measure": risk_measure,
+    }
+    limit_name = f"max_{risk_measure.value}"
+    reference = MeanRisk(**params, **{limit_name: [1e-4, 2e-4]}).fit(X_tiny)
+    model = MeanRisk(**params, **{limit_name: risk_limit}).fit(X_tiny)
+
+    np.testing.assert_allclose(model.weights_, reference.weights_, atol=1e-8)
+
+
+@pytest.mark.parametrize(
+    "limit_name", ["max_variance", "max_semi_variance", "max_cvar"]
+)
+@pytest.mark.parametrize(
+    "objective", [ObjectiveFunction.MAXIMIZE_RATIO, ObjectiveFunction.MINIMIZE_RISK]
+)
+@pytest.mark.parametrize(
+    "limit", [-0.01, np.inf, [0.01, np.nan], np.array([complex(0.01, np.nan)])]
+)
+def test_mean_risk_invalid_risk_limit(X_tiny, limit_name, objective, limit):
+    model = MeanRisk(objective_function=objective, **{limit_name: limit})
+    with (
+        config_context(assume_finite=True),
+        np.errstate(invalid="raise"),
+        pytest.raises(ValueError, match=rf"{limit_name}.*finite, non-negative"),
+    ):
+        model.fit(X_tiny)
+    assert model._cvx_cache == {}
+
+
+@pytest.mark.parametrize("limit_name", ["max_variance", "max_semi_variance"])
+def test_mean_risk_rejects_empty_squared_risk_limit(X_tiny, limit_name):
+    model = MeanRisk(**{limit_name: []})
+    with pytest.raises(
+        ValueError,
+        match=rf"Parameter arrays must be nonempty.*`{limit_name}` is empty",
+    ):
+        model.fit(X_tiny)
+
+
+@pytest.mark.parametrize("limit_name", ["max_variance", "max_semi_variance"])
+def test_mean_risk_rejects_2d_squared_risk_limit(X_tiny, limit_name):
+    model = MeanRisk(**{limit_name: [[0.01]]})
+    with pytest.raises(
+        ValueError, match=rf"`{limit_name}` must be a scalar or a 1D array"
+    ):
+        model.fit(X_tiny)
+
+
+@pytest.mark.parametrize(
+    "params,match",
+    [
+        ({"max_variance": -1}, "max_variance"),
+        ({"max_cvar": -1}, "max_cvar"),
+        ({"max_standard_deviation": -1e-12}, "max_standard_deviation"),
+        ({"max_cvar": [0.1, 0.2], "max_standard_deviation": [0.1]}, "same length"),
+        ({"max_cvar": [0.1, 0.2], "min_return": [-0.1]}, "same length"),
+    ],
+)
+def test_invalid_risk_limits_leave_online_batch_available_for_retry(
+    X_tiny, params, match
+):
+    initial_batch, next_batch = X_tiny.iloc[:-1], X_tiny.iloc[-1:]
+    model = _make_online_mean_risk().partial_fit(initial_batch)
+    prior_distribution = model.prior_estimator_.return_distribution_
+    model.set_params(**params)
+
+    with pytest.raises(ValueError, match=match):
+        model.partial_fit(next_batch)
+    assert model.prior_estimator_.return_distribution_ is prior_distribution
+    assert model._cvx_cache == {}
+
+    valid_params = {name: -0.1 if name == "min_return" else 0.1 for name in params}
+    model.set_params(**valid_params).partial_fit(next_batch)
+    reference = _make_online_mean_risk(**valid_params).partial_fit(initial_batch)
+    reference.partial_fit(next_batch)
+    np.testing.assert_allclose(model.weights_, reference.weights_)
+
+
+def test_mean_risk_zero_squared_risk_limits(X_tiny):
+    target = np.full(X_tiny.shape[1], 1 / X_tiny.shape[1])
+    model = MeanRisk(
+        objective_function=ObjectiveFunction.MAXIMIZE_RATIO,
+        target_weights=target,
+        max_variance=0.0,
+        max_semi_variance=0.0,
+    ).fit(X_tiny)
+    np.testing.assert_allclose(model.weights_, target, atol=1e-6)
 
 
 def test_mean_risk_feature_names_in_(X):
@@ -1528,8 +1804,8 @@ def test_mip_threshold_constraints_long_short(X, objective_function):
         [np.array([0, -2e-4, 3e-4]), 1e-3],
     ],
 )
-def test_optimal_homogenization_factor(mu, expected):
-    res = _optimal_homogenization_factor(mu)
+def test_ratio_normalization_target(mu, expected):
+    res = _ratio_normalization_target(mu)
     assert res == expected
 
 
@@ -1800,7 +2076,8 @@ def test_max_ratio_with_neg_f1(X):
     model.fit(X)
 
     with pytest.raises(
-        ValueError, match="Cannot optimize for Maximum Ratio with your current"
+        ValueError,
+        match=r"budget=1, no long-only portfolio can exceed risk_free_rate=0\.2500%",
     ):
         model = MeanRisk(
             objective_function=ObjectiveFunction.MAXIMIZE_RATIO, risk_free_rate=0.0025
@@ -1840,7 +2117,10 @@ def test_fallback(X):
     # Force an error by using an impossible constraint configuration
     model = MeanRisk(min_weights=1.0)
 
-    with pytest.raises(cp.error.SolverError, match="Solver 'CLARABEL' failed"):
+    with pytest.raises(
+        cp.error.SolverError,
+        match="Solver 'CLARABEL' reports that the optimization problem is infeasible",
+    ):
         model.fit(X)
 
     model = MeanRisk(
@@ -1855,7 +2135,7 @@ def test_fallback(X):
     assert model.fallback_chain_ == [
         (
             "MeanRisk(fallback=MeanRisk(min_weights=0.01), min_weights=1.0)",
-            "Solver 'CLARABEL' failed. Try another solver, or solve with solver_params=dict(verbose=True) for more information",
+            "Solver 'CLARABEL' reports that the optimization problem is infeasible: no solution satisfies all constraints. Review the constraints and input data",
         ),
         ("MeanRisk(min_weights=0.01)", "success"),
     ]
@@ -1880,7 +2160,7 @@ def test_raise_on_failure(X):
     assert model.fallback_chain_ is None
     assert (
         model.error_
-        == "Solver 'CLARABEL' failed. Try another solver, or solve with solver_params=dict(verbose=True) for more information"
+        == "Solver 'CLARABEL' reports that the optimization problem is infeasible: no solution satisfies all constraints. Review the constraints and input data"
     )
     assert model.n_features_in_ == 20
     np.testing.assert_array_equal(model.feature_names_in_, X.columns)
@@ -1903,7 +2183,7 @@ def test_raise_on_failure_multi(X):
     assert model.error_ == [
         None,
         None,
-        "Solver 'CLARABEL' failed with parameters 0.003. Try another solver, or solve with solver_params=dict(verbose=True) for more information",
+        "Solver 'CLARABEL' reports that the optimization problem is infeasible with parameters 0.003: no solution satisfies all constraints. Review the constraints and input data",
     ]
     assert model.fallback_ is None
     assert model.fallback_chain_ is None
@@ -1923,7 +2203,7 @@ def test_raise_on_failure_multi(X):
             assert isinstance(ptf, FailedPortfolio)
             assert (
                 ptf.optimization_error
-                == "Solver 'CLARABEL' failed with parameters 0.003. Try another solver, or solve with solver_params=dict(verbose=True) for more information"
+                == "Solver 'CLARABEL' reports that the optimization problem is infeasible with parameters 0.003: no solution satisfies all constraints. Review the constraints and input data"
             )
 
     assert pop.plot_measures(
@@ -1942,7 +2222,7 @@ def test_raise_on_failure_off_multi_all_fail(X):
     assert model.weights_ is None
     assert (
         model.error_
-        == "All 2 optimizations failed, with last optimization error Solver 'CLARABEL' failed with parameters 0.004. Try another solver, or solve with solver_params=dict(verbose=True) for more information"
+        == "All 2 optimizations failed, with last optimization error Solver 'CLARABEL' reports that the optimization problem is infeasible with parameters 0.004: no solution satisfies all constraints. Review the constraints and input data"
     )
     assert model.fallback_ is None
     assert model.fallback_chain_ is None
@@ -1970,7 +2250,7 @@ def test_raise_on_failure_off_multi_all_fail_fallback(X):
     assert model.fallback_chain_ == [
         (
             "MeanRisk(fallback=EqualWeighted(), min_return=[0.003, 0.004],\n         raise_on_failure=False)",
-            "All 2 optimizations failed, with last optimization error Solver 'CLARABEL' failed with parameters 0.004. Try another solver, or solve with solver_params=dict(verbose=True) for more information",
+            "All 2 optimizations failed, with last optimization error Solver 'CLARABEL' reports that the optimization problem is infeasible with parameters 0.004: no solution satisfies all constraints. Review the constraints and input data",
         ),
         ("EqualWeighted()", "success"),
     ]
@@ -1985,9 +2265,46 @@ def test_raise_on_failure_on_multi_all_fail(X):
     model = MeanRisk(min_return=[0.003, 0.004])
 
     with pytest.raises(
-        cp.error.SolverError, match="Solver 'CLARABEL' failed with parameters"
+        cp.error.SolverError,
+        match="Solver 'CLARABEL' reports that the optimization problem is infeasible with parameters",
     ):
         model.fit(X)
+
+
+def test_infeasible_problem_error_is_explicit(X):
+    # Lower bounds of 1.0 on 20 assets cannot sum to a budget of 1.
+    model = MeanRisk(min_weights=1.0)
+    with pytest.raises(ConvexOptimizationError) as caught:
+        model.fit(X)
+    message = str(caught.value)
+    assert "infeasible" in message
+    assert "Try another solver" not in message
+
+
+def test_solver_exception_after_infeasible_solve_is_not_reported_as_infeasible(
+    X, monkeypatch
+):
+    # In a sweep the same problem is re-solved, so after an infeasible first target
+    # the problem still has status "infeasible" if the solver raises on the next one.
+    original_solve = cp.Problem.solve
+    calls = []
+
+    def solve(problem, *args, **kwargs):
+        calls.append(problem)
+        if len(calls) == 2:
+            raise cp.SolverError("solver crashed")
+        return original_solve(problem, *args, **kwargs)
+
+    monkeypatch.setattr(cp.Problem, "solve", solve)
+    # A feasible last target keeps one error per target instead of a summary.
+    model = MeanRisk(min_return=[10, 11, 0.0001], raise_on_failure=False)
+    with pytest.warns(UserWarning):
+        model.fit(X)
+
+    assert len(calls) == 3
+    assert "is infeasible" in model.error_[0]
+    assert model.error_[1].startswith("Solver 'CLARABEL' failed")
+    assert model.error_[2] is None
 
 
 def test_fallback_with_raise_on_failure(X):
@@ -2000,7 +2317,7 @@ def test_fallback_with_raise_on_failure(X):
     assert model.fallback_chain_ == [
         (
             "MeanRisk(fallback=MeanRisk(), min_weights=1, raise_on_failure=False)",
-            "Solver 'CLARABEL' failed. Try another solver, or solve with solver_params=dict(verbose=True) for more information",
+            "Solver 'CLARABEL' reports that the optimization problem is infeasible: no solution satisfies all constraints. Review the constraints and input data",
         ),
         ("MeanRisk()", "success"),
     ]
@@ -2224,7 +2541,10 @@ class TestPartialFit:
         """partial_fit returns FailedPortfolio when solver failure is not raised."""
         model = _make_online_mean_risk(min_weights=1.0, raise_on_failure=False)
 
-        with pytest.warns(UserWarning, match="Solver 'CLARABEL' failed") as caught:
+        with pytest.warns(
+            UserWarning,
+            match="Solver 'CLARABEL' reports that the optimization problem is infeasible",
+        ) as caught:
             model.partial_fit(X)
 
         assert "The batch was consumed" in str(caught[0].message)
@@ -2232,7 +2552,10 @@ class TestPartialFit:
         assert model.problem_values_ is None
         assert model.fallback_ is None
         assert model.fallback_chain_ is None
-        assert "Solver 'CLARABEL' failed" in model.error_
+        assert (
+            "Solver 'CLARABEL' reports that the optimization problem is infeasible"
+            in model.error_
+        )
 
         ptf = model.predict(X)
         assert isinstance(ptf, FailedPortfolio)
@@ -2242,7 +2565,10 @@ class TestPartialFit:
         """A later successful partial_fit clears failure diagnostics."""
         model = _make_online_mean_risk(min_weights=1.0, raise_on_failure=False)
 
-        with pytest.warns(UserWarning, match="Solver 'CLARABEL' failed"):
+        with pytest.warns(
+            UserWarning,
+            match="Solver 'CLARABEL' reports that the optimization problem is infeasible",
+        ):
             model.partial_fit(X)
 
         model.set_params(min_weights=0.0)
@@ -2270,7 +2596,10 @@ class TestPartialFit:
         model.set_params(min_weights=1.0)
         failed_batch = X_tiny * 1.1
         if fallback is None:
-            with pytest.warns(UserWarning, match="Solver 'CLARABEL' failed"):
+            with pytest.warns(
+                UserWarning,
+                match="Solver 'CLARABEL' reports that the optimization problem is infeasible",
+            ):
                 model.partial_fit(failed_batch)
             assert isinstance(model.predict(X_tiny), FailedPortfolio)
         else:
@@ -2369,7 +2698,10 @@ class TestPartialFit:
         assert model.fallback_ == "previous_weights"
         assert model.fallback_chain_[-1] == ("previous_weights", "success")
         assert len(model.fallback_chain_) == 2
-        assert "Solver 'CLARABEL' failed" in model.fallback_chain_[0][1]
+        assert (
+            "Solver 'CLARABEL' reports that the optimization problem is infeasible"
+            in model.fallback_chain_[0][1]
+        )
 
         ptf = model.predict(X)
         assert isinstance(ptf, Portfolio) and not isinstance(ptf, FailedPortfolio)
@@ -2807,16 +3139,6 @@ def test_non_default_solver(X_tiny):
     np.testing.assert_almost_equal(np.sum(model.weights_), 1.0, 4)
 
 
-def test_unimplemented_fourth_moment_risks():
-    model = MeanRisk()
-    w = cp.Variable(2)
-    # Both methods raise a bare `NotImplementedError`, so there is no message to match.
-    with pytest.raises(NotImplementedError):
-        model._fourth_central_moment_risk(w=w, factor=cp.Constant(1))
-    with pytest.raises(NotImplementedError):
-        model._fourth_lower_partial_moment_risk(w=w, factor=cp.Constant(1))
-
-
 def test_mip_threshold_short_with_group_cardinalities(X_tiny):
     model = MeanRisk(
         min_weights=-0.5,
@@ -2885,6 +3207,86 @@ def test_efficient_frontier_with_negative_expected_returns(X_tiny):
         model.fit(X_tiny - 0.05)
 
 
+def test_efficient_frontier_reuses_fitted_estimators(X_tiny):
+    fitted = []
+
+    def constraint(w, optimizer):
+        fitted.append(
+            (
+                optimizer.prior_estimator_.return_distribution_,
+                optimizer.mu_uncertainty_set_estimator_.uncertainty_set_,
+                optimizer.covariance_uncertainty_set_estimator_.uncertainty_set_,
+            )
+        )
+        return w[0] <= 0.1
+
+    model = MeanRisk(
+        efficient_frontier_size=3,
+        mu_uncertainty_set_estimator=EmpiricalMuUncertaintySet(),
+        covariance_uncertainty_set_estimator=EmpiricalCovarianceUncertaintySet(),
+        add_constraints=constraint,
+    ).fit(X_tiny + 0.02)
+
+    assert len(fitted) == 3
+    for prior, mu_set, covariance_set in fitted:
+        assert prior is model.prior_estimator_.return_distribution_
+        assert mu_set is model.mu_uncertainty_set_estimator_.uncertainty_set_
+        assert (
+            covariance_set
+            is model.covariance_uncertainty_set_estimator_.uncertainty_set_
+        )
+
+
+@pytest.mark.parametrize(
+    "means, first_target",
+    [((0.1, 0.1), 0.1), ((0.1, 0.1005), 0.1002525), ((-0.02, 0.005), 0.00005)],
+    ids=["equal", "narrow", "mixed-sign"],
+)
+def test_efficient_frontier_matches_explicit_returns(means, first_target):
+    # Equal variances and zero covariance give the minimum-risk portfolio equal weights.
+    X = np.array([[0.01, 0], [-0.01, 0], [0, 0.01], [0, -0.01]]) + means
+    model = MeanRisk(scale_constraints=100, save_problem=True)
+    targets = np.linspace(first_target, max(means), 5)
+    explicit = clone(model).set_params(min_return=targets).fit(X)
+    frontier = model.set_params(efficient_frontier_size=len(targets)).fit(X)
+    np.testing.assert_allclose(frontier.weights_, explicit.weights_, atol=1e-7)
+    # Changing the target by one changes the scaled return constraint by 100.
+    (target,) = frontier.problem_.parameters()
+    (constraint,) = [c for c in frontier.problem_.constraints if c.parameters()]
+    residual = constraint.expr.value
+    target.value += 1
+    assert constraint.expr.value - residual == pytest.approx(100)
+
+
+def test_efficient_frontier_endpoint_failure_uses_fallback(X_tiny):
+    def constraint(w, model):
+        if model.objective_function == ObjectiveFunction.MAXIMIZE_RETURN:
+            return cp.sum(w) <= 0
+        return []
+
+    model = MeanRisk(
+        efficient_frontier_size=3, add_constraints=constraint, fallback=EqualWeighted()
+    ).fit(X_tiny)
+    assert isinstance(model.fallback_, EqualWeighted)
+    assert "infeasible" in model.fallback_chain_[0][1]
+
+    model.set_params(fallback=None, raise_on_failure=False)
+    with pytest.warns(UserWarning, match="infeasible"):
+        model.fit(X_tiny)
+    assert model.weights_ is None
+    assert "infeasible" in model.error_
+
+
+@pytest.mark.parametrize(
+    "limits", [{"min_return": [0.001]}, {"max_variance": [0.01, 0.02]}]
+)
+def test_efficient_frontier_requires_scalar_limits(X_tiny, limits):
+    model = MeanRisk(efficient_frontier_size=3, **limits)
+    with pytest.raises(ValueError, match="scalar"):
+        model.fit(X_tiny)
+    assert not hasattr(model, "prior_estimator_")
+
+
 @pytest.mark.parametrize(
     "params,error,match",
     [
@@ -2935,9 +3337,15 @@ def test_partial_fit_rejects_changed_invalid_objective(X_tiny):
 
 def test_partial_fit_solver_failure_raises(X_tiny):
     model = _make_online_mean_risk(min_weights=1.0)
-    with pytest.raises(cp.SolverError, match="Solver 'CLARABEL' failed"):
+    with pytest.raises(
+        cp.SolverError,
+        match="Solver 'CLARABEL' reports that the optimization problem is infeasible",
+    ):
         model.partial_fit(X_tiny)
-    assert "Solver 'CLARABEL' failed" in model.error_
+    assert (
+        "Solver 'CLARABEL' reports that the optimization problem is infeasible"
+        in model.error_
+    )
     assert model.problem_values_ is None
     assert model._cvx_cache == {}
 
@@ -2946,7 +3354,10 @@ def test_partial_fit_solver_failure_saves_problem(X_tiny):
     model = _make_online_mean_risk(
         min_weights=1.0, raise_on_failure=False, save_problem=True
     )
-    with pytest.warns(UserWarning, match="Solver 'CLARABEL' failed"):
+    with pytest.warns(
+        UserWarning,
+        match="Solver 'CLARABEL' reports that the optimization problem is infeasible",
+    ):
         model.partial_fit(X_tiny)
     assert model.weights_ is None
     assert isinstance(model.problem_, cp.Problem)
@@ -2984,7 +3395,10 @@ def test_failed_frontier_row_covers_full_schema(
         min_return=[0, 10],
         raise_on_failure=False,
     )
-    with pytest.warns(UserWarning, match="Solver 'CLARABEL' failed"):
+    with pytest.warns(
+        UserWarning,
+        match="Solver 'CLARABEL' reports that the optimization problem is infeasible",
+    ):
         model.fit(X)
     assert np.isfinite(model.weights_[0]).all()
     assert np.isnan(model.weights_[1]).all()
@@ -3153,3 +3567,138 @@ def test_covariance_uncertainty_variance_limit_maximize_ratio(X):
     ).fit(X)
     assert robust.weights_ @ cov @ robust.weights_ <= limit * (1 + 1e-3)
     np.testing.assert_allclose(robust.weights_, reference.weights_, atol=2e-3)
+
+
+def test_lifted_variance_ratio_with_target_and_binding_cap(X):
+    X = X.iloc[-400:, :6]
+    cov = X.cov().to_numpy()
+    target = np.zeros(X.shape[1])
+    target[int(np.argmin(X.mean().to_numpy()))] = 1.0
+    risk_free_rate = 0.0005
+
+    uncapped = MeanRisk(
+        objective_function=ObjectiveFunction.MAXIMIZE_RATIO,
+        target_weights=target,
+        risk_free_rate=risk_free_rate,
+    ).fit(X)
+    uncapped_active = uncapped.weights_ - target
+    limit = 0.5 * (uncapped_active @ cov @ uncapped_active)
+
+    reference = MeanRisk(
+        objective_function=ObjectiveFunction.MAXIMIZE_RATIO,
+        target_weights=target,
+        risk_free_rate=risk_free_rate,
+        max_standard_deviation=np.sqrt(limit),
+    ).fit(X)
+    robust = MeanRisk(
+        objective_function=ObjectiveFunction.MAXIMIZE_RATIO,
+        target_weights=target,
+        risk_free_rate=risk_free_rate,
+        max_variance=limit,
+        covariance_uncertainty_set_estimator=EmpiricalCovarianceUncertaintySet(
+            confidence_level=0
+        ),
+    ).fit(X)
+    active = robust.weights_ - target
+    assert robust.problem_values_["factor"] > 1.5
+    assert active @ cov @ active == pytest.approx(limit, rel=1e-3)
+    np.testing.assert_allclose(robust.weights_, reference.weights_, atol=2e-3)
+    assert robust.problem_values_["risk"] == pytest.approx(limit, rel=1e-3)
+
+
+def test_overwrite_expected_return_scalar_with_maximize_ratio(X_tiny):
+    model = MeanRisk(
+        objective_function=ObjectiveFunction.MAXIMIZE_RATIO,
+        risk_measure=RiskMeasure.STANDARD_DEVIATION,
+        risk_free_rate=0.0005,
+        overwrite_expected_return=lambda w: 0.002,
+    ).fit(X_tiny)
+    assert np.isfinite(model.weights_).all()
+    assert model.problem_values_["expected_return"] == pytest.approx(
+        0.002 / model.problem_values_["factor"]
+    )
+
+
+def test_first_lower_partial_moment_ignores_risk_free_rate(X):
+    X = X.iloc[-250:, :5]
+    mar = 0.0
+    rf = 0.002
+
+    ref = MeanRisk(
+        risk_measure=RiskMeasure.FIRST_LOWER_PARTIAL_MOMENT,
+        min_acceptable_return=mar,
+        risk_free_rate=0.0,
+        portfolio_params=dict(min_acceptable_return=mar),
+    ).fit(X)
+    with_rf = MeanRisk(
+        risk_measure=RiskMeasure.FIRST_LOWER_PARTIAL_MOMENT,
+        min_acceptable_return=mar,
+        risk_free_rate=rf,
+        portfolio_params=dict(min_acceptable_return=mar),
+    ).fit(X)
+
+    np.testing.assert_allclose(with_rf.weights_, ref.weights_, atol=1e-6)
+    ptf = with_rf.predict(X)
+    assert with_rf.problem_values_["risk"] == pytest.approx(
+        ptf.first_lower_partial_moment, rel=1e-5
+    )
+
+    rb_ref = RiskBudgeting(
+        risk_measure=RiskMeasure.FIRST_LOWER_PARTIAL_MOMENT,
+        min_acceptable_return=mar,
+        risk_free_rate=0.0,
+    ).fit(X)
+    rb_rf = RiskBudgeting(
+        risk_measure=RiskMeasure.FIRST_LOWER_PARTIAL_MOMENT,
+        min_acceptable_return=mar,
+        risk_free_rate=rf,
+    ).fit(X)
+    np.testing.assert_allclose(rb_rf.weights_, rb_ref.weights_, atol=1e-6)
+
+    max_flpm = 0.007
+    constrained_ref = MeanRisk(
+        objective_function=ObjectiveFunction.MAXIMIZE_RETURN,
+        max_first_lower_partial_moment=max_flpm,
+        min_acceptable_return=mar,
+        risk_free_rate=0.0,
+    ).fit(X)
+    constrained_rf = MeanRisk(
+        objective_function=ObjectiveFunction.MAXIMIZE_RETURN,
+        max_first_lower_partial_moment=max_flpm,
+        min_acceptable_return=mar,
+        risk_free_rate=rf,
+    ).fit(X)
+    np.testing.assert_allclose(
+        constrained_rf.weights_, constrained_ref.weights_, atol=1e-6
+    )
+
+    ratio_model = MeanRisk(
+        objective_function=ObjectiveFunction.MAXIMIZE_RATIO,
+        risk_measure=RiskMeasure.FIRST_LOWER_PARTIAL_MOMENT,
+        min_acceptable_return=mar,
+        risk_free_rate=0.0005,
+        portfolio_params=dict(min_acceptable_return=mar),
+    ).fit(X)
+    ratio_ptf = ratio_model.predict(X)
+    assert ratio_model.problem_values_["risk"] == pytest.approx(
+        ratio_ptf.first_lower_partial_moment, rel=1e-5
+    )
+
+
+@pytest.mark.parametrize("optimizer", [MeanRisk, RiskBudgeting])
+@pytest.mark.parametrize(
+    "name,risk_measure",
+    [
+        ("cvar_beta", RiskMeasure.CVAR),
+        ("evar_beta", RiskMeasure.EVAR),
+        ("cdar_beta", RiskMeasure.CDAR),
+        ("edar_beta", RiskMeasure.EDAR),
+    ],
+)
+@pytest.mark.parametrize("value", [-0.1, 1.5, np.nan, np.inf, "0.95"])
+def test_invalid_beta(X, optimizer, name, risk_measure, value):
+    model = optimizer(risk_measure=risk_measure, **{name: value})
+    with pytest.raises(
+        ValueError, match=rf"^{name} must be a finite number between 0 and 1"
+    ):
+        model.fit(X.iloc[-100:, :4])

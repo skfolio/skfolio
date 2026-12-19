@@ -421,7 +421,7 @@ class EntropyPooling(BasePrior):
 
     relative_entropy_: float
     effective_number_of_scenarios_: float
-    prior_estimator_: BasePrior
+    prior_estimator_: skt.Estimator[BasePrior]
     n_features_in_: int
     feature_names_in_: StrArray
 
@@ -435,7 +435,7 @@ class EntropyPooling(BasePrior):
 
     def __init__(
         self,
-        prior_estimator: BasePrior | None = None,
+        prior_estimator: skt.Estimator[BasePrior] | None = None,
         mean_views: list[str] | None = None,
         variance_views: list[str] | None = None,
         correlation_views: list[str] | None = None,
@@ -584,7 +584,9 @@ class EntropyPooling(BasePrior):
         self.effective_number_of_scenarios_ = np.exp(sts.entropy(sample_weight))
         self.return_distribution_ = ReturnDistribution(
             mu=sm.mean(self._returns, sample_weight=sample_weight),  # ty: ignore[invalid-argument-type]
-            covariance=np.cov(self._returns, rowvar=False, aweights=sample_weight),
+            covariance=np.atleast_2d(
+                np.cov(self._returns, rowvar=False, aweights=sample_weight)
+            ),
             returns=self._returns,
             sample_weight=sample_weight,
         )
@@ -824,7 +826,7 @@ class EntropyPooling(BasePrior):
                     / np.sqrt(self._covariance[i, i] * self._covariance[j, j])
                     * expression["multiplier"]
                 )
-                corr_view = np.clip(corr_view, 0 + 1e-8, 1 - 1e-8)
+                corr_view = np.clip(corr_view, -1 + 1e-8, 1 - 1e-8)
             views.append(
                 (
                     (asset_to_index[a] for a in res["assets"]),
@@ -835,8 +837,8 @@ class EntropyPooling(BasePrior):
 
         fix = np.zeros(n_assets, dtype=bool)
         for (i, j), op, corr_view in views:
-            if not 0 <= corr_view <= 1:
-                raise ValueError("Correlation views must be between 0 and 1.")
+            if not -1 <= corr_view <= 1:
+                raise ValueError("Correlation views must be between -1 and 1.")
             ai = self._returns[:, i] * self._returns[:, j]
             bi = mean[i] * mean[j] + corr_view * np.sqrt(variance[i] * variance[j])
             sign = 1 if op in [operator.eq, operator.lt, operator.le] else -1
@@ -1096,18 +1098,29 @@ class EntropyPooling(BasePrior):
         # We use TNC as it often outperforms L-BFGS-B on EP problems because
         # it builds (implicitly) true curvature information via Hessian-vector products,
         # whereas L-BFGS-B only ever uses a low-rank quasi-Newton approximation.
-        # We set stepmx=1 to avoid large solver defaults when the bounds are not None.
-        solver_params = (
-            self.solver_params
-            if self.solver_params is not None
-            else {
+        # Columns of `a` are already normalized to unit L2 norm in `_add_constraint`.
+        # We pass unit `scale` and zero `offset` so TNC does not rescale
+        # interval-bounded `fixed_equality` multipliers by `up - low = 2000`. Supplying
+        # `offset` explicitly also avoids an uninitialized-offset bug in SciPy < 1.18
+        # when `scale` is provided without `offset`.
+        # We set `stepmx=1` to avoid large solver defaults when bounds are present.
+        if self.solver_params is None:
+            solver_params = {
                 "maxfun": 5000,
                 "ftol": 1e-11,
                 "xtol": 1e-8,
                 "gtol": 1e-8,
                 "stepmx": 1,
+                "scale": np.ones_like(b),
+                "offset": np.zeros_like(b),
             }
-        )
+        else:
+            solver_params = dict(self.solver_params)
+            if (
+                solver_params.get("scale") is not None
+                and solver_params.get("offset") is None
+            ):
+                solver_params["offset"] = np.zeros_like(b)
 
         sol = sco.minimize(
             func,
@@ -1240,8 +1253,15 @@ class EntropyPooling(BasePrior):
                 }
             else:
                 measure_func = getattr(sm, str(measure.value))
+                kwargs = {}
+                if measure in (RiskMeasure.CVAR, ExtraRiskMeasure.VALUE_AT_RISK):
+                    kwargs["beta"] = getattr(self, f"{measure.value}_beta")
                 prior_values = {
-                    k: measure_func(self._returns[:, i])
+                    k: measure_func(
+                        self._returns[:, i],
+                        sample_weight=self._prior_sample_weight,
+                        **kwargs,
+                    )
                     for i, k in enumerate(assets)
                     if k in required_prior_assets
                 }

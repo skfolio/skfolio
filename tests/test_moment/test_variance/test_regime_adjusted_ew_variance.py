@@ -229,6 +229,171 @@ class TestRegimeAdjustedEWVarianceEdgeCases:
 
 
 class TestRegimeAdjustedEWVarianceHAC:
+    @pytest.mark.parametrize(
+        "hac_lags, n_missing_observations", [(1, 1), (3, 1), (3, 3)]
+    )
+    @pytest.mark.parametrize("half_life", [1, 23])
+    @pytest.mark.parametrize("assume_centered", [True, False])
+    @pytest.mark.parametrize("streaming", [False, True])
+    def test_hac_preserves_observation_lags(
+        self, hac_lags, n_missing_observations, half_life, assume_centered, streaming
+    ):
+        """Holidays count toward HAC lags regardless of other assets' returns."""
+        returns = np.full((n_missing_observations + 2, 1), np.nan)
+        returns[0, 0], returns[-1, 0] = 0.01, 0.02
+        original = returns.copy()
+        params = dict(
+            half_life=half_life,
+            hac_lags=hac_lags,
+            min_observations=1,
+            assume_centered=assume_centered,
+        )
+        model = RegimeAdjustedEWVariance(**params)
+        estimation_mask = np.zeros_like(returns, dtype=bool)
+        if streaming:
+            for t in range(len(returns)):
+                model.partial_fit(
+                    returns[t : t + 1], estimation_mask=estimation_mask[t : t + 1]
+                )
+        else:
+            model.fit(returns, estimation_mask=estimation_mask)
+
+        # Holidays advance Bartlett lags. The first return ages by just one valid
+        # observation, and demeaning uses the mean frozen across the holidays.
+        decay = 2.0 ** (-1.0 / half_life)
+        first = 0.01
+        last = 0.02 if assume_centered else 0.02 - (1.0 - decay) * first
+        weight = max(1.0 - (n_missing_observations + 1) / (hac_lags + 1), 0.0)
+        cross = 2 * weight * np.sqrt(decay) * first * last
+        expected = (decay * first**2 + last**2 + cross) / (1.0 + decay)
+        np.testing.assert_allclose(model.variance_, [expected], rtol=1e-12, atol=0)
+
+        # A finite, regime-excluded neighbor must not change the first asset.
+        panel = np.column_stack((returns[:, 0], np.full(len(returns), 0.03)))
+        mixed = RegimeAdjustedEWVariance(**params).fit(
+            panel, estimation_mask=np.zeros_like(panel, dtype=bool)
+        )
+        np.testing.assert_allclose(mixed.variance_[0], expected, rtol=1e-12, atol=0)
+        np.testing.assert_array_equal(returns, original)
+
+    @pytest.mark.parametrize("hac_lags", [None, 1, 3])
+    @pytest.mark.parametrize("assume_centered", [True, False])
+    def test_hac_holiday_freezes_variance_and_regime(self, hac_lags, assume_centered):
+        """Advancing the lag clock must not update holiday estimates or counts."""
+        model = RegimeAdjustedEWVariance(
+            half_life=1,
+            hac_lags=hac_lags,
+            min_observations=1,
+            regime_min_observations=1,
+            regime_multiplier_clip=None,
+            assume_centered=assume_centered,
+        ).fit([[0.01], [0.02], [-0.01], [0.015]])
+        variance = model.variance_.copy()
+        location = model.location_.copy()
+        counts = model._obs_count.copy()
+        multiplier = model.regime_multiplier_
+        model.partial_fit([[np.nan], [np.nan]])
+        np.testing.assert_array_equal(model.variance_, variance)
+        np.testing.assert_array_equal(model.location_, location)
+        np.testing.assert_array_equal(model._obs_count, counts)
+        assert model.regime_multiplier_ == multiplier
+
+    @pytest.mark.parametrize("hac_lags", [1, 3])
+    @pytest.mark.parametrize("assume_centered", [True, False])
+    def test_hac_inactive_observations_count_toward_lags(
+        self, hac_lags, assume_centered
+    ):
+        """Inactive finite returns expire old lags without entering the estimate."""
+        model = RegimeAdjustedEWVariance(
+            half_life=1,
+            hac_lags=hac_lags,
+            min_observations=1,
+            assume_centered=assume_centered,
+        ).fit([[0.01]])
+        inactive = np.full((hac_lags, 1), 1000.0)
+        model.partial_fit(inactive, active_mask=np.zeros_like(inactive, dtype=bool))
+        assert np.isnan(model.variance_[0])
+        # Relisting restarts the variance and mean from zero. The earlier return
+        # is outside the observation-indexed window, despite no intervening update.
+        model.partial_fit([[0.02]])
+        np.testing.assert_allclose(model.variance_, [0.02**2], rtol=1e-12, atol=0)
+
+    @pytest.mark.parametrize("assume_centered", [True, False])
+    def test_hac_reactivation_clears_buffered_history(self, assume_centered):
+        """Relisting within hac_lags matches a fresh listing without leaking old returns."""
+        X = np.array([[0.01, 0.02], [0.03, 0.04], [99.0, 0.02], [0.05, 0.03]])
+        relisting = np.ones_like(X, dtype=bool)
+        relisting[2, 0] = False
+        fresh_listing = relisting.copy()
+        fresh_listing[:3, 0] = False
+        est_mask = np.zeros_like(X, dtype=bool)
+
+        kwargs = dict(
+            half_life=20,
+            hac_lags=3,
+            min_observations=1,
+            assume_centered=assume_centered,
+        )
+        model_relist = RegimeAdjustedEWVariance(**kwargs).fit(
+            X, active_mask=relisting, estimation_mask=est_mask
+        )
+        model_fresh = RegimeAdjustedEWVariance(**kwargs).fit(
+            X, active_mask=fresh_listing, estimation_mask=est_mask
+        )
+
+        np.testing.assert_allclose(
+            model_relist.variance_, model_fresh.variance_, rtol=1e-13, atol=1e-15
+        )
+        np.testing.assert_allclose(
+            model_relist._var, model_fresh._var, rtol=1e-13, atol=1e-15
+        )
+        np.testing.assert_allclose(
+            model_relist.location_, model_fresh.location_, rtol=1e-13, atol=1e-15
+        )
+
+        # Streaming across inactivity and reactivation matches batch fit
+        inc = RegimeAdjustedEWVariance(**kwargs)
+        for sl in (slice(0, 2), slice(2, 3), slice(3, 4)):
+            inc.partial_fit(
+                X[sl], active_mask=relisting[sl], estimation_mask=est_mask[sl]
+            )
+        np.testing.assert_allclose(
+            inc.variance_, model_relist.variance_, rtol=1e-13, atol=1e-15
+        )
+
+    @pytest.mark.parametrize("regime_method", list(RegimeAdjustmentMethod))
+    def test_hac_does_not_affect_regime_multiplier(self, regime_method):
+        """Signed HAC increments change the reported variance independently of STVU."""
+        X = np.array([[0.01], [-0.01], [0.01], [-0.005]])
+        params = dict(half_life=1, regime_method=regime_method)
+        model_no_hac = RegimeAdjustedEWVariance(**params)
+        model_hac = RegimeAdjustedEWVariance(**params, hac_lags=1)
+        for returns in X:
+            model_no_hac.partial_fit(returns[None])
+            model_hac.partial_fit(returns[None])
+            assert model_hac.regime_multiplier_ == model_no_hac.regime_multiplier_
+            assert (
+                model_hac._n_regime_observations == model_no_hac._n_regime_observations
+            )
+
+        # The last contribution is negative, but the accumulated variance is positive.
+        weights = 0.5 ** np.arange(4, 0, -1)
+        y = X[:, 0] * np.sqrt(weights)
+        expected = y @ y + y[1:] @ y[:-1]
+        assert expected > 0
+        assert model_hac.variance_[0] == pytest.approx(
+            expected / weights.sum() * model_no_hac.regime_multiplier_**2
+        )
+
+    def test_hac_refit(self, X):
+        """Disabling HAC on refit matches a fresh fit with the default settings."""
+        model = RegimeAdjustedEWVariance(hac_lags=3).fit(X[:, :3])
+        model.set_params(hac_lags=None).fit(X)
+        fresh = RegimeAdjustedEWVariance().fit(X)
+        np.testing.assert_array_equal(model.variance_, fresh.variance_)
+        assert model.regime_multiplier_ == fresh.regime_multiplier_
+        assert not hasattr(model, "_hac_var")
+
     def test_hac_basic(self, X):
         """Test basic HAC (Newey-West) functionality."""
         model = RegimeAdjustedEWVariance(half_life=23, hac_lags=5)
@@ -974,6 +1139,19 @@ class TestRegimeAdjustedEWVarianceDegenerateInputs:
         model.fit(np.zeros((30, 3)))
         np.testing.assert_array_equal(model.variance_, np.zeros(3))
         assert model.regime_multiplier_ == 1.0
+
+    @pytest.mark.parametrize("hac_lags", [None, 2])
+    def test_zero_variance_excluded_until_next_observation(self, hac_lags):
+        """A first nonzero return updates variance before the asset can affect STVU."""
+        X = np.array([[0.01, 0.0], [0.02, 0.03]])
+        model = RegimeAdjustedEWVariance(
+            half_life=1,
+            hac_lags=hac_lags,
+            regime_method=RegimeAdjustmentMethod.RMS,
+            regime_multiplier_clip=None,
+        ).fit(X)
+        assert model.regime_multiplier_ == pytest.approx(2.0)
+        assert model.variance_[1] > 0
 
     def test_refit_resets_state(self, X):
         model = RegimeAdjustedEWVariance(half_life=11)

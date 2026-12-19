@@ -21,6 +21,7 @@ from skfolio.measures import ExtraRiskMeasure, RiskMeasure
 from skfolio.optimization._base import BaseOptimization
 from skfolio.optimization.hierarchical._utils import (
     _PortfolioRiskMixin,
+    _check_investable_weight_bounds,
     _convert_weight_bounds,
 )
 from skfolio.prior import BasePrior
@@ -264,17 +265,18 @@ class BaseHierarchicalOptimization(_PortfolioRiskMixin, BaseOptimization, ABC):
     `__init__` (no `*args` or `**kwargs`), following scikit-learn conventions.
     """
 
-    prior_estimator_: BasePrior
-    distance_estimator_: BaseDistance
-    hierarchical_clustering_estimator_: HierarchicalClustering
+    prior_estimator_: skt.Estimator[BasePrior]
+    distance_estimator_: skt.Estimator[BaseDistance]
+    hierarchical_clustering_estimator_: skt.Estimator[HierarchicalClustering]
 
     @abstractmethod
     def __init__(
         self,
         risk_measure: RiskMeasure | ExtraRiskMeasure = RiskMeasure.VARIANCE,
-        prior_estimator: BasePrior | None = None,
-        distance_estimator: BaseDistance | None = None,
-        hierarchical_clustering_estimator: HierarchicalClustering | None = None,
+        prior_estimator: skt.Estimator[BasePrior] | None = None,
+        distance_estimator: skt.Estimator[BaseDistance] | None = None,
+        hierarchical_clustering_estimator: skt.Estimator[HierarchicalClustering]
+        | None = None,
         min_weights: skt.MultiInput | None = 0.0,
         max_weights: skt.MultiInput | None = 1.0,
         transaction_costs: skt.MultiInput = 0.0,
@@ -318,7 +320,7 @@ class BaseHierarchicalOptimization(_PortfolioRiskMixin, BaseOptimization, ABC):
         max_weights : ndarray of shape (n_assets,)
             The weight upper bound 1D array.
         """
-        return _convert_weight_bounds(
+        min_weights, max_weights = _convert_weight_bounds(
             min_weights=self._clean_input(
                 self.min_weights,
                 n_assets=n_assets,
@@ -335,6 +337,10 @@ class BaseHierarchicalOptimization(_PortfolioRiskMixin, BaseOptimization, ABC):
             ),
             n_assets=n_assets,
         )
+        _check_investable_weight_bounds(
+            min_weights=min_weights, max_weights=max_weights
+        )
+        return min_weights, max_weights
 
     def get_metadata_routing(self) -> skm.MetadataRouter:
         """Get metadata routing for this estimator.

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import gc
 import math
+import operator
 import pickle
 import timeit
 import tracemalloc
@@ -23,8 +24,10 @@ from skfolio import (
     RatioMeasure,
     RiskMeasure,
 )
+from skfolio.containers import Graph, GraphSeries
 from skfolio.datasets import load_sp500_dataset
 from skfolio.optimization import MeanRisk
+from skfolio.portfolio import dependency_exposure
 from skfolio.portfolio._base import _MEASURES
 from skfolio.pre_selection import SelectKExtremes
 from skfolio.preprocessing import prices_to_returns
@@ -247,6 +250,22 @@ def test_portfolio_annualized_ratios_with_risk_free_rate(X, weights, risk_free_r
         )
 
 
+def test_portfolio_zero_risk_ratios():
+    returns = np.array([0.0, 0.01, 0.0, 0.02, 0.0])
+    portfolio = Portfolio(returns[:, None], weights=[1.0])
+
+    with np.errstate(divide="ignore"):
+        assert portfolio.calmar_ratio == np.inf
+        assert portfolio.cdar_ratio == np.inf
+        assert portfolio.edar_ratio == np.inf
+        assert portfolio.average_drawdown_ratio == np.inf
+        assert portfolio.drawdown_at_risk_ratio == np.inf
+        assert portfolio.value_at_risk_ratio == np.inf
+        assert portfolio.cvar_ratio == np.inf
+        assert portfolio.evar_ratio == np.inf
+        assert portfolio.worst_realization_ratio == np.inf
+
+
 def test_portfolio_deprecated_annualized_factor(X, weights):
     with pytest.warns(FutureWarning, match="annualized_factor"):
         portfolio = Portfolio(X=X, weights=weights, annualized_factor=12)
@@ -337,6 +356,70 @@ def test_portfolio_methods(X, weights):
     assert isinstance(portfolio.summary(), pd.Series)
     assert isinstance(portfolio.weights_dict, dict)
     assert isinstance(portfolio.previous_weights_dict, dict)
+
+
+def test_portfolio_summary_with_infinite_measures():
+    # Positive returns have no drawdown, so the drawdown ratios divide by zero.
+    returns = np.array([[0.01], [0.02], [0.005], [0.015]])
+    portfolio = Portfolio(returns, weights=[1.0])
+    raw = portfolio.summary(formatted=False)
+    non_finite = ~np.isfinite(raw.to_numpy(dtype=float))
+    assert non_finite.any()
+
+    formatted = portfolio.summary()
+    assert formatted.index.equals(raw.index)
+    for value, text in zip(raw[non_finite], formatted[non_finite], strict=True):
+        assert text == str(float(value))
+
+
+@pytest.mark.filterwarnings("error:The inplace keyword")
+@pytest.mark.parametrize("name", ["portfolio", "asset", "weight"])
+@pytest.mark.parametrize(
+    "weights, expected_assets, expected_weights",
+    [
+        ([0.5, 0.0, -0.25, 0.75], ["D", "A", "C"], [0.75, 0.5, -0.25]),
+        ([0.0, 0.0, 0.0, 0.0], [], []),
+    ],
+)
+def test_portfolio_composition(name, weights, expected_assets, expected_weights):
+    X = pd.DataFrame(np.arange(12).reshape(3, 4) / 100, columns=list("ABCD"))
+    portfolio = Portfolio(X=X, weights=weights, name=name)
+    expected = pd.DataFrame(
+        {name: np.array(expected_weights, dtype=float)},
+        index=pd.Index(expected_assets, name="asset"),
+    )
+
+    composition = portfolio.composition
+    pd.testing.assert_frame_equal(composition, expected)
+    composition.iloc[:, 0] = 0.0
+    pd.testing.assert_frame_equal(portfolio.composition, expected)
+
+
+def test_portfolio_plot_period_labels():
+    X = pd.DataFrame(
+        [[0.01, -0.02], [0.02, 0.01]],
+        index=pd.date_range("2024-01-02", periods=2),
+        columns=["A", "B"],
+    )
+    ptf = Portfolio(X=X, weights=[0.6, 0.4])
+    for fig in (
+        ptf.plot_composition(use_period_labels=True),
+        ptf.plot_contribution(
+            measure=RiskMeasure.STANDARD_DEVIATION, use_period_labels=True
+        ),
+    ):
+        assert fig.layout.xaxis.type == "category"
+        assert fig.layout.xaxis.title.text == "Period"
+        assert fig.layout.xaxis.labelalias == {ptf.name: "2024-01-02 - 2024-01-03"}
+
+    single = Portfolio(X=X.iloc[:1], weights=[0.6, 0.4], name="OneDay")
+    fig_single = single.plot_composition(use_period_labels=True)
+    assert fig_single.layout.xaxis.labelalias == {"OneDay": "2024-01-02"}
+
+    empty = Portfolio(X=X.iloc[:0], weights=[0.6, 0.4], name="Empty")
+    fig_empty = empty.plot_composition(use_period_labels=True)
+    assert fig_empty.layout.xaxis.labelalias is None
+    assert fig_empty.layout.xaxis.title.text == "Portfolio"
 
 
 def test_portfolio_magic_methods(X, weights):
@@ -1007,6 +1090,16 @@ def test_weights_per_observation(portfolio):
     )
 
 
+@pytest.mark.parametrize("dtype", [np.int64, np.float32, np.float64])
+def test_weights_per_observation_float_dtype(dtype):
+    portfolio = Portfolio(
+        X=pd.DataFrame([[0, 0], [0, 0]], columns=["A", "B"]),
+        weights=np.array([1, 0], dtype=dtype),
+    )
+    expected = pd.DataFrame({"A": [1.0, 1.0]})
+    pd.testing.assert_frame_equal(portfolio.weights_per_observation, expected)
+
+
 def test_sample_weight(portfolio, sample_weight):
     ref = portfolio.cvar
     portfolio.sample_weight = np.ones(len(sample_weight)) / len(sample_weight)
@@ -1558,6 +1651,30 @@ class TestPortfolioFactorAttribution:
         result = ptf.realized_attribution(fm)
         assert isinstance(result, Attribution)
 
+    @pytest.mark.parametrize("position", [0, 20, -1])
+    def test_realized_window_does_not_match_nat(
+        self, factor_model_and_portfolio, position
+    ):
+        from dataclasses import replace
+
+        from skfolio.portfolio._portfolio import _select_realized_observation_window
+
+        fm, _ = factor_model_and_portfolio
+        dates = (
+            pd.DatetimeIndex(fm.observations).tz_localize("America/New_York").to_numpy()
+        )
+        dates[position] = pd.NaT
+        fm = replace(fm, observations=dates)
+        if position == 20:
+            with pytest.raises(ValueError, match="inside the overlapping"):
+                _select_realized_observation_window(observations=dates, factor_model=fm)
+        else:
+            positions, selected = _select_realized_observation_window(
+                observations=dates, factor_model=fm
+            )
+            assert len(positions) == len(dates) - 1
+            assert not pd.isna(selected.observations).any()
+
     def test_realized_attribution_auto_aligns(self, factor_model_and_portfolio):
         """Factor model covers 60 obs, portfolio only first 30."""
         fm, ptf = factor_model_and_portfolio
@@ -1874,6 +1991,18 @@ class TestPortfolioValidation:
         ):
             Portfolio(X=X, weights=weights, foo=1)
 
+    def test_scalar_previous_weights(self, X, weights):
+        portfolio = Portfolio(X=X, weights=weights, previous_weights=0.05)
+        np.testing.assert_array_equal(
+            portfolio.previous_weights, np.full(len(weights), 0.05)
+        )
+        assert portfolio.turnover == pytest.approx(np.abs(weights - 0.05).sum())
+
+    @pytest.mark.parametrize("value", [np.nan, np.inf])
+    def test_non_finite_scalar_previous_weights(self, X, weights, value):
+        with pytest.raises(ValueError, match="previous_weights must be finite"):
+            Portfolio(X=X, weights=weights, previous_weights=value)
+
     def test_management_fees_from_dict(self, X, weights):
         portfolio = Portfolio(X=X, weights=weights, management_fees={"AAPL": 0.001})
         expected = np.zeros(X.shape[1])
@@ -1908,6 +2037,125 @@ class TestPortfolioComparison:
         assert (portfolio >= other) is (
             portfolio == other or portfolio.dominates(other)
         )
+
+
+class TestPortfolioArithmeticIdentities:
+    @pytest.mark.parametrize("operation", [operator.add, operator.sub])
+    @pytest.mark.parametrize(
+        "mismatch",
+        ["reversed_assets", "renamed_assets", "shifted_dates", "reversed_dates"],
+    )
+    def test_rejects_different_identities(self, operation, mismatch):
+        """Equal returns must not hide different holdings or dated observations."""
+        left_X = pd.DataFrame(
+            [[0.01, 0.01], [0.02, 0.02], [0.03, 0.03]],
+            columns=["A", "B"],
+            index=pd.date_range("2024-01-01", periods=3),
+        )
+        right_X = left_X.copy()
+        if mismatch == "reversed_assets":
+            right_X.columns = ["B", "A"]
+        elif mismatch == "renamed_assets":
+            right_X.columns = ["C", "D"]
+        elif mismatch == "shifted_dates":
+            right_X.index += pd.Timedelta(days=10)
+        else:
+            right_X.index = right_X.index[::-1]
+        left = Portfolio(left_X, weights=[1.0, 0.0])
+        right = Portfolio(right_X, weights=[1.0, 0.0])
+        left_before, right_before = left_X.copy(), right_X.copy()
+        # Otherwise the existing numerical X comparison could reject the fixture.
+        np.testing.assert_array_equal(left_X.to_numpy(), right_X.to_numpy())
+        field = "assets" if "assets" in mismatch else "observations"
+        with pytest.raises(ValueError, match=f"different `{field}`"):
+            operation(left, right)
+        pd.testing.assert_frame_equal(left_X, left_before)
+        pd.testing.assert_frame_equal(right_X, right_before)
+        np.testing.assert_array_equal(left.weights, [1.0, 0.0])
+        np.testing.assert_array_equal(right.weights, [1.0, 0.0])
+
+    @pytest.mark.parametrize("operation", [operator.add, operator.sub])
+    @pytest.mark.parametrize(
+        "representation",
+        [
+            "frame",
+            "array",
+            "mixed_defaults",
+            "nullable",
+            "nan_asset",
+            "pd_na_asset",
+            "nat_date",
+            "axis_names",
+            "timezones",
+            "tuple_assets",
+        ],
+    )
+    def test_preserves_matching_identities(self, operation, representation):
+        """Retain native label equality and independent portfolio returns."""
+        X = pd.DataFrame(
+            [[0.01, 0.03], [0.02, -0.01], [0.04, 0.02]],
+            columns=["A", "B"],
+            index=pd.date_range("2024-01-01", periods=3),
+        )
+        if representation == "array":
+            X = X.to_numpy()
+        elif representation == "mixed_defaults":
+            X.columns = ["x0", "x1"]
+            X.index = pd.RangeIndex(3)
+        elif representation == "nullable":
+            X = X.astype("Float64")
+        elif representation == "nan_asset":
+            X.columns = [np.nan, "B"]
+        elif representation == "pd_na_asset":
+            X.columns = pd.Index([pd.NA, "B"], dtype=object)
+        elif representation == "nat_date":
+            X.index = [pd.Timestamp("2024-01-01"), pd.NaT, pd.Timestamp("2024-01-03")]
+        elif representation == "timezones":
+            X.index = X.index.tz_localize("UTC")
+        elif representation == "tuple_assets":
+            X.columns = pd.MultiIndex.from_tuples([("sector", "A"), ("sector", "B")])
+        other_X = X.copy()
+        if representation == "mixed_defaults":
+            other_X = X.to_numpy()
+        elif representation == "axis_names":
+            other_X.index.name = "other dates"
+            other_X.columns.name = "other assets"
+        elif representation == "timezones":
+            other_X.index = other_X.index.tz_convert("America/New_York")
+        left = Portfolio(X, weights=[0.25, 0.75], name="left")
+        right = Portfolio(other_X, weights=[0.75, 0.25], name="right")
+        result = operation(left, right)
+        expected = (
+            [0.04, 0.01, 0.06] if operation is operator.add else [0.01, -0.015, -0.01]
+        )
+        np.testing.assert_allclose(result.returns, expected, atol=1e-15)
+        assert result.mean == pytest.approx(np.mean(expected), abs=1e-15)
+        pd.testing.assert_index_equal(pd.Index(result.assets), pd.Index(left.assets))
+        np.testing.assert_array_equal(result.observations, left.observations)
+        assert result.name == "left"
+
+    @pytest.mark.parametrize("operation", [operator.add, operator.sub])
+    @pytest.mark.parametrize("mismatch", ["reversed_assets", "renamed_assets"])
+    def test_rejects_different_assets_with_dict_previous_weights(
+        self, operation, mismatch
+    ):
+        """Report mismatched assets before comparing named previous_weights."""
+        left_X = pd.DataFrame(
+            [[0.01, 0.01], [0.02, 0.02]],
+            columns=["A", "B"],
+            index=pd.date_range("2024-01-01", periods=2),
+        )
+        right_X = left_X.copy()
+        if mismatch == "reversed_assets":
+            right_X.columns = ["B", "A"]
+            right_prev = {"A": 0.5}
+        else:
+            right_X.columns = ["C", "D"]
+            right_prev = {"C": 0.5}
+        left = Portfolio(left_X, weights=[1.0, 0.0], previous_weights={"A": 0.5})
+        right = Portfolio(right_X, weights=[1.0, 0.0], previous_weights=right_prev)
+        with pytest.raises(ValueError, match="different `assets`"):
+            operation(left, right)
 
 
 class TestPortfolioArithmeticErrors:
@@ -2016,3 +2264,118 @@ def test_failed_portfolio_floor_and_trunc_are_copies(X):
     for result in (math.floor(failed), math.trunc(failed)):
         assert isinstance(result, FailedPortfolio)
         assert result is not failed
+
+
+@pytest.mark.parametrize("weight_drift", [False, True])
+def test_portfolio_dependency_exposure_snapshot_and_history(weight_drift):
+    returns = pd.DataFrame(
+        [[1.0, 0], [0, 0], [0, 0]],
+        columns=["A", "B"],
+        index=pd.date_range("2025-01-02", periods=3),
+    )
+    portfolio = Portfolio(X=returns, weights=[0.5, 0.5], weight_drift=weight_drift)
+    graph = Graph.from_edges([("A", "S", 1), ("B", "T", 1)], nodes=["A", "B", "S", "T"])
+    unrelated_graph = Graph(np.zeros((1, 1)), nodes=["outside_window"])
+    dates = pd.date_range("2025-01-01", periods=5)
+    graphs = GraphSeries(
+        [unrelated_graph, graph, graph, graph, unrelated_graph], observations=dates
+    )
+    snapshot = portfolio.dependency_exposure(graph)
+    assert snapshot.loc["S", "total"] == 0.5
+    history = portfolio.dependency_exposure(graphs)
+    held_weights = (
+        np.array([[0.5, 0.5], [2 / 3, 1 / 3], [2 / 3, 1 / 3]])
+        if weight_drift
+        else np.full((3, 2), 0.5)
+    )
+    expected = dependency_exposure(
+        GraphSeries([graph] * 3, observations=returns.index),
+        asset_names=["A", "B"],
+        weights=held_weights,
+    )
+    pd.testing.assert_frame_equal(history, expected)
+    assert "outside_window" not in history.index.get_level_values("dependency")
+    selected = portfolio.dependency_exposure(graphs, nodes=["S"])
+    pd.testing.assert_frame_equal(selected, history.loc[(slice(None), ["S"]), :])
+
+
+@pytest.mark.parametrize("zone", ["America/New_York", "Asia/Tokyo"])
+@pytest.mark.parametrize("multi_period", [False, True])
+def test_timezone_aware_dependency_exposure(tmp_path, zone, multi_period):
+    dates = pd.date_range("2024-03-09", periods=5, tz=zone)
+    returns = pd.DataFrame(0.0, index=dates[1:-1], columns=["A", "B"])
+    if multi_period:
+        portfolio = MultiPeriodPortfolio(
+            [
+                Portfolio(X=returns.iloc[:1], weights=[0.4, 0.6]),
+                Portfolio(X=returns.iloc[1:], weights=[0.4, 0.6]),
+            ]
+        )
+    else:
+        portfolio = Portfolio(X=returns, weights=[0.4, 0.6])
+    graph = Graph.from_edges([("A", "S", 1)], nodes=["A", "B", "S"])
+    graphs = GraphSeries([graph] * len(dates), observations=dates)
+    graphs.save(tmp_path / "graphs")
+    history = portfolio.dependency_exposure(GraphSeries.load(tmp_path / "graphs"))
+    supplier = history.xs("S", level="dependency")
+    assert supplier.index.equals(returns.index)
+    np.testing.assert_allclose(supplier["total"], 0.4)
+    utc_graphs = GraphSeries([graph] * len(dates), observations=dates.tz_convert("UTC"))
+    np.testing.assert_array_equal(portfolio.dependency_exposure(utc_graphs), history)
+    naive_graphs = GraphSeries(
+        [graph] * len(dates), observations=dates.tz_localize(None)
+    )
+    with pytest.raises(ValueError, match="absent from GraphSeries"):
+        portfolio.dependency_exposure(naive_graphs)
+
+
+def test_portfolio_dependency_exposure_includes_small_positions():
+    portfolio = Portfolio(
+        X=pd.DataFrame([[0, 0], [0, 0]], columns=["A", "B"]), weights=[1 - 1e-8, 1e-8]
+    )
+    graph = Graph.from_edges([("B", "S", 1)], nodes=["A", "B", "S"])
+    assert portfolio.dependency_exposure(graph).loc["S", "total"] == 1e-8
+    history = portfolio.dependency_exposure(GraphSeries([graph, graph]))
+    np.testing.assert_array_equal(
+        history.xs("S", level="dependency")["total"], [1e-8, 1e-8]
+    )
+    missing_graph = Graph(np.zeros((1, 1)), nodes=["A"])
+    with pytest.raises(ValueError, match="B"):
+        portfolio.dependency_exposure(missing_graph)
+
+
+def test_portfolio_dependency_exposure_observation_alignment():
+    graph = Graph.from_edges([("A", "S", 1)], nodes=["A", "S"])
+    other = Graph.from_edges([("A", "T", 1)], nodes=["A", "T"])
+    portfolio = Portfolio(
+        X=pd.DataFrame([[0], [0]], index=[2, 2], columns=["A"]), weights=[1]
+    )
+    repeated = portfolio.dependency_exposure(
+        GraphSeries([graph, other], observations=[2, 2])
+    )
+    np.testing.assert_array_equal(repeated["total"], [1, 1, 0, 1, 0, 1])
+    unique = portfolio.dependency_exposure(
+        GraphSeries([other, graph], observations=[3, 2])
+    )
+    np.testing.assert_array_equal(unique["total"], [1, 1, 1, 1])
+    with pytest.raises(ValueError, match="must be unique"):
+        portfolio.dependency_exposure(GraphSeries([graph] * 3, observations=[1, 2, 2]))
+    with pytest.raises(ValueError, match="absent from GraphSeries"):
+        portfolio.dependency_exposure(GraphSeries([graph, graph], observations=[1, 3]))
+
+
+def test_failed_portfolio_dependency_exposure():
+    failed = FailedPortfolio(X=pd.DataFrame([[0], [0]], columns=["A"]))
+    graph = Graph.from_edges([("A", "S", 1)], nodes=["A", "S"])
+    assert failed.dependency_exposure(graph).isna().all().all()
+    assert failed.dependency_exposure(GraphSeries([graph, graph])).isna().all().all()
+
+
+def test_dependency_exposure_truncates_missing_observations():
+    portfolio = Portfolio(
+        X=pd.DataFrame(0, index=range(100), columns=["A"]), weights=[1]
+    )
+    graph = Graph(np.zeros((1, 1)), nodes=["A"])
+    graphs = GraphSeries([graph], observations=[100])
+    with pytest.raises(ValueError, match=r"\(100\): \[0, 1, 2, 3, 4\]\.\.\."):
+        portfolio.dependency_exposure(graphs)
