@@ -24,7 +24,6 @@ from skfolio.utils.tools import (
     _validate_non_negative_integer,
     _validate_non_negative_real,
     _validate_positive_real,
-    input_to_array,
 )
 from skfolio.utils.validation import validate_asset_panel
 
@@ -385,14 +384,7 @@ class ParametricPortfolioPolicy(BaseOptimization):
 
         previous_weights = None
         if self.previous_weights is not None:
-            previous_weights = input_to_array(
-                items=self.previous_weights,
-                n_assets=n_assets,
-                fill_value=0.0,
-                dim=1,
-                assets_names=getattr(self, "feature_names_in_", None),
-                name="previous_weights",
-            )
+            previous_weights = self._clean_previous_weights(n_assets=n_assets)
 
         # Objective on the realized path: weights at t are evaluated on the returns
         # of t + 1. Observations with no eligible asset are excluded.

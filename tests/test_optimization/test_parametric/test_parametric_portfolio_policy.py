@@ -510,6 +510,20 @@ class TestConstraintsAndCosts:
             np.nansum(model.weights_history_[valid], axis=1), 1.0
         )
 
+    def test_scalar_previous_weights_are_broadcast(self):
+        panel, X = _signal_panel(n_observations=60)
+        kwargs = dict(
+            characteristics_exposures=_signal_exposure(), transaction_costs=0.001
+        )
+        scalar = ParametricPortfolioPolicy(previous_weights=0.0, **kwargs).fit(
+            X, characteristics=panel
+        )
+        array = ParametricPortfolioPolicy(
+            previous_weights=np.zeros(X.shape[1]), **kwargs
+        ).fit(X, characteristics=panel)
+        np.testing.assert_allclose(scalar.coef_, array.coef_)
+        assert scalar.utility_ == pytest.approx(array.utility_)
+
 
 class TestNoLookAhead:
     def test_weights_do_not_depend_on_future_returns(self):
