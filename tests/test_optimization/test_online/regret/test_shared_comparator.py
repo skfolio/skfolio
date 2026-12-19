@@ -77,6 +77,22 @@ def test_best_constant_preserves_invalid_return_rejection(relatives):
         _solve_best_constant_weights(np.array(relatives))
 
 
+@pytest.fixture(
+    params=[
+        pytest.param({}, id="static"),
+        pytest.param(
+            {
+                "regret_type": "dynamic_universal",
+                "dynamic_config": {"path_length": 0},
+            },
+            id="zero-path-dynamic",
+        ),
+    ]
+)
+def comparator_options(request):
+    return request.param
+
+
 @pytest.mark.parametrize(
     "returns,optimal_returns",
     [
@@ -101,39 +117,31 @@ def test_best_constant_preserves_invalid_return_rejection(relatives):
             [0.10, 0.20, 0.05],
             id="varying-dominant-asset-control",
         ),
-        pytest.param(
-            [[0.20, -0.10], [-0.10, 0.20]],
-            [0.05, 0.05],
-            id="symmetric-interior-optimum-control",
-        ),
-    ],
-)
-@pytest.mark.parametrize(
-    "options",
-    [
-        pytest.param({}, id="static"),
-        pytest.param(
-            {
-                "regret_type": "dynamic_universal",
-                "dynamic_config": {"path_length": 0},
-            },
-            id="zero-path-dynamic",
-        ),
     ],
 )
 def test_static_and_zero_path_regret_match_known_optimum(
-    returns, optimal_returns, options
+    returns, optimal_returns, comparator_options
 ):
     returns = np.asarray(returns)
-    # These optima are analytic: the dominant asset, any allocation when all
-    # returns are zero, or equal weights for the symmetric opposing returns.
+    # These optima are analytic: the dominant asset, or any allocation when all
+    # returns are zero.
     # Both comparator modes must recover the same log-wealth trajectory.
     online_returns = ExponentiatedGradient().fit_predict(returns).returns
     expected = np.cumsum(np.log1p(optimal_returns) - np.log1p(online_returns))
 
-    actual = regret(ExponentiatedGradient(), returns, **options)
+    actual = regret(ExponentiatedGradient(), returns, **comparator_options)
 
-    # Solver objectives converge more tightly than individual weights. Allow
-    # small differences in prefix wealth for the symmetric interior optimum.
     np.testing.assert_allclose(actual, expected, atol=1e-5, rtol=0)
     assert actual[-1] == pytest.approx(expected[-1], abs=1e-8)
+
+
+def test_symmetric_comparator_matches_optimal_total_log_wealth(comparator_options):
+    returns = np.array([[0.20, -0.10], [-0.10, 0.20]])
+    online_returns = ExponentiatedGradient().fit_predict(returns).returns
+    actual = regret(ExponentiatedGradient(), returns, **comparator_options)
+
+    # Equal weights give 5% each period. Near that optimum, the total log-wealth
+    # error is quadratic in the weight error, but the first-period error is
+    # linear. Objective convergence therefore does not imply matching prefixes.
+    expected_final = 2 * np.log1p(0.05) - np.log1p(online_returns).sum()
+    assert actual[-1] == pytest.approx(expected_final, abs=1e-8, rel=0)
