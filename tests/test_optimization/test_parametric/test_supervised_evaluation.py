@@ -15,6 +15,60 @@ from skfolio.optimization import (
 from ._supervised_helpers import data, model
 
 
+@pytest.mark.parametrize(
+    ("holdings", "expected"),
+    [
+        (1 / 3, [1 / 3] * 3),
+        ({"c": 0.2, "a": 0.5, "b": 0.3}, [0.5, 0.3, 0.2]),
+        ({"c": 0.5, "a": 0.5}, [0.5, 0, 0.5]),
+    ],
+    ids=["scalar", "reordered-mapping", "omitted-asset"],
+)
+def test_sequential_initial_holdings_match_explicit_vector(holdings, expected):
+    X, panel = data()
+    estimator = model(max_turnover=0.1).fit(X, characteristics=panel)
+    _, future = data(n=2, offset=11)
+    returns = pd.DataFrame(
+        [[0.1, 0, -0.1], [0, 0.1, 0]],
+        index=pd.date_range("2020-01-13", periods=2),
+        columns=X.columns,
+    )
+    actual = estimator.evaluate_sequential(
+        returns, future, initial_holdings=holdings, transaction_costs=0.01
+    )
+    reference = estimator.evaluate_sequential(
+        returns, future, initial_holdings=expected, transaction_costs=0.01
+    )
+    np.testing.assert_allclose(actual.returns, reference.returns)
+    np.testing.assert_allclose(actual.portfolios[0].previous_weights, expected)
+    for period, control in zip(actual.portfolios, reference.portfolios, strict=True):
+        np.testing.assert_allclose(period.weights, control.weights)
+        assert period.total_cost == pytest.approx(control.total_cost)
+        assert period.turnover <= 0.1 + 1e-6
+
+
+@pytest.mark.parametrize(
+    ("holdings", "match"),
+    [
+        ({"a": 1, "typo": 0}, "Unknown asset"),
+        ({"a": np.nan}, "NaN"),
+        (np.inf, "finite"),
+        (0.2, "sum to one"),
+        ({"a": 0.5}, "sum to one"),
+        ([0.5, 0.5], "one finite vector"),
+    ],
+)
+def test_sequential_invalid_initial_holdings(holdings, match):
+    X, panel = data()
+    estimator = model().fit(X, characteristics=panel)
+    _, future = data(n=1, offset=11)
+    returns = pd.DataFrame(
+        [[0, 0, 0]], index=pd.date_range("2020-01-13", periods=1), columns=X.columns
+    )
+    with pytest.raises(ValueError, match=match):
+        estimator.evaluate_sequential(returns, future, initial_holdings=holdings)
+
+
 def test_sequential_evaluation_uses_drift_and_is_repeatable():
     X, panel = data()
     estimator = model(max_turnover=0).fit(X, characteristics=panel)

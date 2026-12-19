@@ -648,9 +648,12 @@ class SupervisedPortfolioPolicy(ParametricPortfolioPolicy):
             the decision date must equal the preceding return's end date.
         characteristics : AssetPanel
             One causal characteristic row per decision, strictly after training.
-        initial_holdings : array-like
+        initial_holdings : float, array-like or dict[str, float]
             Fully invested pre-trade weights at the first decision in fitted asset
-            order. No initial allocation or initial trade is silently assumed.
+            order. A scalar is broadcast to every asset. Mapping keys are asset
+            names; omitted assets have zero weight and unknown names raise an error.
+            The resulting weights must sum to one. No initial allocation or initial
+            trade is silently assumed.
         covariance : array-like or DataFrame, optional
             Point-in-time covariance input, as in predict_weights.
         transaction_costs : float, array-like or dict, optional
@@ -721,7 +724,22 @@ class SupervisedPortfolioPolicy(ParametricPortfolioPolicy):
             )
         if initial_holdings is None:
             raise ValueError("`initial_holdings` must be supplied explicitly.")
-        cov, held = projection_context(
+        if isinstance(initial_holdings, dict):
+            if set(initial_holdings) - set(self.feature_names_in_):
+                raise ValueError("Unknown asset in initial_holdings.")
+            initial_holdings = input_to_array(
+                items=initial_holdings,
+                n_assets=len(self.feature_names_in_),
+                fill_value=0,
+                dim=1,
+                assets_names=self.feature_names_in_,
+                name="initial_holdings",
+            )
+        elif np.isscalar(initial_holdings):
+            initial_holdings = np.full(
+                len(self.feature_names_in_), initial_holdings, dtype=float
+            )
+        _, held = projection_context(
             self.feature_names_in_, dates[:1], holdings=initial_holdings
         )
         cov, _ = projection_context(
