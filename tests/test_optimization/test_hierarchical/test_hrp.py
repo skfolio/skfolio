@@ -13,6 +13,9 @@ from skfolio.optimization import (
     HierarchicalRiskParity,
     SchurComplementary,
 )
+from skfolio.optimization.hierarchical._utils import (
+    _apply_weight_constraints_to_split_factor,
+)
 from skfolio.prior import EmpiricalPrior, EntropyPooling, TimeSeriesFactorModel
 from skfolio.seriation import HierarchicalSeriation
 from skfolio.typing import FloatArray
@@ -605,3 +608,31 @@ def test_hrp_rejects_clusters_with_zero_total_risk():
     )
     with pytest.raises(OptimizationError, match="zero total or nonfinite risk"):
         model.fit(returns)
+
+
+def test_hrp_floor_leaves_a_cluster_without_weight(X):
+    model = HierarchicalRiskParity(min_weights={"AAPL": 0.3}).fit(X)
+    np.testing.assert_allclose(model.weights_.sum(), 1.0)
+    assert model.weights_[X.columns.get_loc("AAPL")] >= 0.3 - 1e-8
+    assert np.all(model.weights_ >= 0)
+
+
+def test_hrp_zero_max_weights(X):
+    excluded = ["AAPL", "AMD", "MSFT", "HD"]
+    model = HierarchicalRiskParity(max_weights=dict.fromkeys(excluded, 0)).fit(X)
+    np.testing.assert_allclose(model.weights_.sum(), 1.0)
+    np.testing.assert_array_equal(model.weights_[X.columns.get_indexer(excluded)], 0)
+    assert np.all(model.weights_ >= 0)
+
+
+def test_split_factor_stays_in_unit_interval():
+    # Rounding leaves the parent weight slightly below the floor of the right cluster.
+    alpha = _apply_weight_constraints_to_split_factor(
+        alpha=0.5,
+        max_weights=np.ones(3),
+        min_weights=np.array([0.0, 0.0, 0.1]),
+        weights=np.full(3, 1 - (1 - 0.1)),
+        left_cluster=np.array([0, 1]),
+        right_cluster=np.array([2]),
+    )
+    assert 0 <= alpha <= 1

@@ -220,8 +220,12 @@ def _apply_weight_constraints_to_split_factor(
     Returns
     -------
     value : float
-        The transformed split factor alpha incorporating the weight constraints.
+        The transformed split factor alpha incorporating the weight constraints,
+        in [0, 1]. `alpha` is returned unchanged if the parent cluster has no weight.
     """
+    # The bounds can leave a cluster without weight. Its children stay at zero.
+    if weights[left_cluster[0]] <= 0:
+        return alpha
     alpha = min(
         np.sum(max_weights[left_cluster]) / weights[left_cluster[0]],
         max(np.sum(min_weights[left_cluster]) / weights[left_cluster[0]], alpha),
@@ -233,7 +237,8 @@ def _apply_weight_constraints_to_split_factor(
             1 - alpha,
         ),
     )
-    return alpha
+    # Rounding can leave the interval, which would create negative weights.
+    return min(max(alpha, 0.0), 1.0)
 
 
 def _check_investable_weight_bounds(
