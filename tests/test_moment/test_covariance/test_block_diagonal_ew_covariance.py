@@ -22,6 +22,8 @@ def _blocks(cov, threshold=0.5, known_groups=()):
     estimator = BlockDiagonalEWCovariance(
         corr_threshold=threshold, adaptive_corr_threshold=False
     )
+    estimator.n_features_in_ = len(cov)
+    estimator._initialize()
     return estimator._compute_block_diagonal_covariance(
         full_covariance=np.asarray(cov, dtype=float),
         available=np.ones(len(cov), dtype=bool),
@@ -54,6 +56,17 @@ def test_strict_cutoff(threshold):
         assert covariance[0, 1] == (-rho if rho > threshold else 0)
 
 
+@pytest.mark.parametrize(
+    "threshold, expected", [(1.0, [0, 1, 1]), (np.nextafter(1.0, 0), [0, 0, 0])]
+)
+def test_per_asset_threshold_at_one(threshold, expected):
+    # For identical assets with variance 3, division by sqrt(3) squared rounds the
+    # correlation just above one. Only thresholds strictly below one allow a merge.
+    cov = np.full((3, 3), 3.0)
+    _, labels = _blocks(cov, threshold=np.array([threshold, 0.5, 0.5]))
+    np.testing.assert_array_equal(labels, expected)
+
+
 @pytest.mark.parametrize("ab, ac, bc", [(0.7071, 0.7071, 0.40), (0.999, 0.51, 0.49)])
 def test_preserves_strong_pair_without_creating_near_singularity(ab, ac, bc):
     corr = np.array([[1, ab, ac], [ab, 1, bc], [ac, bc, 1]])
@@ -84,7 +97,7 @@ def test_group_extension_requires_all_cross_pairs():
     np.testing.assert_allclose(covariance, original)
     corr = np.array([[1, 0.25, 0.9], [0.25, 1, 0.3], [0.9, 0.3, 1]])
     assert _blocks(corr)[0][0, 2] == 0.9
-    for threshold in (0, 0.5):
+    for threshold in (0.5, 1):
         covariance, labels = _blocks(corr, threshold, known_groups=[[0, 1]])
         np.testing.assert_array_equal(labels, [0, 0, 1])
         assert covariance[0, 1] == 0.25
@@ -100,9 +113,10 @@ def test_two_known_groups_and_missing_labels():
     X = _ew_returns(corr)
     m = BlockDiagonalEWCovariance(min_observations=6, adaptive_corr_threshold=False)
     for threshold, expected in [
-        (0, [0, 1, 0, 1, 2, 3]),
+        (1, [0, 1, 0, 1, 2, 3]),
         (0.5, [0, 1, 0, 1, 2, 2]),
         (0.4, [0, 0, 0, 0, 1, 1]),
+        (0, [0, 0, 0, 0, 1, 1]),
     ]:
         m.set_params(corr_threshold=threshold).fit(X, group_labels=labels)
         np.testing.assert_array_equal(m.labels_, expected)
@@ -117,7 +131,7 @@ def test_mixed_group_labels_with_inactive_assets():
     np.fill_diagonal(corr, 1)
     active = np.ones_like(corr, dtype=bool)
     active[-3:, -1] = False
-    model = BlockDiagonalEWCovariance(min_observations=5, corr_threshold=0)
+    model = BlockDiagonalEWCovariance(min_observations=5, corr_threshold=1)
     model.fit(_ew_returns(corr), group_labels=labels, active_mask=active)
     np.testing.assert_array_equal(model.labels_, [0, 1, 0, 1, 2, 3, 4, 5, -1])
 
@@ -205,10 +219,12 @@ def test_adaptive_threshold_after_inactivity_and_missing_returns():
 
 
 @pytest.mark.parametrize("half_life", [20, 126])
-def test_adaptive_threshold_uses_half_life(half_life):
+@pytest.mark.parametrize("threshold", [0, 0.3])
+def test_adaptive_threshold_uses_half_life(half_life, threshold):
     # The signs agree three times out of four, giving a correlation close to 0.5.
     X = np.tile([[1, 1], [-1, -1], [1, 1], [-1, 1]], (100, 1))
-    model = BlockDiagonalEWCovariance(half_life=half_life, corr_threshold=0.3).fit(X)
+    model = BlockDiagonalEWCovariance(half_life=half_life, corr_threshold=threshold)
+    model.fit(X)
     corr = cov_to_corr(model._ew_covariance.covariance_)[0][0, 1]
     assert 0.45 < corr < 0.55
     assert (model.labels_[0] == model.labels_[1]) == (half_life == 126)
@@ -266,7 +282,36 @@ def test_common_observations_for_known_pair_only(nearest):
     assert estimated[0, 1] > 0.9
 
 
-def test_mixed_group_keeps_entire_original_block():
+def _assert_merged_covariance(model, X):
+    """Check shared-history correlations and full-history variances after a merge.
+
+    Parameters
+    ----------
+    model : BlockDiagonalEWCovariance
+        Fitted estimator with all assets in one group.
+
+    X : ndarray of shape (n_observations, n_assets)
+        Returns over the expected estimation window, including any holidays.
+    """
+    reference = EWCovariance(
+        half_life=model.half_life,
+        min_observations=model.min_observations,
+        assume_centered=model.assume_centered,
+        nearest=False,
+    ).fit(X[np.isfinite(X).all(axis=1)])
+    np.testing.assert_array_equal(model.labels_, np.zeros(X.shape[1], dtype=int))
+    np.testing.assert_allclose(
+        cov_to_corr(model.covariance_)[0], cov_to_corr(reference.covariance_)[0]
+    )
+    np.testing.assert_array_equal(
+        model.covariance_.diagonal(), model._ew_covariance.covariance_.diagonal()
+    )
+    np.linalg.cholesky(model.covariance_)
+
+
+@pytest.mark.parametrize("use_active_mask", [False, True])
+@pytest.mark.parametrize("assume_centered", [False, True])
+def test_merged_group_with_late_listing(use_active_mask, assume_centered):
     rng = np.random.default_rng(6)
     X = rng.normal(size=(120, 3))
     X[:, 1:] = X[:, :1] + 0.15 * X[:, 1:]
@@ -274,13 +319,228 @@ def test_mixed_group_keeps_entire_original_block():
     model = BlockDiagonalEWCovariance(
         half_life=40,
         min_observations=20,
+        assume_centered=assume_centered,
         corr_threshold=0.4,
         adaptive_corr_threshold=False,
     )
-    model.fit(X, group_labels=[1, 1, -1], active_mask=np.isfinite(X))
+    active = np.isfinite(X) if use_active_mask else None
+    model.fit(X, group_labels=[1, 1, -1], active_mask=active)
+    _assert_merged_covariance(model=model, X=X[80:])
+    corr, _ = cov_to_corr(model.covariance_)
+    original, _ = cov_to_corr(model._ew_covariance.covariance_)
+    assert original[0, 1] < 0.85
+    assert corr[0, 1] > 0.95
+
+    incremental = sk.clone(model)
+    for batch in (slice(0, 72), slice(72, 103), slice(103, None)):
+        incremental.partial_fit(
+            X[batch],
+            group_labels=[1, 1, -1],
+            active_mask=active[batch] if active is not None else None,
+        )
+    np.testing.assert_allclose(incremental.covariance_, model.covariance_)
+
+
+@pytest.mark.parametrize("late_member", [4, 5])
+def test_merged_groups_use_their_own_history(late_member):
+    X = np.random.default_rng(42).standard_normal((620, 6))
+    X[:, 1:3] += 5 * X[:, :1]
+    X[:, 4:] += 5 * X[:, 3:4]
+    X[:480, 1] = np.nan
+    X[:320, late_member] = np.nan
+    labels = [1, 1, -1, 2, 2, -1]
+    model = BlockDiagonalEWCovariance()
+
+    # The first pair starts sharing observations at the batch boundary. The second
+    # group must retain its earlier observations when the new listing arrives.
+    model.partial_fit(X[:480], group_labels=labels)
+    model.partial_fit(X[480:520], group_labels=labels)
+    np.testing.assert_array_equal(model.labels_, [0, 0, 1, 2, 2, 2])
+    model.partial_fit(X[520:], group_labels=labels)
+    np.testing.assert_array_equal(model.labels_, [0, 0, 0, 1, 1, 1])
+
+    # The third asset shares the entire history of the first pair. Its addition
+    # should leave the pair's estimate equal to the one obtained without discovery.
+    known = BlockDiagonalEWCovariance(corr_threshold=1).fit(X, group_labels=labels)
+    np.testing.assert_allclose(model.covariance_[:2, :2], known.covariance_[:2, :2])
+    if late_member == 4:
+        np.testing.assert_allclose(
+            model.covariance_[3:5, 3:5], known.covariance_[3:5, 3:5]
+        )
+    else:
+        np.testing.assert_array_equal(
+            model.covariance_[3:, 3:], model._ew_covariance.covariance_[3:, 3:]
+        )
+
+
+@pytest.mark.parametrize("use_active_mask", [False, True])
+def test_merged_group_with_holidays_and_late_inferred_asset(use_active_mask):
+    X = np.random.default_rng(42).standard_normal((300, 3))
+    X[:, 1:] += 5 * X[:, :1]
+    X[:150, 2] = np.nan
+    active = np.isfinite(X) if use_active_mask else None
+    X[17::13, 1] = np.nan
+    model = BlockDiagonalEWCovariance().fit(
+        X, group_labels=[1, 1, -1], active_mask=active
+    )
     np.testing.assert_array_equal(model.labels_, [0, 0, 0])
-    np.testing.assert_allclose(model.covariance_, model._ew_covariance.covariance_)
-    np.linalg.cholesky(model.covariance_)
+    np.testing.assert_array_equal(model.covariance_, model._ew_covariance.covariance_)
+    assert model._return_buffer is None
+
+
+@pytest.mark.parametrize("flat", [False, True])
+def test_merged_group_falls_back_until_shared_correlation_is_available(flat):
+    X = np.random.default_rng(42).standard_normal((160, 3))
+    X[:, 1:] += 5 * X[:, :1]
+    X[:40, 1] = np.nan
+    # The known pair has enough history. The inferred member has either 39 shared
+    # observations or zero variance over the shared history.
+    if flat:
+        X[80:120, 2] = 0
+    else:
+        X[80, 2] = np.nan
+    model = BlockDiagonalEWCovariance(adaptive_corr_threshold=False, corr_threshold=0.1)
+    labels = np.tile([1, 1, -1], (len(X), 1))
+    labels[:80] = -1
+    model.fit(X[:120], group_labels=labels[:120])
+    np.testing.assert_array_equal(model.labels_, [0, 0, 0])
+    np.testing.assert_array_equal(model.covariance_, model._ew_covariance.covariance_)
+    model.partial_fit(X[120:], group_labels=labels[120:])
+    _assert_merged_covariance(model=model, X=X[80:])
+
+
+def test_merged_group_waits_for_all_known_groups():
+    X = np.random.default_rng(42).standard_normal((200, 5))
+    X[:, 1:] += 5 * X[:, :1]
+    X[:80, 1] = np.nan
+    X[:100, 4] = np.nan
+    labels = [1, 1, 2, 2, 2]
+    model = BlockDiagonalEWCovariance(min_observations=100)
+
+    # Only two of the three members of the second group are available. The first
+    # group must not replace its correlations in isolation.
+    model.fit(X[:-1], group_labels=labels)
+    np.testing.assert_array_equal(model.labels_, [0, 0, 0, 0, -1])
+    np.testing.assert_array_equal(
+        model.covariance_[:4, :4], model._ew_covariance.covariance_[:4, :4]
+    )
+
+    model.partial_fit(X[-1:], group_labels=labels)
+    _assert_merged_covariance(model=model, X=X[100:])
+
+
+def test_merged_group_buffer_lifecycle():
+    X = np.random.default_rng(42).standard_normal((230, 3))
+    X[:, 1:] += 5 * X[:, :1]
+    X[:60, 1] = np.nan
+    labels = ["issuer", "issuer", None]
+    model = BlockDiagonalEWCovariance()
+    model.fit(X)
+    assert model._return_buffer is None
+    model.set_params(corr_threshold=1).fit(X, group_labels=labels)
+    assert model._return_buffer is None
+
+    # The second member has no returns before its listing. Only observations after
+    # that date can contribute to the group's shared history.
+    model.set_params(corr_threshold=0).fit(X[:50], group_labels=labels)
+    assert model._return_buffer is None
+    model.partial_fit(X[50:75], group_labels=labels)
+    assert model._return_buffer is not None
+    np.testing.assert_array_equal(model._return_buffer, X[60:75])
+    model.partial_fit(X[75:90])
+    assert model._return_buffer is None
+    model.partial_fit(X[90:], group_labels=labels)
+    _assert_merged_covariance(model=model, X=X[90:])
+
+    # The initial window can exclude the listing date, leaving matching histories.
+    model.set_params(window_size=120).fit(X, group_labels=labels)
+    assert model._return_buffer is None
+    np.testing.assert_array_equal(model.covariance_, model._ew_covariance.covariance_)
+
+
+@pytest.mark.parametrize("order", [[0, 1, 2, 3], [2, 3, 0, 1]])
+def test_merged_groups_use_most_recent_label_change(order):
+    X = np.random.default_rng(26).standard_normal((310, 4))
+    X[:, 1:] = X[:, :1] + 0.12 * X[:, 1:]
+    X[:100, 1] = np.nan
+    labels = np.tile([7, 7, 9, 9], (len(X), 1))
+    labels[235:, 2:] = 10
+    X, labels = X[:, order], labels[:, order]
+
+    # Both groups have enough shared observations. The label change limits the
+    # merged history to 75 observations, even though the late listing has 210.
+    model = BlockDiagonalEWCovariance().fit(X, group_labels=labels)
+    _assert_merged_covariance(model=model, X=X[235:])
+    incremental = sk.clone(model)
+    incremental.partial_fit(X[:235], group_labels=labels[:235])
+    incremental.partial_fit(X[235:], group_labels=labels[235:])
+    np.testing.assert_allclose(incremental.covariance_, model.covariance_)
+
+
+@pytest.mark.parametrize("batch_size", [1, 7, 45, 136])
+@pytest.mark.parametrize(
+    "half_life, min_observations, window", [(12, 10, 96), (5, 40, 60), (5, 41, 62)]
+)
+def test_merged_group_rolling_history(batch_size, half_life, min_observations, window):
+    X = np.random.default_rng(13).standard_normal((290, 4))
+    X[:, 1:] += 4 * X[:, :1]
+    active = np.ones_like(X, dtype=bool)
+    active[:30, 1] = False
+    # With a short half-life, eight half-lives alone would leave too few shared
+    # observations whenever the window includes a holiday.
+    X[::19, 3] = np.nan
+    labels = [1, 1, 2, 2]
+    model = BlockDiagonalEWCovariance(
+        half_life=half_life,
+        min_observations=min_observations,
+        adaptive_corr_threshold=False,
+        nearest=False,
+    )
+    for start in range(0, len(X), batch_size):
+        batch = slice(start, start + batch_size)
+        model.partial_fit(X[batch], active_mask=active[batch], group_labels=labels)
+
+    _assert_merged_covariance(model=model, X=X[-window:])
+    assert model._return_buffer is not None
+    assert len(model._return_buffer) == window
+    reference = sk.clone(model).fit(X, active_mask=active, group_labels=labels)
+    np.testing.assert_allclose(model.covariance_, reference.covariance_)
+
+
+@pytest.mark.parametrize("change", [None, "members", "label"])
+def test_merged_group_membership_change_and_reactivation(change):
+    X = np.random.default_rng(61).normal(size=(220, 4))
+    X[:, 1:] += 5 * X[:, :1]
+    active = np.ones_like(X, dtype=bool)
+    active[:40, 1] = False
+    active[120:130, 3] = False
+    labels = np.tile([7, 7, -1, -1], (len(X), 1))
+    if change == "members":
+        labels[150:, 2] = 7
+    elif change == "label":
+        labels[150:, :2] = 8
+    model = BlockDiagonalEWCovariance(
+        min_observations=20, adaptive_corr_threshold=False, corr_threshold=0.25
+    )
+    # The label changes between batches, whereas the membership changes within one.
+    split = 150 if change == "label" else 145
+    for batch in (slice(0, split), slice(split, 165)):
+        model.partial_fit(
+            X[batch], active_mask=active[batch], group_labels=labels[batch]
+        )
+
+    np.testing.assert_array_equal(model.labels_, [0, 0, 0, 0])
+    if change:
+        # The new known group has only 15 observations with unchanged membership.
+        np.testing.assert_array_equal(
+            model.covariance_, model._ew_covariance.covariance_
+        )
+
+    model.partial_fit(X[165:], active_mask=active[165:], group_labels=labels[165:])
+    start = 150 if change else 130
+    _assert_merged_covariance(model=model, X=X[start:])
+    reference = sk.clone(model).fit(X, active_mask=active, group_labels=labels)
+    np.testing.assert_allclose(model.covariance_, reference.covariance_)
 
 
 @pytest.mark.parametrize("batch_size", [1, 7, 23])
@@ -294,7 +554,7 @@ def test_incremental_dynamic_groups(batch_size):
     X[~active] = np.nan
     labels = np.tile([7, 7, -1, 3, -1], (len(X), 1))
     labels[56:72, 2] = 7
-    m = BlockDiagonalEWCovariance(half_life=15, min_observations=None, corr_threshold=0)
+    m = BlockDiagonalEWCovariance(half_life=15, min_observations=None, corr_threshold=1)
     ref = sk.clone(m).fit(X, active_mask=active, group_labels=labels)
     for start in range(0, len(X), batch_size):
         a = slice(start, start + batch_size)
@@ -309,35 +569,29 @@ def test_incremental_dynamic_groups(batch_size):
     assert np.count_nonzero(m.covariance_) == X.shape[1]
 
 
-def test_unavailable_asset_cannot_prevent_merge():
+def test_asset_in_warmup_cannot_prevent_merge():
     corr = np.array([[1, 0.615, 0.771], [0.615, 1, 0.434], [0.771, 0.434, 1]])
-    X = _ew_returns(corr)
-    available = np.ones_like(X, dtype=bool)
-    available[-1, 2] = False
+    X = np.vstack(([0.0, 0.0, np.nan], _ew_returns(corr)))
     model = BlockDiagonalEWCovariance(
         min_observations=3, adaptive_corr_threshold=False
     ).fit(X)
     assert model.labels_[0] == model.labels_[2] != model.labels_[1]
-    model.fit(X, available_mask=available)
+
+    model.set_params(min_observations=4).fit(X)
     np.testing.assert_array_equal(model.labels_, [0, 0, -1])
     assert cov_to_corr(model.covariance_)[0][0, 1] == pytest.approx(0.615)
     assert np.isnan(model.covariance_[2]).all()
-    np.testing.assert_allclose(cov_to_corr(model._ew_covariance.covariance_)[0], corr)
-    with pytest.raises(ValueError, match="available_mask"):
-        model.fit(X, available_mask=available[-1])
 
 
-def test_availability_preserves_known_group_history():
+def test_warmup_preserves_known_group_history():
     X = np.random.default_rng(41).normal(size=(110, 2))
     X[:, 1] += 3 * X[:, 0]
     X[:60, 1] = np.nan
     labels = [1, 1]
-    available = np.ones_like(X, dtype=bool)
-    available[:-1, 1] = False
-    model = BlockDiagonalEWCovariance(corr_threshold=0)
-    model.fit(X[:-1], group_labels=labels, available_mask=available[:-1])
+    model = BlockDiagonalEWCovariance(corr_threshold=1, min_observations=50)
+    model.fit(X[:-1], group_labels=labels)
     np.testing.assert_array_equal(model.labels_, [0, -1])
-    model.partial_fit(X[-1:], group_labels=labels, available_mask=available[-1:])
+    model.partial_fit(X[-1:], group_labels=labels)
     ref = sk.clone(model).fit(X, group_labels=labels)
     np.testing.assert_array_equal(model.labels_, [0, 0])
     np.testing.assert_allclose(model.covariance_, ref.covariance_)
@@ -351,7 +605,7 @@ def test_warmup_and_inactive():
     active[:-1, 2] = False
     active[-1, 3] = False
     X[~active] = np.nan
-    m = BlockDiagonalEWCovariance(half_life=40, min_observations=5, corr_threshold=0)
+    m = BlockDiagonalEWCovariance(half_life=40, min_observations=5, corr_threshold=1)
     m.fit(X, group_labels=[0, 0, 0, 0], active_mask=active)
     np.testing.assert_array_equal(m.labels_, [0, 0, -1, -1])
     assert np.isfinite(m.covariance_[:2, :2]).all()
@@ -367,7 +621,7 @@ def test_fixed_labels_restart_on_reactivation():
     labels = ["issuer", "issuer", None]
     ew = EWCovariance(half_life=30, min_observations=5, nearest=False)
     model = BlockDiagonalEWCovariance(
-        half_life=30, min_observations=5, corr_threshold=0
+        half_life=30, min_observations=5, corr_threshold=1
     )
     ref = sk.clone(model).fit(
         X, group_labels=np.tile(labels, (len(X), 1)), active_mask=active
@@ -399,7 +653,7 @@ def test_warning_only_once_and_refit(method):
     X = pd.DataFrame(
         np.random.default_rng(44).normal(size=(200, 2)), columns=["ABC.A", "ABC.B"]
     )
-    m = BlockDiagonalEWCovariance(half_life=80, corr_threshold=0)
+    m = BlockDiagonalEWCovariance(half_life=80, corr_threshold=1)
     labels = [1, 1]
     with pytest.warns(UserWarning, match="absolute correlations") as messages:
         frame = inspect.currentframe()
@@ -415,7 +669,7 @@ def test_warning_only_once_and_refit(method):
         warnings.simplefilter("error")
         m.partial_fit(X, group_labels=labels)
     with pytest.warns(UserWarning, match="prevent"):
-        m.set_params(corr_threshold=0.3).fit(X, group_labels=labels)
+        m.set_params(corr_threshold=0).fit(X, group_labels=labels)
 
 
 def test_warning_reports_weakest_pair_by_absolute_correlation():
@@ -437,7 +691,7 @@ def test_group_size_warning_before_shared_correlations_are_ready():
     X = np.random.default_rng(42).standard_normal((100, 50))
     # Every asset has at least 98 returns, but only five observations are shared.
     X[np.arange(95), np.arange(95) % 50] = np.nan
-    model = BlockDiagonalEWCovariance(corr_threshold=0)
+    model = BlockDiagonalEWCovariance(corr_threshold=1)
     labels = ["A"] * 50
     with pytest.warns(
         UserWarning, match="50 assets, 5 shared observations"
@@ -480,7 +734,7 @@ def test_metadata_routing():
     )
     X["B"] += 2 * X["A"]
     with sk.config_context(enable_metadata_routing=True):
-        est = BlockDiagonalEWCovariance(corr_threshold=0).set_fit_request(
+        est = BlockDiagonalEWCovariance(corr_threshold=1).set_fit_request(
             group_labels=True
         )
         prior = EmpiricalPrior(covariance_estimator=est)
@@ -502,7 +756,7 @@ def test_group_changes_in_initial_window(window_size):
     active[40:45, 1] = False
     ew = EWCovariance(half_life=20, min_observations=5, window_size=window_size)
     model = BlockDiagonalEWCovariance(
-        half_life=20, min_observations=5, window_size=window_size, corr_threshold=0
+        half_life=20, min_observations=5, window_size=window_size, corr_threshold=1
     )
     model.fit(X, group_labels=labels, active_mask=active)
     joint = X[max(45, len(X) - window_size) :, :2]
@@ -543,7 +797,7 @@ def test_three_members_joint_observations_and_first_window(assume_centered):
         window_size=40,
         nearest=False,
     )
-    m = BlockDiagonalEWCovariance(**est.get_params(), corr_threshold=0)
+    m = BlockDiagonalEWCovariance(**est.get_params(), corr_threshold=1)
     m.fit(X[:90], group_labels=labels)
     for start, stop in [(90, 91), (91, 100), (100, 140)]:
         m.partial_fit(X[start:stop], group_labels=labels)
@@ -565,7 +819,7 @@ def test_no_shared_observations_and_membership_restart():
     X[30:50:2, 0] = np.nan
     X[31:50:2, 1] = np.nan
     X[50:55, 1] = 0.0
-    m = BlockDiagonalEWCovariance(half_life=40, min_observations=5, corr_threshold=0)
+    m = BlockDiagonalEWCovariance(half_life=40, min_observations=5, corr_threshold=1)
     labels = ["A", "A"]
     m.fit(X[:29], group_labels=labels)
     m.partial_fit(X[29:30], group_labels=["A", None])
@@ -623,7 +877,7 @@ def test_flat_shared_history_recovers_without_restarting(split, assume_centered)
     X[60:100, 0] = 0
     X[100] = [0.02, 0.04]
     labels = ["A", "A"]
-    model = BlockDiagonalEWCovariance(assume_centered=assume_centered, corr_threshold=0)
+    model = BlockDiagonalEWCovariance(assume_centered=assume_centered, corr_threshold=1)
     model.fit(X[: 60 + split], group_labels=labels)
     if split == 39:
         model.partial_fit(X[99:100], group_labels=labels)
@@ -652,7 +906,7 @@ def test_group_change_with_flat_returns_preserves_full_history():
     X[60:, 0] = 0
     labels = np.full(X.shape, -1)
     labels[60:] = 0
-    model = BlockDiagonalEWCovariance(corr_threshold=0).fit(X, group_labels=labels)
+    model = BlockDiagonalEWCovariance(corr_threshold=1).fit(X, group_labels=labels)
     assert model.covariance_[0, 1] > 0
     np.testing.assert_array_equal(model.covariance_, model._ew_covariance.covariance_)
     X[:, 0] = 0
@@ -668,7 +922,7 @@ def test_incremental_routing_with_active_mask():
     X[~active] = np.nan
     with sk.config_context(enable_metadata_routing=True):
         estimator = BlockDiagonalEWCovariance(
-            half_life=40, min_observations=5, corr_threshold=0
+            half_life=40, min_observations=5, corr_threshold=1
         ).set_partial_fit_request(group_labels=True)
         prior = EmpiricalPrior(
             mu_estimator=EWMu(min_observations=5), covariance_estimator=estimator

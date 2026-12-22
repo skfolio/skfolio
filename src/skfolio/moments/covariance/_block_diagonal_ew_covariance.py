@@ -37,25 +37,41 @@ from skfolio.utils.tools import (
 _FITTED_ATTR = "covariance_"
 _WEAK_CORRELATION = 0.20
 _CORR_NOISE_MULTIPLIER = 5.0
+_BUFFER_HALF_LIVES = 8
+_MIN_BUFFER_MULTIPLIER = 1.5
 
 
 class BlockDiagonalEWCovariance(BaseCovariance):
     r"""Block-diagonal exponentially weighted covariance estimator.
 
-    Each group of assets forms one block of the covariance matrix. Assets in different
-    groups have zero covariance. The estimator preserves the original asset order and
+    This estimator imposes a block-diagonal structure on the covariance matrix to reduce
+    estimation noise. It assumes that asset returns can be strongly correlated within
+    groups of related assets but are uncorrelated across groups.
+
+    A common application in factor risk models is the estimation of idiosyncratic
+    covariance. After accounting for common factors, most asset pairs are expected to
+    have little residual correlation. However, linked securities, such as different
+    share classes of the same issuer, can still exhibit strong idiosyncratic
+    correlations. Ignoring these correlations can lead an optimizer to overestimate
+    diversification.
+
+    By default, the estimator infers groups from correlations between asset returns. You
+    can also specify known groups with `group_labels` in `fit` or `partial_fit`. Set
+    `corr_threshold=1` to use only the supplied groups or keep the default to infer
+    additional links from returns.
+
+    Each group forms one block of the covariance matrix. The estimator retains the
+    signed correlations within each block or re-estimates them jointly on shared
+    observations. It sets covariances between groups to zero. The resulting covariance
+    matrix is therefore positive semidefinite by construction. The estimator preserves
     the variances estimated by :class:`~skfolio.moments.EWCovariance`.
 
-    You can specify known groups with `group_labels` in :meth:`fit` or
-    :meth:`partial_fit`, infer groups from returns, or combine both. Assets with the
-    same label stay together regardless of their correlation. Each asset without a label
-    starts in its own group.
-
-    With a positive `corr_threshold`, the estimator uses complete linkage. Two groups
-    can merge only if every absolute correlation across the groups exceeds the threshold
-    for that pair. Among eligible groups, the pair with the largest minimum absolute
-    correlation merges first. This repeats until no more groups can merge. Ties can
-    depend on asset order. Each correlation retains its sign in the covariance matrix.
+    Assets with the same label stay together regardless of their correlation. Each asset
+    without a label starts in its own group. The estimator uses complete linkage to
+    merge groups. Two groups can merge only if every absolute correlation across the
+    groups exceeds the threshold for that pair. Among eligible groups, the pair with the
+    largest minimum absolute correlation merges first. This repeats until no more groups
+    can merge. Ties can depend on asset order.
 
     Parameters
     ----------
@@ -64,8 +80,9 @@ class BlockDiagonalEWCovariance(BaseCovariance):
 
     min_observations : int or None, default=40
         Minimum number of valid returns required to estimate each asset's variance and
-        covariances. Known groups use the same minimum for shared observations. If None,
-        use the integer part of `half_life`, with a minimum of one.
+        covariances. The same minimum applies to observations shared by all members of
+        a known or merged group. If None, use the integer part of `half_life`, with a
+        minimum of one.
 
     assume_centered : bool, default=True
         If True, assume returns have zero mean. Otherwise, subtract the exponentially
@@ -76,14 +93,20 @@ class BlockDiagonalEWCovariance(BaseCovariance):
         calls to `partial_fit` use all new observations.
 
     corr_threshold : float, default=0.5
-        Minimum absolute correlation in :math:`[0, 1]` for inferring groups. Set to 0 to
-        keep only the groups specified by `group_labels`. With no labels and a threshold
-        of 0, the covariance matrix is diagonal.
+        Minimum absolute correlation in :math:`[0, 1]` for merging groups. The absolute
+        correlation of every pair of assets across the two groups must strictly exceed
+        the threshold for that pair.
+
+        At 0, only the adaptive threshold applies. With `adaptive_corr_threshold=False`
+        and `corr_threshold=0`, any nonzero correlation passes the threshold.
+
+        Set to 1 to keep only the groups supplied through `group_labels`. Without
+        labels, this yields a diagonal covariance matrix.
 
     adaptive_corr_threshold : bool, default=True
-        If True, raise the threshold for pairs with few effective observations to reduce
-        the risk of grouping unrelated assets by chance. Assets with the same supplied
-        label always stay together.
+        If True, increase the threshold for pairs with few effective observations to
+        reduce the risk of grouping unrelated assets by chance. Assets with the same
+        supplied label always stay together.
 
     nearest : bool, default=True
         If True, apply the nearest positive definite covariance correction separately to
@@ -99,15 +122,13 @@ class BlockDiagonalEWCovariance(BaseCovariance):
     Attributes
     ----------
     covariance_ : ndarray of shape (n_assets, n_assets)
-        Estimated covariance matrix in the original asset order. Covariances involving
-        inactive assets, assets with no variance estimate or assets excluded by
-        `available_mask` are NaN.
+        Estimated covariance matrix. Assets in the same group need not be adjacent.
+        Inactive assets and assets without a variance estimate have NaN covariances.
 
     labels_ : ndarray of shape (n_assets,)
-        Integer labels of the final groups in asset order. Assets in the same group have
-        the same label. Inactive assets and assets without a variance estimate have
-        label -1, as do assets excluded by `available_mask`. Each call to `fit` or
-        `partial_fit` recomputes the labels.
+        Integer labels of the final groups. Assets in the same group have the same
+        label. Inactive assets and assets without a variance estimate have label -1.
+        Each call to `fit` or `partial_fit` recomputes the labels.
 
     location_ : ndarray of shape (n_assets,)
         Exponentially weighted mean of each asset's returns, or zeros when
@@ -122,64 +143,43 @@ class BlockDiagonalEWCovariance(BaseCovariance):
 
     Notes
     -----
-    **Idiosyncratic risk in factor models**
-
-    Linked securities, such as share classes of the same issuer, can have correlated
-    idiosyncratic returns even after accounting for common factors. Ignoring these
-    correlations can lead an optimizer to overestimate diversification.
-
-    In :class:`~skfolio.prior.CharacteristicsFactorModel`, `idio_corr_group="issuer"`
-    passes the issuer labels as `group_labels`. Combining it with
-    `idio_corr_estimator=BlockDiagonalEWCovariance()` keeps known share classes together
-    and uses correlations between standardized idiosyncratic returns to identify
-    additional linked securities, even when their issuer labels are missing.
-
     **Correlation thresholding**
 
-    Correlation thresholding can help identify linked securities from idiosyncratic
-    returns [1]_. Here the threshold determines which groups to merge. The estimator
-    sets covariances to zero only between groups. Keeping entire blocks of a positive
-    semidefinite covariance matrix preserves positive semidefiniteness [2]_.
+    In :class:`~skfolio.prior.CharacteristicsFactorModel`, correlation thresholding can
+    identify linked securities from idiosyncratic returns [1]_. The threshold determines
+    which groups to merge. Keeping entire covariance blocks preserves positive
+    semidefiniteness [2]_.
 
-    A broad classification such as industry can prevent two strongly correlated assets
-    from joining the same group because the threshold must be exceeded for every pair of
-    assets across the two groups.
-
-    **Adaptive correlation threshold**
-
-    Let :math:`\tau` be the positive `corr_threshold`. The adaptive rule requires the
-    absolute EW correlation between assets :math:`i` and :math:`j` to strictly exceed
+    The adaptive threshold for assets :math:`i` and :math:`j` is
 
     .. math::
 
-        \max\left(\tau, \frac{5}{\sqrt{\min(N_i, N_j)}}\right).
+        \max\left(\tau, \frac{5}{\sqrt{\min(N_i, N_j)}}\right),
 
-    Here :math:`N_i = 1 / \sum_t w_{it}^2` is the effective number of observations for
-    asset :math:`i`, where :math:`w_{it}` are its normalized EW correlation weights.
-    This approximates the information available for a pair when trading calendars
-    differ. The multiplier of 5 is a heuristic for limiting spurious correlations.
-
-    With the default settings, the threshold decreases from about 0.79 at 40 valid
-    observations per asset to 0.50 at 103. A short half-life limits the effective number
-    of observations even with a long history. The threshold may stay above
-    `corr_threshold` or even exceed one, preventing all inferred merges. Set
-    `adaptive_corr_threshold=False` to use the fixed threshold.
+    where :math:`\tau` is `corr_threshold` and :math:`N_i = 1 / \sum_t w_{it}^2` is the
+    effective number of observations based on normalized EW weights. The multiplier of 5
+    is a heuristic to limit spurious links. With the defaults, the threshold decreases
+    from about 0.79 at 40 valid observations per asset to 0.50 at 103. A short half-life
+    can keep it above 1 and prevent all inferred merges.
 
     **Late listings and missing returns**
 
-    :class:`~skfolio.moments.EWCovariance` can underestimate the correlation between two
-    share classes listed at different times. To reduce this bias, the estimator
-    re-estimates correlations within each known group using only observations with valid
-    returns for all members. A holiday leaves this estimate unchanged. A change in the
-    group label or its active members restarts the estimate.
+    Full-history correlations determine which groups merge but can underestimate the
+    correlation between share classes listed at different times. To reduce this bias,
+    the estimator re-estimates correlations on observations shared by all members of
+    each known group. When a known group with different listing dates merges, this rule
+    applies to the entire merged group. Other merged groups retain full-history
+    covariances.
 
-    The estimator always uses full-history correlations to decide which groups to merge.
-    For a known group that stays separate, it combines the correlations from shared
-    observations with each asset's full-history volatility. This requires at least
-    `min_observations` shared observations and positive variance for every member over
-    those observations. Otherwise, or if the group merges with other assets, the entire
-    block uses full-history covariances. A merge can therefore change the correlation
-    between two existing members.
+    A change in a known group's label or active members restarts its shared history. For
+    merged groups, the history starts no earlier than the latest activation. The maximum
+    window is the larger of eight half-lives and 1.5 times `min_observations`, rounded
+    up.
+
+    Using the same observations and EW weights for all pairs yields a positive
+    semidefinite correlation matrix. Rescaling by full-history volatilities preserves
+    this property. If fewer than `min_observations` are shared or any member has zero
+    variance on those observations, the entire block uses full-history covariances.
 
     References
     ----------
@@ -200,8 +200,10 @@ class BlockDiagonalEWCovariance(BaseCovariance):
     >>> model = BlockDiagonalEWCovariance(
     ...     min_observations=4, corr_threshold=0.5, adaptive_corr_threshold=False
     ... )
-    >>> model.fit(X).labels_.tolist()
-    [0, 0, 1]
+    >>> model.fit(X)
+    BlockDiagonalEWCovariance(...)
+    >>> model.labels_
+    array([0, 0, 1])
     >>> model.covariance_.round(2)
     array([[0.5 , 0.75, 0.  ],
            [0.75, 1.49, 0.  ],
@@ -216,8 +218,10 @@ class BlockDiagonalEWCovariance(BaseCovariance):
     together. A joins their group because its absolute correlation with each exceeds
     0.5.
 
-    >>> model.fit(X, group_labels=[None, "issuer", "issuer"]).labels_.tolist()
-    [0, 0, 0]
+    >>> model.fit(X, group_labels=[None, "issuer", "issuer"])
+    BlockDiagonalEWCovariance(...)
+    >>> model.labels_
+    array([0, 0, 0])
     """
 
     labels_: IntArray
@@ -256,7 +260,6 @@ class BlockDiagonalEWCovariance(BaseCovariance):
         *,
         group_labels: ArrayLike | None = None,
         active_mask: ArrayLike | None = None,
-        available_mask: ArrayLike | None = None,
     ) -> BlockDiagonalEWCovariance:
         """Fit the block-diagonal EW covariance estimator.
 
@@ -270,22 +273,19 @@ class BlockDiagonalEWCovariance(BaseCovariance):
 
         group_labels : array-like of shape (n_assets,) or (n_observations, n_assets)
             Optional string or integer labels identifying known groups, either fixed or
-            specified at each observation. Assets with the same label stay together.
+            specified at each observation. Assets with the same label stay together, so
+            broad labels such as industry can prevent stronger links across groups.
+
             Missing labels (e.g. `None` or NaN) and the integer `-1` indicate assets
             without a known group. These assets can still join a group when
-            `corr_threshold` is positive.
+            `corr_threshold` is less than 1.
 
         active_mask : array-like of shape (n_observations, n_assets), optional
             Boolean mask indicating which assets are active at each observation. An
-            inactive asset leaves its known group. A missing return for an active asset
-            does not change its supplied membership. Inactivity resets the asset's EW
-            estimates.
-
-        available_mask : array-like of shape (n_observations, n_assets), optional
-            Boolean mask indicating which assets are available for grouping. Only the
-            last observation determines the current groups. An unavailable asset has
-            label -1 and NaN covariances, but its returns still update the EW estimates
-            and the shared history of its group.
+            inactive asset leaves its known group and its EW estimates are reset. A
+            missing return for an active asset counts as a holiday. Without
+            `active_mask`, the first valid return marks the start of the asset's
+            history.
 
         Returns
         -------
@@ -295,7 +295,7 @@ class BlockDiagonalEWCovariance(BaseCovariance):
         Raises
         ------
         ValueError
-            If a parameter is invalid or the labels or masks do not match `X`.
+            If a parameter is invalid or the labels or active mask do not match `X`.
 
         Warns
         -----
@@ -307,11 +307,7 @@ class BlockDiagonalEWCovariance(BaseCovariance):
         """
         self._reset()
         return self.partial_fit(
-            X,
-            y,
-            group_labels=group_labels,
-            active_mask=active_mask,
-            available_mask=available_mask,
+            X, y, group_labels=group_labels, active_mask=active_mask
         )
 
     def partial_fit(
@@ -321,7 +317,6 @@ class BlockDiagonalEWCovariance(BaseCovariance):
         *,
         group_labels: ArrayLike | None = None,
         active_mask: ArrayLike | None = None,
-        available_mask: ArrayLike | None = None,
     ) -> BlockDiagonalEWCovariance:
         """Incrementally fit the block-diagonal EW covariance estimator.
 
@@ -330,7 +325,7 @@ class BlockDiagonalEWCovariance(BaseCovariance):
         Parameters
         ----------
         X : array-like of shape (n_observations, n_assets)
-            New asset returns in the original asset order.
+            New asset returns.
 
         y : Ignored
             Not used, present for API consistency by convention.
@@ -345,9 +340,6 @@ class BlockDiagonalEWCovariance(BaseCovariance):
         active_mask : array-like of shape (n_observations, n_assets), optional
             Active assets at each observation, as in `fit`.
 
-        available_mask : array-like of shape (n_observations, n_assets), optional
-            Assets available for grouping at the last observation, as in `fit`.
-
         Returns
         -------
         self : BlockDiagonalEWCovariance
@@ -356,7 +348,7 @@ class BlockDiagonalEWCovariance(BaseCovariance):
         Raises
         ------
         ValueError
-            If a parameter is invalid or the labels or masks do not match `X`.
+            If a parameter is invalid or the labels or active mask do not match `X`.
 
         Warns
         -----
@@ -368,14 +360,14 @@ class BlockDiagonalEWCovariance(BaseCovariance):
         X = skv.validate_data(
             self, X, reset=first_call, dtype=float, ensure_all_finite="allow-nan"
         )
-        expected_shape = X.shape
+
+        n_observations, n_assets = X.shape
+
         active_mask = _validate_mask(X=X, mask=active_mask, name="active_mask")
-        available_mask = _validate_mask(X=X, mask=available_mask, name="available_mask")
 
         if first_call:
             self._validate_params()
             self._initialize()
-
             # The full universe and known groups must start with the same observations.
             X = apply_window_size(X, window_size=self.window_size)
             if active_mask is not None:
@@ -384,7 +376,8 @@ class BlockDiagonalEWCovariance(BaseCovariance):
         memberships = _current_groups(
             group_labels=group_labels,
             active_mask=active_mask,
-            expected_shape=expected_shape,
+            n_observations=n_observations,
+            n_assets=n_assets,
             window_size=len(X),
         )
 
@@ -392,12 +385,14 @@ class BlockDiagonalEWCovariance(BaseCovariance):
         self.location_ = self._ew_covariance.location_
         full_covariance = self._ew_covariance.covariance_
         available = np.isfinite(full_covariance.diagonal())
-        if available_mask is not None:
-            available &= available_mask[-1]
 
         known_groups = self._update_known_groups(
             X=X, memberships=memberships, available=available
         )
+
+        if self.corr_threshold < 1:
+            self._update_return_buffer(X=X, active_mask=active_mask)
+
         self.covariance_, self.labels_ = self._compute_block_diagonal_covariance(
             full_covariance=full_covariance,
             available=available,
@@ -411,7 +406,7 @@ class BlockDiagonalEWCovariance(BaseCovariance):
         _validate_bool(self.adaptive_corr_threshold, "adaptive_corr_threshold")
 
     def _initialize(self) -> None:
-        """Initialize the EW covariance estimator, group history and warning state."""
+        """Initialize internal estimator state."""
         # We apply the nearest positive definite correction to the final blocks only.
         self._ew_covariance = EWCovariance(
             half_life=self.half_life,
@@ -419,8 +414,83 @@ class BlockDiagonalEWCovariance(BaseCovariance):
             assume_centered=self.assume_centered,
             nearest=False,
         )
-        self._group_history: dict[tuple[object, tuple[int, ...]], _GroupState] = {}
+        self._group_history: dict[tuple[int, ...], _GroupState] = {}
         self._warned_groups: set[tuple[object, str]] = set()
+        self._n_active_observations = np.zeros(self.n_features_in_, dtype=int)
+        self._return_buffer: FloatArray | None = None
+        self._buffer_n_seen = 0
+
+    def _update_return_buffer(
+        self, X: FloatArray, active_mask: BoolArray | None
+    ) -> None:
+        """Retain recent returns for known groups with late listings that may merge.
+
+        Parameters
+        ----------
+        X : ndarray of shape (n_observations, n_assets)
+            Returns from the current batch.
+
+        active_mask : ndarray of shape (n_observations, n_assets) or None
+            Assets active at each observation. Without a mask, leading NaNs indicate
+            that the asset has no return history yet.
+        """
+        # We count observations since activation, including holidays. Counting valid
+        # returns alone would confuse different trading calendars with late listings.
+        counts = self._n_active_observations
+        counts += len(X)
+        if active_mask is not None:
+            # Counting back to the last inactive observation excludes earlier listings.
+            inactive = ~active_mask.all(axis=0)
+            counts[inactive] = np.argmin(active_mask[::-1, inactive], axis=0)
+        else:
+            # Only assets without a return history need a search for the first return.
+            pending = (counts == len(X)) & np.isnan(X[0])
+            if pending.any():
+                valid = np.isfinite(X[:, pending])
+                counts[pending] = np.where(
+                    valid.any(axis=0), len(X) - valid.argmax(axis=0), 0
+                )
+
+        # A group can only use observations since its last membership change and the
+        # listing of its newest member. Once a group needs earlier batches, we know
+        # that the entire current batch must be appended.
+        window_size = 0
+        if self._group_history and np.ptp(counts) > 0:
+            for members, state in self._group_history.items():
+                active_counts = counts[list(members)]
+                n_active = active_counts.min()
+                if n_active == active_counts.max():
+                    continue
+                window_size = max(window_size, min(state.n_observations, n_active))
+                if window_size > len(X):
+                    break
+
+        if window_size == 0:
+            self._return_buffer = None
+            self._buffer_n_seen = 0
+            return
+
+        # Holidays occupy space in the buffer but do not count toward the minimum.
+        # We allow up to a third of a full window to have missing returns.
+        min_window = _MIN_BUFFER_MULTIPLIER * self._ew_covariance._min_observations
+        limit = int(np.ceil(max(_BUFFER_HALF_LIVES * self.half_life, min_window)))
+        window_size = min(window_size, limit)
+        if self._return_buffer is None or window_size <= len(X):
+            self._return_buffer = X[-window_size:].copy()
+            self._buffer_n_seen = len(self._return_buffer)
+            return
+
+        # The circular buffer grows only as returns arrive. Once full, each new
+        # observation replaces the oldest without copying the entire history.
+        start = self._buffer_n_seen
+        self._buffer_n_seen += len(X)
+        capacity = len(self._return_buffer)
+        if capacity < min(self._buffer_n_seen, limit):
+            size = min(max(2 * capacity, self._buffer_n_seen), limit)
+            buffer = np.zeros((size, self.n_features_in_))
+            buffer[:capacity] = self._return_buffer
+            self._return_buffer = buffer
+        self._return_buffer[np.arange(start, self._buffer_n_seen) % limit] = X
 
     def _compute_block_diagonal_covariance(
         self,
@@ -428,7 +498,7 @@ class BlockDiagonalEWCovariance(BaseCovariance):
         available: BoolArray,
         known_groups: dict[tuple[int, ...], FloatArray | None],
     ) -> tuple[FloatArray, IntArray]:
-        """Group available assets and assemble the covariance blocks in asset order.
+        """Group available assets and assemble the covariance blocks.
 
         Parameters
         ----------
@@ -450,22 +520,37 @@ class BlockDiagonalEWCovariance(BaseCovariance):
         labels : ndarray of shape (n_assets,)
             Integer group assignments with -1 for unavailable assets.
         """
-        # Shared observations affect the coefficients within known groups. We use the
-        # full-history correlations to decide which groups can merge.
+        # We use full-history correlations to decide which groups can merge, even when
+        # we estimate correlations within the resulting groups on shared observations.
         labels = _cluster_assets(
             full_covariance=full_covariance,
             available=available,
             corr_threshold=self._get_corr_threshold(),
             known_groups=[np.asarray(idx) for idx in known_groups],
         )
+
+        buffer = self._return_buffer
+        windows = self._merged_group_windows(labels=labels, known_groups=known_groups)
         variances = full_covariance.diagonal()
         covariance = np.diag(variances)
         for idx in _split_groups(labels):
             ix = np.ix_(idx, idx)
-            # If a known group merged with other assets, we keep the entire block from
-            # the full covariance matrix. Replacing just part of it can make the block
-            # indefinite.
-            group_corr = known_groups.get(tuple(idx))
+            window_size = windows.get(labels[idx[0]])
+            if buffer is None or window_size is None:
+                group_corr = known_groups.get(tuple(idx))
+            else:
+                # We exclude returns before the last activation of any member,
+                # including assets that joined the group through complete linkage.
+                end = self._buffer_n_seen
+                n_active = self._n_active_observations[idx].min()
+                n = min(window_size, n_active, end, len(buffer))
+                indices = np.arange(end - n, end) % len(buffer)
+                # Replacing only the known correlations can make the block indefinite,
+                # so we re-estimate the entire block on the same observations.
+                group_corr = self._update_group_correlation(
+                    X=buffer[np.ix_(indices, idx)], state=_GroupState()
+                )
+
             if group_corr is None:
                 block = full_covariance[ix]
             else:
@@ -480,15 +565,61 @@ class BlockDiagonalEWCovariance(BaseCovariance):
                     higham=self.higham,
                     higham_max_iteration=self.higham_max_iteration,
                 )
+
             covariance[ix] = block
 
         covariance[~available] = np.nan
         covariance[:, ~available] = np.nan
+
         # Group labels initially refer to asset indices. We number the final groups
         # consecutively, starting at zero.
         _, labels[available] = np.unique(labels[available], return_inverse=True)
         labels[~available] = MISSING_CATEGORY_CODE
+
         return covariance, labels
+
+    def _merged_group_windows(
+        self,
+        labels: IntArray,
+        known_groups: dict[tuple[int, ...], FloatArray | None],
+    ) -> dict[int, int]:
+        """Find the history available to each group affected by late listings.
+
+        Parameters
+        ----------
+        labels : ndarray of shape (n_assets,)
+            Group assignments after complete linkage.
+
+        known_groups : dict
+            Known group members mapped to their shared-history correlations or None
+            while their estimates are unavailable.
+
+        Returns
+        -------
+        windows : dict
+            Group labels mapped to the number of observations since the most recent
+            membership change among their known groups.
+        """
+        if self._return_buffer is None:
+            return {}
+
+        sizes = np.bincount(labels)
+        windows = {}
+        late_listings = set()
+        for members, corr in known_groups.items():
+            label = labels[members[0]]
+
+            # A known group that stayed separate already has its own estimate.
+            if sizes[label] == len(members):
+                continue
+
+            # A zero window keeps the full block until all known groups are ready.
+            length = 0 if corr is None else self._group_history[members].n_observations
+            windows[label] = min(windows.get(label, length), length)
+            if np.ptp(self._n_active_observations[list(members)]):
+                late_listings.add(label)
+
+        return {label: windows[label] for label in late_listings if windows[label]}
 
     def _get_corr_threshold(self) -> float | FloatArray:
         """Determine the minimum absolute correlation for inferring groups.
@@ -499,7 +630,7 @@ class BlockDiagonalEWCovariance(BaseCovariance):
             Fixed threshold or one threshold per asset based on the effective number of
             observations used to estimate its correlations.
         """
-        if not self.adaptive_corr_threshold or self.corr_threshold in (0, 1):
+        if not self.adaptive_corr_threshold or self.corr_threshold == 1:
             return self.corr_threshold
 
         decay = self._ew_covariance._decay
@@ -556,21 +687,16 @@ class BlockDiagonalEWCovariance(BaseCovariance):
         for group in memberships:
             idx = group.asset_indices
             members = tuple(idx)
-            key = (group.label, members)
             # We can reuse the previous observations only if the label and members
             # stayed the same throughout the batch.
-            state = previous_history.get(key) if group.start == 0 else None
+            state = previous_history.get(members)
+            if state is None or group.start > 0 or state.label != group.label:
+                state = _GroupState(label=group.label)
 
-            if state is None:
-                state = _GroupState()
+            self._group_history[members] = state
 
-            self._group_history[key] = state
-
-            group_corr = state.update(
-                X=X[group.start :, idx],
-                decay=self._ew_covariance._decay,
-                min_observations=self._ew_covariance._min_observations,
-                assume_centered=self.assume_centered,
+            group_corr = self._update_group_correlation(
+                X=X[group.start :, idx], state=state
             )
 
             # During warm-up, we keep the assets with variance estimates together. The
@@ -593,7 +719,8 @@ class BlockDiagonalEWCovariance(BaseCovariance):
                 "have more assets than shared observations or contain pairs with "
                 f"absolute correlations below {_WEAK_CORRELATION:.2f}."
             )
-            if 0 < self.corr_threshold < 1:
+
+            if self.corr_threshold < 1:
                 message += (
                     " Keeping these assets together can prevent a member from joining "
                     "a group of more strongly correlated assets."
@@ -601,6 +728,66 @@ class BlockDiagonalEWCovariance(BaseCovariance):
             warnings.warn(message, UserWarning, stacklevel=_find_stack_level())
 
         return known_groups
+
+    def _update_group_correlation(
+        self, X: FloatArray, state: _GroupState
+    ) -> FloatArray | None:
+        """Estimate the correlation using only observations shared by all members.
+
+        Parameters
+        ----------
+        X : ndarray of shape (n_observations, n_assets)
+            Returns for all group members over the observations to include.
+
+        state : _GroupState
+            EW history of the group to update in place.
+
+        Returns
+        -------
+        corr : ndarray of shape (n_assets, n_assets) or None
+            Correlations estimated on shared observations, or None during warm-up or if
+            any member has zero variance over those observations.
+        """
+        decay = self._ew_covariance._decay
+        min_observations = self._ew_covariance._min_observations
+        state.n_observations += len(X)
+        valid = np.isfinite(X)
+        if not valid.all():
+            X = X[valid.all(axis=1)]
+
+        state.n_shared_observations += len(X)
+        if state.covariance is None:
+            if state.n_shared_observations == 0:
+                return None
+
+            n_assets = X.shape[1]
+            state.covariance = np.zeros((n_assets, n_assets))
+            if not self.assume_centered:
+                state.mean = np.zeros((1, n_assets))
+
+        if len(X):
+            if state.mean is not None:
+                # The filter outputs the previous EW mean at each observation. Its final
+                # state is the mean to subtract at the next observation.
+                lagged_mean, state.mean = lfilter(
+                    [0, 1 - decay], [1, -decay], X, axis=0, zi=state.mean
+                )
+                X = X - lagged_mean
+            _update_ew_covariance(
+                covariance=state.covariance, innovations=X, decay=decay
+            )
+
+        # A member may have positive full-history variance but no variation over the
+        # shared observations. We keep the history and use the full block until a
+        # correlation can be estimated for every member.
+        if state.n_shared_observations < min_observations or np.any(
+            state.covariance.diagonal() <= 0
+        ):
+            return None
+
+        # The same bias correction applies to every member, so it cancels when we
+        # convert the covariance matrix to a correlation matrix.
+        return cov_to_corr(state.covariance)[0]
 
     def _check_group(
         self,
@@ -703,7 +890,8 @@ class _GroupMembership(NamedTuple):
 def _current_groups(
     group_labels: ArrayLike | None,
     active_mask: BoolArray | None,
-    expected_shape: tuple[int, int],
+    n_observations: int,
+    n_assets: int,
     window_size: int,
 ) -> list[_GroupMembership]:
     """Find the active assets in each known group and when the group last changed.
@@ -713,11 +901,14 @@ def _current_groups(
     group_labels : array-like or None
         One label per asset or per observation and asset.
 
-    active_mask : ndarray of shape (n_observations, n_assets) or None
-        Active assets at each observation.
+    active_mask : ndarray of shape (window_size, n_assets) or None
+        Active assets at each retained observation.
 
-    expected_shape : tuple of int
-        Shape of `X` before applying `window_size`.
+    n_observations : int
+        Number of observations in the current batch before applying `window_size`.
+
+    n_assets : int
+        Number of assets.
 
     window_size : int
         Number of observations retained from the current batch.
@@ -735,12 +926,11 @@ def _current_groups(
     if group_labels is None:
         return []
 
-    n_assets = expected_shape[1]
     labels = np.asarray(group_labels, dtype=object)
-    if labels.shape not in ((n_assets,), expected_shape):
+    if labels.shape not in ((n_assets,), (n_observations, n_assets)):
         raise ValueError(
-            f"group_labels must have shape ({n_assets},) or {expected_shape}, "
-            f"got {labels.shape}."
+            f"group_labels must have shape ({n_assets},) or "
+            f"({n_observations}, {n_assets}), got {labels.shape}."
         )
 
     # We encode fixed labels once, before applying the time-varying mask. Shifting the
@@ -777,13 +967,16 @@ def _current_groups(
 
 @dataclass(slots=True)
 class _GroupState:
-    """Track observations with valid returns for all assets in one known group.
+    """Track observations with valid returns for all assets in a group.
 
-    Each group keeps its own history across calls to `partial_fit`. A change in the
+    Known groups retain their history across calls to `partial_fit`. A change in the
     group label or its active members starts a new history.
 
     Parameters
     ----------
+    label : object, optional
+        Supplied group label, or None for a merged group.
+
     n_observations : int, default=0
         Number of observations since the label or active members last changed.
 
@@ -797,72 +990,11 @@ class _GroupState:
         Last EW mean when the returns are not assumed to be centered.
     """
 
+    label: object = None
     n_observations: int = 0
     n_shared_observations: int = 0
     covariance: FloatArray | None = None
     mean: FloatArray | None = None
-
-    def update(
-        self,
-        X: FloatArray,
-        decay: float,
-        min_observations: int,
-        assume_centered: bool,
-    ) -> FloatArray | None:
-        """Estimate the correlation using only observations shared by all members.
-
-        Parameters
-        ----------
-        X : ndarray of shape (n_observations, n_assets)
-            Returns for all members since the last change in membership in this batch.
-
-        decay : float
-            EWMA decay factor per shared observation.
-
-        min_observations : int
-            Minimum number of shared observations required to estimate correlations.
-
-        assume_centered : bool
-            Whether to assume returns have zero mean.
-
-        Returns
-        -------
-        corr : ndarray of shape (n_assets, n_assets) or None
-            Correlations estimated on shared observations, or None during warm-up or if
-            any member has zero variance over those observations.
-        """
-        self.n_observations += len(X)
-        X = X[np.isfinite(X).all(axis=1)]
-        self.n_shared_observations += len(X)
-        if self.covariance is None:
-            if self.n_shared_observations == 0:
-                return None
-            n_assets = X.shape[1]
-            self.covariance = np.zeros((n_assets, n_assets))
-            if not assume_centered:
-                self.mean = np.zeros((1, n_assets))
-
-        if len(X):
-            if self.mean is not None:
-                # The filter outputs the previous EW mean at each observation. Its final
-                # state is the mean to subtract at the next observation.
-                lagged_mean, self.mean = lfilter(
-                    [0, 1 - decay], [1, -decay], X, axis=0, zi=self.mean
-                )
-                X = X - lagged_mean
-            _update_ew_covariance(
-                covariance=self.covariance, innovations=X, decay=decay
-            )
-        # A member may have positive full-history variance but no variation over the
-        # shared observations. We keep the history and use the full block until a
-        # correlation can be estimated for every member.
-        if self.n_shared_observations < min_observations or np.any(
-            self.covariance.diagonal() <= 0
-        ):
-            return None
-        # The same bias correction applies to every member, so it cancels when we
-        # convert the covariance matrix to a correlation matrix.
-        return cov_to_corr(self.covariance)[0]
 
 
 def _split_groups(labels: IntArray) -> list[IntArray]:
@@ -904,7 +1036,7 @@ def _cluster_assets(
 
     corr_threshold : float or ndarray of shape (n_assets,)
         Minimum absolute correlation for merging groups. Each pair across groups must
-        strictly exceed both assets' thresholds. Zero keeps only the known groups.
+        strictly exceed both assets' thresholds.
 
     known_groups : list of ndarray
         Asset indices for each known group. All members of a known group stay together.
@@ -912,7 +1044,7 @@ def _cluster_assets(
     Returns
     -------
     labels : ndarray of shape (n_assets,)
-        Group assignments in asset order.
+        Group assignments.
     """
     labels = np.arange(len(full_covariance))
     representatives = labels.copy()
@@ -920,14 +1052,19 @@ def _cluster_assets(
     for idx in known_groups:
         representatives[idx] = idx[0]
 
-    if np.all(corr_threshold == 0) or np.all(corr_threshold >= 1):
+    if np.all(corr_threshold >= 1):
         return representatives
 
     similarity, _ = cov_to_corr(full_covariance)
     np.abs(similarity, out=similarity)
-    adjacency = similarity > corr_threshold
     if isinstance(corr_threshold, np.ndarray):
-        adjacency &= similarity > corr_threshold[:, None]
+        # Rounding can put the correlation of identical assets just above one. An
+        # infinite threshold prevents a spurious merge without clipping the matrix.
+        threshold = np.where(corr_threshold >= 1, np.inf, corr_threshold)
+        adjacency = similarity > threshold
+        adjacency &= similarity > threshold[:, None]
+    else:
+        adjacency = similarity > corr_threshold
 
     # The first asset represents its group. We check each pair before taking the minimum
     # because the weakest correlation and the highest threshold can belong to different

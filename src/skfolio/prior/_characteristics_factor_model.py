@@ -541,6 +541,11 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
         `idio_corr_group`. A custom estimator must provide a positive semidefinite
         covariance matrix for assets with available estimates.
 
+        If `BlockDiagonalEWCovariance` requires fewer observations than
+        `idio_variance_estimator`, an asset can influence grouping before its
+        idiosyncratic variance is available. To align the two warm-up periods, set
+        `min_observations` to the same value on both estimators.
+
     idio_corr_threshold : float or None, default=0.0
         Deprecated and scheduled for removal in 2.0. Set `corr_threshold` on
         :class:`~skfolio.moments.BlockDiagonalEWCovariance`. For example, replace
@@ -563,13 +568,13 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
         same issuer identifier to different share classes of a company.
 
         If only `idio_corr_group` is given, the model uses
-        `BlockDiagonalEWCovariance(corr_threshold=0)`. It estimates correlations from
+        `BlockDiagonalEWCovariance(corr_threshold=1)`. It estimates correlations from
         returns within each known group and sets correlations between groups to zero.
 
-        With a positive `corr_threshold`, an ADR with a missing issuer label can join
-        two share classes if its absolute correlation with each exceeds the
-        corresponding threshold. Assets with the same label stay together, so a broad
-        classification such as industry can prevent stronger links from being inferred.
+        With `corr_threshold` below 1, an ADR with a missing issuer label can join two
+        share classes if its absolute correlation with each exceeds the corresponding
+        threshold. Assets with the same label stay together, so a broad classification
+        such as industry can prevent stronger links from being inferred.
 
     max_history : int, optional
         Maximum number of fitted observations to retain in time-series outputs and asset
@@ -2072,7 +2077,7 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
         threshold = self.idio_corr_threshold
         if not threshold:
             if estimator is None and self.idio_corr_group is not None:
-                return BlockDiagonalEWCovariance(corr_threshold=0)
+                return BlockDiagonalEWCovariance(corr_threshold=1)
             return estimator
 
         # TODO remove support in v2.0.
@@ -2769,7 +2774,6 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
             method,
             estimation_mask=estimation_mask,
             active_mask=active_mask,
-            available_mask=np.isfinite(idio_variances),
             group_labels=group_labels,
         )
 

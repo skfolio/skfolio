@@ -46,13 +46,13 @@ def _model(**params):
     )
 
 
-@pytest.mark.parametrize("threshold", [0.0, 0.9])
+@pytest.mark.parametrize("threshold", [None, 0.9])
 @pytest.mark.parametrize("group", [None, "issuer"])
 def test_grouping_preserves_separate_variances(threshold, group):
     panel, X = _data()
     m = _model(
         idio_corr_estimator=BlockDiagonalEWCovariance(corr_threshold=threshold)
-        if threshold
+        if threshold is not None
         else None,
         idio_corr_group=group,
     )
@@ -60,14 +60,14 @@ def test_grouping_preserves_separate_variances(threshold, group):
     fm = m.factor_model_
     v = fm.idio_variances[-1]
     est = m.idio_corr_estimator_
-    if not threshold and group is None:
+    if threshold is None and group is None:
         assert est is None
         np.testing.assert_array_equal(fm.idio_covariance, v)
         return
     np.testing.assert_array_equal(fm.idio_covariance, fm.idio_covariance.T)
     np.testing.assert_array_equal(fm.idio_covariance.diagonal(), v)
     assert isinstance(est, BlockDiagonalEWCovariance)
-    assert est.corr_threshold == threshold
+    assert est.corr_threshold == (1 if threshold is None else threshold)
     assert est.half_life == 126
     assert est.min_observations == 40
     assert not est._ew_covariance.nearest
@@ -75,7 +75,7 @@ def test_grouping_preserves_separate_variances(threshold, group):
     corr, std = cov_to_corr(fm.idio_covariance)
     np.testing.assert_allclose(std**2, v)
     assert (corr[0, 1] > 0.2) == (group is not None)
-    assert (corr[2, 3] < -0.9) == (threshold > 0)
+    assert (corr[2, 3] < -0.9) == (threshold is not None)
     np.linalg.cholesky(fm.idio_covariance)
     expected = fm.effective_loading_matrix @ fm.effective_factor_covariance
     np.testing.assert_allclose(
@@ -85,7 +85,7 @@ def test_grouping_preserves_separate_variances(threshold, group):
 
 
 @pytest.mark.parametrize("max_history", [None, 20])
-@pytest.mark.parametrize("threshold", [0.0, 0.9])
+@pytest.mark.parametrize("threshold", [0.0, 0.9, 1.0])
 def test_incremental_history_and_investment_subset(max_history, threshold):
     panel, X = _data()
     model = _model(
@@ -135,12 +135,12 @@ def test_incremental_history_and_investment_subset(max_history, threshold):
     )
 
 
-@pytest.mark.parametrize("threshold", [0.0, 0.3])
+@pytest.mark.parametrize("threshold", [None, 0.3])
 def test_max_history_releases_initial_exposures(threshold):
     panel, X = _data()
     m = _model(
         idio_corr_estimator=BlockDiagonalEWCovariance(corr_threshold=threshold)
-        if threshold
+        if threshold is not None
         else None,
     )
     expected = sk.clone(m).fit(X, characteristics=panel).factor_model_
@@ -248,7 +248,7 @@ def test_ignored_estimator_does_not_request_metadata():
 
 
 @pytest.mark.parametrize("method", ["fit", "partial_fit"])
-@pytest.mark.parametrize("key", ["estimation_mask", "group_labels", "available_mask"])
+@pytest.mark.parametrize("key", ["estimation_mask", "group_labels"])
 def test_conflicting_idio_metadata_raises(method, key):
     panel, X = _data()
     split = 159
@@ -458,7 +458,7 @@ def test_concurrent_warmup_for_late_listing(variance_min, corr_min):
         idio_corr_group="issuer",
         idio_corr_estimator=BlockDiagonalEWCovariance(
             min_observations=corr_min,
-            corr_threshold=0,
+            corr_threshold=1,
         ),
         inv_idio_variance_weight_shrinkage=0.5,
     ).set_params(idio_variance_estimator__min_observations=variance_min)
@@ -469,9 +469,15 @@ def test_concurrent_warmup_for_late_listing(variance_min, corr_min):
         start = end
         fm = model.factor_model_
         count = np.isfinite(fm.idio_returns[:, 1]).sum()
+        labels = model.idio_corr_estimator_.labels_
+        if count < corr_min:
+            assert labels[1] == -1
+        else:
+            assert labels[1] == labels[0] != -1
+
         if count < variance_min:
             assert np.isnan(fm.idio_covariance[1]).all()
-            assert model.idio_corr_estimator_.labels_[1] == -1
+            assert np.isnan(fm.idio_covariance[:, 1]).all()
         elif count < corr_min:
             assert fm.idio_covariance[1, 1] == fm.idio_variances[-1, 1]
             assert fm.idio_covariance[0, 1] == 0
