@@ -3,6 +3,7 @@
 from skfolio.moments.covariance import (
     OAS,
     BaseCovariance,
+    BlockDiagonalEWCovariance,
     DenoiseCovariance,
     DetoneCovariance,
     EWCovariance,
@@ -38,6 +39,7 @@ __all__ = [
     "BaseCovariance",
     "BaseMu",
     "BaseVariance",
+    "BlockDiagonalEWCovariance",
     "DenoiseCovariance",
     "DetoneCovariance",
     "EWCovariance",

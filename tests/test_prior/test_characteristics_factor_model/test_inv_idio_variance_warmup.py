@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from skfolio.moments import EWCovariance
+from skfolio.moments import BlockDiagonalEWCovariance
 from skfolio.moments.variance import EWVariance
 from skfolio.prior import CharacteristicsFactorModel
 
@@ -195,7 +195,7 @@ def test_blend_matches_nominal_shrinkage():
     np.testing.assert_allclose(weights[~eligible], 0.0, atol=1e-12)
 
 
-def test_idio_corr_threshold_with_partial_warmup():
+def test_idio_covariance_with_partial_warmup():
     """Correlation overlay keeps NaN rows for assets still warming up."""
     rng = np.random.default_rng(789)
     n_obs, n_assets = 90, 10
@@ -231,7 +231,7 @@ def test_idio_corr_threshold_with_partial_warmup():
         regression_mcap_power=0,
         min_regression_assets=6,
         idio_variance_estimator=EWVariance(half_life=3, min_observations=10),
-        idio_corr_threshold=0.1,
+        idio_corr_estimator=BlockDiagonalEWCovariance(corr_threshold=0.1),
     )
     model.fit(X, characteristics=panel)
 
@@ -251,7 +251,7 @@ def test_idio_corr_threshold_with_partial_warmup():
     np.testing.assert_allclose(np.diag(sub_block), latest_var[ready], rtol=1e-10)
 
 
-def test_idio_corr_nan_correlations_treated_as_zero():
+def test_idio_covariance_during_correlation_warmup():
     """Correlation warmup degrades to a diagonal idio covariance."""
     rng = np.random.default_rng(987)
     n_obs, n_assets = 50, 9
@@ -271,8 +271,11 @@ def test_idio_corr_nan_correlations_treated_as_zero():
         regression_mcap_power=0,
         min_regression_assets=6,
         idio_variance_estimator=EWVariance(half_life=2, min_observations=2),
-        idio_corr_estimator=EWCovariance(half_life=20, min_observations=200),
-        idio_corr_threshold=0.1,
+        idio_corr_estimator=BlockDiagonalEWCovariance(
+            half_life=20,
+            min_observations=200,
+            corr_threshold=0.1,
+        ),
     )
     model.fit(X, characteristics=panel)
 

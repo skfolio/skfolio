@@ -12,8 +12,34 @@ from skfolio.typing import BoolArray, FloatArray, IntArray
 from skfolio.utils.stats import is_cholesky_dec
 
 
+def _update_ew_covariance(
+    covariance: FloatArray, innovations: FloatArray, decay: float
+) -> None:
+    """Update the EW covariance in place from complete observations.
+
+    The weighted Gram matrix applies all updates in one matrix multiplication.
+
+    Parameters
+    ----------
+    covariance : ndarray of shape (n_assets, n_assets)
+        Uncorrected EW covariance before the update.
+
+    innovations : ndarray of shape (n_observations, n_assets)
+        Returns relative to the lagged EW mean, or raw returns when `assume_centered` is
+        True. All assets must have valid returns at every observation.
+
+    decay : float
+        Decay factor per observation.
+    """
+    n_observations = len(innovations)
+    weights = (1.0 - decay) * decay ** np.arange(n_observations - 1, -1, -1)
+    weighted_returns = innovations * np.sqrt(weights)[:, None]
+    covariance *= decay**n_observations
+    covariance += weighted_returns.T @ weighted_returns
+
+
 def _repair_partial_ew_update(
-    state: FloatArray, valid: BoolArray, obs_count: IntArray, decay: float
+    state: FloatArray, valid: BoolArray, observation_counts: IntArray, decay: float
 ) -> None:
     r"""Repair an indefinite exponentially weighted update in place.
 
@@ -34,7 +60,7 @@ def _repair_partial_ew_update(
         Active assets with valid returns at the current observation. A zero return is
         valid.
 
-    obs_count : ndarray of int of shape (n_assets,)
+    observation_counts : ndarray of int of shape (n_assets,)
         Per-asset counts of valid returns through the current observation. Positive
         counts identify assets with history, including those still warming up.
 
@@ -51,7 +77,7 @@ def _repair_partial_ew_update(
     weight :math:`1-\lambda`. This preserves positive semidefiniteness if the previous
     state was positive semidefinite.
     """
-    has_observations = obs_count > 0
+    has_observations = observation_counts > 0
     missing = has_observations & ~valid
 
     if not missing.any() or not valid.any():
