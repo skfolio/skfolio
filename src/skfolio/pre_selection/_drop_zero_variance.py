@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import numpy as np
 import sklearn.base as skb
 import sklearn.feature_selection as skf
 import sklearn.utils.validation as skv
@@ -18,15 +19,15 @@ class DropZeroVariance(skf.SelectorMixin, skb.BaseEstimator):
 
     On short windows, some assets can experience a near-zero variance, making
     the covariance matrix improper for optimization. This simple transformer drops
-    assets whose variance is below some threshold.
+    assets whose variance is at or below the threshold.
 
     Parameters
     ----------
     threshold : float, default=1e-8
-        Minimum variance threshold. The default value is 1e-8. For daily asset returns,
-        this value filters out assets whose daily standard deviation is below 1e-4
-        (0.01%), which corresponds to an annual standard deviation of approximately
-        0.16%, assuming 252 trading days.
+        Non-negative variance threshold. Set to zero to drop only constant assets.
+        For daily returns, the default threshold filters out assets with a daily
+        standard deviation at or below 1e-4 (0.01%). This corresponds to an annual
+        standard deviation of approximately 0.16%, assuming 252 trading days.
 
     Attributes
     ----------
@@ -64,11 +65,14 @@ class DropZeroVariance(skf.SelectorMixin, skb.BaseEstimator):
         """
         X = skv.validate_data(self, X)
         if self.threshold < 0:
-            raise ValueError(
-                f"`threshold` must be higher than 0, got {self.threshold}."
-            )
+            raise ValueError(f"`threshold` must be non-negative, got {self.threshold}.")
 
-        self.to_keep_ = X.var(axis=0) > self.threshold
+        # Rounding the mean of a constant column can produce a nonzero variance.
+        self.to_keep_ = X.min(axis=0) != X.max(axis=0)
+        if self.threshold != 0:
+            # Accumulate in at least float64 so small variances survive low-precision inputs.
+            variance = X.var(axis=0, dtype=np.result_type(X.dtype, np.float64))
+            self.to_keep_ &= variance > self.threshold
 
         return self
 
