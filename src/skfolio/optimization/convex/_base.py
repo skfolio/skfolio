@@ -13,7 +13,7 @@ import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
 from enum import auto
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 
 import cvxpy as cp
 import cvxpy.constraints.constraint as cpc
@@ -3239,7 +3239,9 @@ def _solve(
             error = _solve_error_message(solver, status, params_string)
         raise ConvexOptimizationError(error) from solver_error
 
-    factor_value = factor.value
+    # CVXPY also allows sparse and complex values. Here the factor is a real
+    # scalar and the weights are a dense, real vector.
+    factor_value = cast(float | FloatArray | None, factor.value)
     if (
         factor_value is None
         or not np.isfinite(factor_value)
@@ -3251,7 +3253,7 @@ def _solve(
     factor_value = float(factor_value)
 
     with np.errstate(over="ignore", invalid="ignore"):
-        weights = w.value / factor_value
+        weights = cast(FloatArray, w.value) / factor_value
     if not np.isfinite(weights).all():
         raise ConvexOptimizationError("Allocation produced non-finite weights.")
 
@@ -3281,7 +3283,9 @@ def _solve(
                 else boolean.value
             )
             if sp.issparse(boolean_value):
-                boolean_value = boolean_value.toarray()  # ty: ignore[missing-union-attribute]
+                boolean_value = cast(
+                    sp.coo_array | sp.dia_array | sp.dia_matrix, boolean_value
+                ).toarray()
             if not np.allclose(
                 recovered_boolean,
                 np.rint(boolean_value),
