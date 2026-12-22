@@ -241,9 +241,9 @@ The model is fitted as follows:
    expected factor returns (factor premia), factor covariance and factor return
    scenarios. This step can introduce factor covariance shrinkage, short-term
    volatility updating or Newey-West HAC correction.
-8. Estimate idiosyncratic variances with `idio_variance_estimator`, then form the
-   idiosyncratic covariance as a diagonal matrix or, when `idio_corr_threshold > 0`,
-   as a sparse covariance using correlation thresholding.
+8. Estimate idiosyncratic variances with `idio_variance_estimator`. The idiosyncratic
+   covariance is diagonal by default. To model correlations between linked securities,
+   use `idio_corr_estimator`, `idio_corr_group` or both.
 9. If provided, fit `alpha_estimator` to produce an alpha forecast. Decompose it into
    spanned alpha and orthogonal alpha, blend factor-implied asset expected returns with
    the spanned alpha using `spanned_alpha_shrinkage`, shrink the orthogonal alpha
@@ -1655,23 +1655,42 @@ after the factor structure is removed (e.g. multiple share classes, ADRs versus
 ordinary shares, or dual listings). Without correction, optimizers treat such
 pairs as diversified sources of idiosyncratic risk and may over-allocate to them.
 
-Correlation thresholding addresses these cases. When `idio_corr_threshold` is set to
-:math:`\tau > 0`, the `idio_corr_estimator` (defaulting to
-:class:`~skfolio.moments.EWCovariance`) is fitted on idiosyncratic returns
-standardized by their contemporaneous idiosyncratic volatility. Only the correlation
-component of its output is retained: off-diagonal correlations with
-:math:`|\rho_{ij}| \le \tau` are set to zero, and the surviving correlations are
-recombined with the latest per-asset variances to form a sparse idiosyncratic
-covariance. Variances and correlations are estimated separately because a single full
-covariance estimator would mix per-asset variance estimation with off-diagonal
-correlation noise. This keeps variances driven by `idio_variance_estimator` and
-applies the correlation overlay only where residual correlations are large enough to
-retain.
+The model estimates these correlations separately from variances. It fits the
+covariance estimator specified by `idio_corr_estimator` on idiosyncratic returns
+standardized by their contemporaneous volatility. It retains only the correlations
+and combines them with the latest per-asset variances from `idio_variance_estimator`.
+This keeps noise in the correlation estimates from affecting individual variance
+forecasts.
+
+To decide which correlations to retain, the model can use known links between
+securities, infer links from returns or combine both. For example, a shared issuer
+identifier lets the model retain the estimated correlation between two share
+classes even when it is weak. If issuer identifiers are missing for some
+securities, their returns can reveal additional links.
+
+:class:`~skfolio.moments.BlockDiagonalEWCovariance` keeps known groups together.
+Each security without a label starts in its own group. When inferring links, the
+estimator merges two groups only if every absolute residual correlation across
+the groups exceeds the threshold for that pair. The default `corr_threshold` of
+0.5 increases for short histories to reduce spurious links. Within each group,
+correlations are estimated from returns. Between groups, they are set to zero.
+
+To supply known groups, set `idio_corr_group` to the name of a categorical field
+in the `characteristics` panel. The model passes the field's values to
+`idio_corr_estimator` as `group_labels`. The estimator must accept this parameter.
+
+* `idio_corr_group="issuer"` alone restricts correlations to securities with
+  the same issuer identifier.
+* `idio_corr_estimator=BlockDiagonalEWCovariance()` alone infers groups from
+  returns.
+* With both parameters, an ADR with a missing issuer identifier can join two
+  share classes of the same issuer only if its absolute residual correlation
+  with each exceeds the threshold for that pair.
 
 Persistent residual correlation across a broader group, such as sub-industry
 peers under a coarse industry classification, signals a missing factor rather
 than a thresholding problem. Adding the factor keeps the idiosyncratic covariance
-sparse, while lowering :math:`\tau` to absorb the group reintroduces the
+sparse, while lowering `corr_threshold` to absorb the group reintroduces the
 estimation noise the diagonal assumption avoids.
 
 Idiosyncratic Risk Calibration
@@ -1836,7 +1855,7 @@ bias statistic then fall below 1.0 through 2021 as the forecasts lag the post-cr
 decline in volatility, while the Mahalanobis ratio falls back toward its target
 without crossing it. This low-variance underestimation originates mostly in the
 idiosyncratic block (residual correlations and missing factors) and is addressed
-with `idio_corr_threshold` and the optimizer-level regularization covered in
+with `idio_corr_estimator` and the optimizer-level regularization covered in
 :ref:`Orthogonal Space Regularization <factor_model_orthogonal_space_regularization>`.
 
 The summary table aggregates the four diagnostics over the full evaluation

@@ -155,6 +155,10 @@ class EWVariance(BaseVariance):
         Estimated variance vector. Contains NaN for assets that are inactive
         or that have not yet accumulated `min_observations` valid observations.
 
+    unmasked_variance_ : ndarray of shape (n_assets,)
+        Bias-corrected variances before applying `min_observations`. Early estimates can
+        be noisy or zero. Inactive assets and assets without a valid return have NaN.
+
     location_ : ndarray of shape (n_assets,)
         Estimated location (mean). If `assume_centered=True`, this is zeros.
         Otherwise, it tracks the EWMA mean of returns. Contains NaN for inactive
@@ -310,16 +314,13 @@ class EWVariance(BaseVariance):
             for returns in X:
                 self._process_return_row(returns, all_active)
 
-        variance = self._bias_correct_variance()
-
-        nan_mask = ~self._is_active | (self._obs_count < self._min_observations)
-        if np.any(nan_mask):
-            variance[nan_mask] = np.nan
+        self._set_variance(
+            self._bias_correct_variance(), self._obs_count, self._min_observations
+        )
 
         if not self.assume_centered and np.any(~self._is_active):
             self.location_[~self._is_active] = np.nan
 
-        self.variance_ = variance
         return self
 
     def _validate_params(self) -> None:
@@ -442,5 +443,6 @@ class EWVariance(BaseVariance):
 
     def _reset(self) -> None:
         """Reset fitted state."""
-        if hasattr(self, _FITTED_ATTR):
-            delattr(self, _FITTED_ATTR)
+        for attr in (_FITTED_ATTR, "unmasked_variance_"):
+            if hasattr(self, attr):
+                delattr(self, attr)

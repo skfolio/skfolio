@@ -21,6 +21,7 @@ from skfolio.exceptions import NonPositiveVarianceError
 from skfolio.moments import (
     OAS,
     BaseCovariance,
+    BlockDiagonalEWCovariance,
     DenoiseCovariance,
     DetoneCovariance,
     EWCovariance,
@@ -139,16 +140,22 @@ class TestReduceToFiniteActiveBlock:
 class TestBaseCovarianceMethods:
     """Test base class methods (mahalanobis, score) across all covariance estimators."""
 
-    @pytest.fixture
-    def estimators(self):
-        """Return a list of covariance estimators to test."""
-        return [
-            EmpiricalCovariance(),
-            EWCovariance(half_life=23),
-            LedoitWolf(),
-            OAS(),
-            ShrunkCovariance(),
+    @pytest.fixture(
+        params=[
+            EmpiricalCovariance,
+            EWCovariance,
+            BlockDiagonalEWCovariance,
+            LedoitWolf,
+            OAS,
+            ShrunkCovariance,
+            GeodesicShrinkageCovariance,
         ]
+    )
+    def estimator(self, request):
+        """Return a fresh covariance estimator for each inference test."""
+        if request.param is EWCovariance:
+            return EWCovariance(half_life=23)
+        return request.param()
 
     def test_mahalanobis_basic(self, X):
         """Test mahalanobis returns correct shape and positive values."""
@@ -244,25 +251,9 @@ class TestBaseCovarianceMethods:
         # Outliers should have larger distances on average
         assert distances_outliers.mean() > distances_normal.mean()
 
-    @pytest.mark.parametrize(
-        "estimator_class",
-        [
-            EmpiricalCovariance,
-            EWCovariance,
-            LedoitWolf,
-            OAS,
-            ShrunkCovariance,
-            GeodesicShrinkageCovariance,
-        ],
-    )
-    def test_mahalanobis_across_estimators(self, X, estimator_class):
+    def test_mahalanobis_across_estimators(self, X, estimator):
         """Test mahalanobis works across all estimator types."""
-        if estimator_class == EWCovariance:
-            model = estimator_class(half_life=23)
-        else:
-            model = estimator_class()
-
-        model.fit(X)
+        model = estimator.fit(X)
         distances = model.mahalanobis(X)
 
         assert distances.shape == (len(X),)
@@ -338,25 +329,9 @@ class TestBaseCovarianceMethods:
         # (shrinkage helps with estimation error)
         # We don't assert which is better, just that comparison is possible
 
-    @pytest.mark.parametrize(
-        "estimator_class",
-        [
-            EmpiricalCovariance,
-            EWCovariance,
-            LedoitWolf,
-            OAS,
-            ShrunkCovariance,
-            GeodesicShrinkageCovariance,
-        ],
-    )
-    def test_score_across_estimators(self, X, estimator_class):
+    def test_score_across_estimators(self, X, estimator):
         """Test score works across all estimator types."""
-        if estimator_class == EWCovariance:
-            model = estimator_class(half_life=23)
-        else:
-            model = estimator_class()
-
-        model.fit(X)
+        model = estimator.fit(X)
         score = model.score(X)
 
         assert isinstance(score, float)

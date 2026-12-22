@@ -252,6 +252,42 @@ class TestFields:
 
         np.testing.assert_array_equal(decoded, [["A", "MISSING"]])
 
+    @pytest.mark.parametrize("missing_label", [None, MISSING_CATEGORY_CODE])
+    def test_categorical_decode_distinguishes_missing_from_string_labels(
+        self, missing_label
+    ):
+        field = FieldCategorical(
+            np.array([[0, 1, MISSING_CATEGORY_CODE]]), levels=["None", "-1"]
+        )
+
+        decoded = field.decode(missing_label=missing_label)
+
+        assert decoded.dtype == object
+        assert decoded.tolist() == [["None", "-1", missing_label]]
+
+    def test_categorical_decode_numeric_levels(self):
+        field = FieldCategorical(np.array([[0, MISSING_CATEGORY_CODE]]), levels=[42])
+
+        np.testing.assert_array_equal(field.decode(missing_label="?"), [["42", "?"]])
+        assert field.decode(missing_label=None).tolist() == [[42, None]]
+
+    def test_categorical_decode_unsigned_codes(self):
+        field = FieldCategorical(np.array([[1, 0]], dtype=np.uint64), levels=["A", "B"])
+
+        np.testing.assert_array_equal(field.decode(), [["B", "A"]])
+
+    def test_categorical_decode_empty_levels(self):
+        field = FieldCategorical(np.full((1, 2), MISSING_CATEGORY_CODE), levels=[])
+
+        assert field.decode(missing_label=None).tolist() == [[None, None]]
+
+    def test_categorical_decode_out_of_bounds_preserves_codes(self):
+        field = FieldCategorical(np.array([[0, 1, 0]]), levels=["A", "B"])
+        field.values[0, :2] = [-2, 2]
+
+        assert field.decode(missing_label=None).tolist() == [[None, None, "A"]]
+        np.testing.assert_array_equal(field.values, [[-2, 2, 0]])
+
     def test_categorical_decode_empty_array_preserves_shape(self):
         field = FieldCategorical(
             np.empty((0, 2), dtype=np.int32),
@@ -902,6 +938,17 @@ class TestPanelAccessAndMutation:
         assert panel.fields["industry"].inactive_policy == InactivePolicy.IGNORE
         np.testing.assert_array_equal(panel["industry"], codes)
         np.testing.assert_array_equal(panel.fields["industry"].levels, ["energy"])
+
+    @pytest.mark.parametrize("missing_label", [None, MISSING_CATEGORY_CODE])
+    def test_decode_categorical_field_preserves_missing_label(self, missing_label):
+        panel = _make_full_panel()
+
+        for data in (panel, panel[:2]):
+            decoded = data.decode_categorical_field(
+                "sector", missing_label=missing_label
+            )
+            assert decoded[0, 0] == missing_label
+            assert decoded[0, 3] in ("Tech", "Health", "Finance")
 
     def test_add_3d_field_convenience(self):
         panel = _make_panel()

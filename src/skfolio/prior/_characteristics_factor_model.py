@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import warnings
 from graphlib import TopologicalSorter
 from typing import Any, ClassVar
 
@@ -31,12 +32,18 @@ from skfolio._constants import (
 )
 from skfolio.alpha import BaseAlpha
 from skfolio.base import BaseComposition
-from skfolio.containers import AssetPanel, InactivePolicy
+from skfolio.containers import (
+    MISSING_CATEGORY_CODE,
+    AssetPanel,
+    FieldCategorical,
+    InactivePolicy,
+)
 from skfolio.factor_exposure import BaseFactorExposure, DerivedFactor
 from skfolio.linear_model import BaseCSLinearModel, CSLinearRegression
 from skfolio.linear_model._cross_sectional._utils import _cs_neutralize
 from skfolio.moments import (
     BaseCovariance,
+    BlockDiagonalEWCovariance,
     EWCovariance,
     EWMu,
     RegimeAdjustedEWCovariance,
@@ -65,7 +72,9 @@ from skfolio.utils._factor_tools import (
 from skfolio.utils.equations import _validate_factor_names_and_families
 from skfolio.utils.stats import corr_to_cov, cov_nearest, cov_to_corr, safe_divide
 from skfolio.utils.tools import (
+    _call_estimator,
     _filter_supported_params,
+    _unwrap_frozen_estimator,
     _validate_non_negative_real,
     _validate_positive_integer,
     _validate_positive_real,
@@ -117,9 +126,9 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
        including expected factor returns (factor premia), factor covariance, and factor
        return scenarios. This step can introduce factor covariance shrinkage,
        short-term volatility updating, or Newey-West HAC correction.
-    8. Estimate idiosyncratic variances with `idio_variance_estimator`, then form
-       the idiosyncratic covariance as a diagonal matrix or, when
-       `idio_corr_threshold > 0`, as a sparse covariance using correlation thresholding.
+    8. Estimate idiosyncratic variances with `idio_variance_estimator`. By default, the
+       idiosyncratic covariance is diagonal. Optionally estimate correlations on
+       standardized residuals with `idio_corr_estimator`.
     9. If provided, fit `alpha_estimator` to produce an alpha forecast. Decompose it
        into factor-spanned and orthogonal alphas, blend factor-implied asset expected
        returns with the spanned alpha using `spanned_alpha_shrinkage`, shrink the
@@ -507,37 +516,60 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
         :class:`~skfolio.moments.RegimeAdjustedEWVariance`.
 
     idio_corr_estimator : BaseCovariance, optional
-        Estimator for idiosyncratic correlation thresholding. Although this parameter
-        accepts a :class:`~skfolio.moments.BaseCovariance` estimator, only the
-        correlation component of its output is retained.
+        Estimator for idiosyncratic correlations. Only the correlation component of the
+        fitted :class:`~skfolio.moments.BaseCovariance` estimator is retained.
 
         The estimator is fitted on idiosyncratic returns standardized by their
         contemporaneous idiosyncratic volatility from `idio_variance_estimator`. The
-        resulting covariance matrix is converted to a correlation matrix, thresholded
-        with `idio_corr_threshold` and recombined with the latest per-asset
-        idiosyncratic variances to produce the final idiosyncratic covariance.
+        resulting correlations are combined with the latest per-asset idiosyncratic
+        variances to produce the final idiosyncratic covariance.
 
         By construction, idiosyncratic returns should be nearly uncorrelated after
         removing the factor structure, so the idiosyncratic covariance is diagonal by
-        default. Correlation thresholding addresses cases where this assumption can
-        break down, such as linked securities, multiple share classes, ADRs versus
-        ordinary shares, or dual listings. Without it, optimizers may treat highly
-        related securities as diversified sources of idiosyncratic risk.
+        default. This assumption can break down for linked securities, such as multiple
+        share classes, ADRs versus ordinary shares, or dual listings. Ignoring these
+        correlations can lead optimizers to treat highly related securities as
+        diversified sources of idiosyncratic risk.
 
-        Variances and correlations are estimated separately because a single full
-        covariance estimator would mix per-asset variance estimation with off-diagonal
-        correlation noise. This keeps per-asset variances driven by
-        `idio_variance_estimator` and applies correlation thresholding only where
-        residual correlations are large enough to retain.
+        Variances and correlations are estimated separately so that noise in the
+        estimated correlations does not affect per-asset variances.
+        `idio_variance_estimator` determines the diagonal, while `idio_corr_estimator`
+        affects only the off-diagonal entries.
 
-        The default (`None`) is :class:`~skfolio.moments.EWCovariance` [3]_.
-        Correlation thresholding is used only when `idio_corr_threshold > 0`.
+        Use :class:`~skfolio.moments.BlockDiagonalEWCovariance` to infer groups from
+        exponentially weighted correlations [3]_ or combine them with known groups from
+        `idio_corr_group`. A custom estimator must provide a positive semidefinite
+        covariance matrix for assets with available estimates.
 
-    idio_corr_threshold : float, default=0.0
-        Absolute correlation threshold :math:`\tau` used for idiosyncratic correlation
-        thresholding. Off-diagonal correlations with :math:`|\rho_{ij}| \le \tau` are
-        set to zero. If `0` (default), correlation thresholding is disabled and the
-        idiosyncratic covariance is diagonal.
+    idio_corr_threshold : float or None, default=0.0
+        Deprecated and scheduled for removal in 2.0. Set `corr_threshold` on
+        :class:`~skfolio.moments.BlockDiagonalEWCovariance`. For example, replace
+        `idio_corr_threshold=0.30` with
+        `idio_corr_estimator=BlockDiagonalEWCovariance(corr_threshold=0.30)`.
+
+        A positive `idio_corr_threshold` retains the 1.x behavior. The model uses only
+        `variance_` to standardize returns and fits `idio_corr_estimator` (default
+        `EWCovariance(nearest=False)`). For a threshold :math:`\tau`, off-diagonal
+        correlations with :math:`|\rho_{ij}| \le \tau` are set to zero before projecting
+        the covariance matrix to the nearest positive definite matrix.
+
+    idio_corr_group : str, optional
+        Name of a categorical field in `characteristics` identifying groups of linked
+        securities at each observation. The model passes the labels to
+        `idio_corr_estimator` as `group_labels` at each update. The estimator must
+        accept this parameter.
+
+        For example, set `idio_corr_group="issuer"` if the `"issuer"` field assigns the
+        same issuer identifier to different share classes of a company.
+
+        If only `idio_corr_group` is given, the model uses
+        `BlockDiagonalEWCovariance(corr_threshold=0)`. It estimates correlations from
+        returns within each known group and sets correlations between groups to zero.
+
+        With a positive `corr_threshold`, an ADR with a missing issuer label can join
+        two share classes if its absolute correlation with each exceeds the
+        corresponding threshold. Assets with the same label stay together, so a broad
+        classification such as industry can prevent stronger links from being inferred.
 
     max_history : int, optional
         Maximum number of fitted observations to retain in time-series outputs and asset
@@ -589,8 +621,9 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
     idio_variance_estimator_ : BaseVariance
         Fitted idiosyncratic variance estimator.
 
-    idio_corr_estimator_ : BaseCovariance
-        Fitted idiosyncratic correlation estimator.
+    idio_corr_estimator_ : BaseCovariance or None
+        Fitted idiosyncratic correlation estimator, or `None` for the default diagonal
+        forecast.
 
     n_assets_ : int
         Number of assets seen during fitting.
@@ -832,7 +865,8 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
         orthogonal_alpha_confidence: float = 1.0,
         idio_variance_estimator: BaseVariance | None = None,
         idio_corr_estimator: skt.Estimator[BaseCovariance] | None = None,
-        idio_corr_threshold: float = 0.0,
+        idio_corr_threshold: float | None = 0.0,
+        idio_corr_group: str | None = None,
         max_history: int | None = None,
         min_regression_assets: int | None = None,
         n_jobs: int = 1,
@@ -854,6 +888,7 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
         self.idio_variance_estimator = idio_variance_estimator
         self.idio_corr_estimator = idio_corr_estimator
         self.idio_corr_threshold = idio_corr_threshold
+        self.idio_corr_group = idio_corr_group
         self.max_history = max_history
         self.min_regression_assets = min_regression_assets
         self.n_jobs = n_jobs
@@ -919,8 +954,8 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
         Raises
         ------
         ValueError
-            If the data does not contain enough observations to estimate the model after
-            warmup and exposure-lag trimming.
+            If too few observations remain after warm-up and exposure lag, the supplied
+            groups are invalid or routed metadata conflicts with the model inputs.
         """
         self._reset()
         return self._fit(
@@ -944,9 +979,11 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
         """Incrementally fit the characteristics factor model.
 
         This method allows for streaming/online updates. Each call updates the internal
-        state with new observations without resetting previously accumulated state. All
-        sub-estimators (`factor_prior_estimator`, `idio_variance_estimator`, etc.)
-        must implement `partial_fit` for this method to work.
+        state with new observations without resetting previously accumulated state.
+
+        All sub-estimators (`factor_prior_estimator`, `idio_variance_estimator`,
+        `idio_corr_estimator` and `alpha_estimator` when used) must implement
+        `partial_fit`.
 
         Parameters
         ----------
@@ -992,6 +1029,14 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
         -------
         self : CharacteristicsFactorModel
             Fitted estimator.
+
+        Raises
+        ------
+        TypeError
+            If an estimator required for the update does not implement `partial_fit`.
+        ValueError
+            If the supplied groups are invalid or routed metadata conflicts with the
+            model inputs.
         """
         return self._fit(
             X,
@@ -1015,18 +1060,7 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
         """Core fitting logic shared by fit and partial_fit."""
         routed_params = skm.process_routing(self, method, **fit_params)
 
-        # Residual learners receive masks from the panel after observation alignment.
-        for name in ("idio_variance_estimator", "idio_corr_estimator"):
-            for params in routed_params[name].values():
-                if "active_mask" in params:
-                    raise ValueError(
-                        f"{name} receives active_mask from characteristics. "
-                        "Set its active_mask metadata request to False to route "
-                        "a separate mask to other estimators."
-                    )
-
         first_call = not hasattr(self, _FITTED_ATTR)
-
         characteristics, currency_excess_returns = self._validate_data(
             X=X,
             characteristics=characteristics,
@@ -1037,6 +1071,12 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
         if first_call:
             self._validate_params()
             self._initialize()
+
+        group_field = None
+        if self.idio_corr_group is not None:
+            group_field = characteristics.get_field(self.idio_corr_group)
+            if not isinstance(group_field, FieldCategorical):
+                raise ValueError(f"Field '{self.idio_corr_group}' must be categorical.")
 
         self._attach_benchmark_weights(characteristics=characteristics)
 
@@ -1279,34 +1319,30 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
             basis_with_ccy = basis
             lagged_basis_with_ccy = lagged_basis
 
+        # The first batch fits these estimators even when the model starts with
+        # partial_fit. Subsequent batches update their fitted state.
+        estimator_method = "fit" if first_call else "partial_fit"
+
         # Estimate factor return distribution: mu, cov and return scenarios
         factor_dist_reduced_with_ccy = self._compute_factor_returns_dist(
             factor_returns=factor_returns_reduced_with_ccy,
             factor_names=factor_names_reduced_with_ccy,
             observations=observations,
             routed_params=routed_params,
-            first_call=first_call,
+            method=estimator_method,
         )
 
-        # Per-observation idiosyncratic variance estimates (n_observations, n_assets)
-        idio_variances = self._compute_idio_variances(
-            idio_returns=idio_returns,
-            estimation_mask=estimation_mask,
-            active_mask=active_mask,
-            routed_params=routed_params,
-        )
-
-        # Latest idiosyncratic covariance estimate. If `idio_corr_threshold == 0`, uses
+        # Latest idiosyncratic covariance estimate. With no correlation estimator, uses
         # the latest per-asset variances and returns the diagonal of shape (n_assets,).
-        # Otherwise, estimates a sparse idio covariance via correlation thresholding and
+        # Otherwise, estimates correlations from standardized idiosyncratic returns and
         # returns the full matrix of shape (n_assets, n_assets).
-        idio_cov = self._compute_idio_covariance(
+        idio_variances, idio_cov = self._compute_idio_covariance(
             idio_returns=idio_returns,
-            idio_variances=idio_variances,
+            group_field=group_field,
             estimation_mask=estimation_mask,
             active_mask=active_mask,
             routed_params=routed_params,
-            first_call=first_call,
+            method=estimator_method,
         )
 
         # Alpha forecast from user provided `alpha_estimator`. Default is zeros.
@@ -1319,7 +1355,7 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
             factor_names=factor_names_reduced,
             factor_families=factor_families_reduced,
             routed_params=routed_params,
-            first_call=first_call,
+            method=estimator_method,
         )
 
         # Decompose the forecast into spanned alpha and orthogonal alpha.
@@ -1470,7 +1506,7 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
             asset_names=self.feature_names_in_,
             factor_names=factor_names,
             factor_families=factor_families,
-            loading_matrix=exposures[-1],
+            loading_matrix=history["exposures"][-1],
             exposures=history["exposures"],
             factor_returns=history["factor_returns"],
             factor_mu=factor_mu,
@@ -1568,13 +1604,12 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
             )
             .add(
                 factor_prior_estimator=self.factor_prior_estimator,
-                method_mapping=skm.MethodMapping()
-                .add(caller="fit", callee="fit")
-                .add(caller="partial_fit", callee="fit")
-                .add(caller="partial_fit", callee="partial_fit"),
-            )
-            .add(
                 alpha_estimator=self.alpha_estimator,
+                idio_corr_estimator=(
+                    None
+                    if self._ignore_idio_corr_estimator
+                    else self.idio_corr_estimator
+                ),
                 method_mapping=skm.MethodMapping()
                 .add(caller="fit", callee="fit")
                 .add(caller="partial_fit", callee="fit")
@@ -1584,13 +1619,6 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
                 idio_variance_estimator=self.idio_variance_estimator,
                 method_mapping=skm.MethodMapping()
                 .add(caller="fit", callee="partial_fit")
-                .add(caller="partial_fit", callee="partial_fit"),
-            )
-            .add(
-                idio_corr_estimator=self.idio_corr_estimator,
-                method_mapping=skm.MethodMapping()
-                .add(caller="fit", callee="fit")
-                .add(caller="partial_fit", callee="fit")
                 .add(caller="partial_fit", callee="partial_fit"),
             )
         )
@@ -1610,6 +1638,20 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
             )
 
         return router
+
+    # TODO remove this compatibility rule with idio_corr_threshold in v2.0.
+    @property
+    def _ignore_idio_corr_estimator(self) -> bool:
+        """Whether the legacy zero threshold disables the supplied estimator."""
+        return (
+            self.idio_corr_estimator is not None
+            and self.idio_corr_threshold == 0
+            and self.idio_corr_group is None
+            and not isinstance(
+                _unwrap_frozen_estimator(self.idio_corr_estimator),
+                BlockDiagonalEWCovariance,
+            )
+        )
 
     @property
     def _need_market_cap(self) -> bool:
@@ -1671,6 +1713,8 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
 
         Raises
         ------
+        TypeError
+            If `idio_corr_group` is provided and is not a string.
         ValueError
             If `X` is not a DataFrame, required fields are missing, required panel
             values are invalid, all estimation returns are missing for any observation,
@@ -1680,6 +1724,12 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
             raise ValueError("`X` must be a pd.DataFrame or None.")
 
         required_fields = [_RETURNS]
+        if self.idio_corr_group is not None:
+            if not isinstance(self.idio_corr_group, str):
+                raise TypeError(
+                    "idio_corr_group must be the name of a categorical field."
+                )
+            required_fields.append(self.idio_corr_group)
         finite_fields = None
         strictly_positive_fields = None
         if self._need_market_cap:
@@ -1957,11 +2007,12 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
             self.inv_idio_variance_weight_shrinkage,
             "inv_idio_variance_weight_shrinkage",
         )
+        if self.idio_corr_threshold is not None:
+            _validate_unit_interval(self.idio_corr_threshold, "idio_corr_threshold")
         _validate_unit_interval(self.spanned_alpha_shrinkage, "spanned_alpha_shrinkage")
         _validate_unit_interval(
             self.orthogonal_alpha_confidence, "orthogonal_alpha_confidence"
         )
-        _validate_unit_interval(self.idio_corr_threshold, "idio_corr_threshold")
         _validate_positive_real(
             self.inv_idio_variance_max_weight_ratio,
             "inv_idio_variance_max_weight_ratio",
@@ -1982,6 +2033,69 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
                     f"constrained_families cannot target the reserved "
                     f"{_CURRENCY!r} family."
                 )
+
+    def _resolve_idio_corr_estimator(self) -> skt.Estimator[BaseCovariance] | None:
+        """Select the estimator of idiosyncratic correlations.
+
+        Returns
+        -------
+        estimator : BaseCovariance or None
+            Covariance estimator, or None for a diagonal forecast.
+
+        Raises
+        ------
+        TypeError
+            If `idio_corr_estimator` is not a covariance estimator.
+        ValueError
+            If a positive threshold is combined with `idio_corr_group` or
+            `BlockDiagonalEWCovariance`.
+
+        Warns
+        -----
+        FutureWarning
+            If pairwise thresholding is enabled or the supplied estimator is ignored.
+        """
+        estimator = check_estimator(
+            self.idio_corr_estimator, default=None, check_type=BaseCovariance
+        )
+        if self._ignore_idio_corr_estimator:
+            warnings.warn(
+                "`idio_corr_estimator` is ignored with `idio_corr_threshold=0`. "
+                "In version 2.0 its correlations will be used directly. Set "
+                "`idio_corr_threshold=None` to opt in now, or omit "
+                "`idio_corr_estimator` to keep the diagonal forecast.",
+                FutureWarning,
+                stacklevel=5,
+            )
+            return None
+
+        threshold = self.idio_corr_threshold
+        if not threshold:
+            if estimator is None and self.idio_corr_group is not None:
+                return BlockDiagonalEWCovariance(corr_threshold=0)
+            return estimator
+
+        # TODO remove support in v2.0.
+        if self.idio_corr_group is not None or isinstance(
+            _unwrap_frozen_estimator(estimator), BlockDiagonalEWCovariance
+        ):
+            raise ValueError(
+                "With idio_corr_group or BlockDiagonalEWCovariance, omit "
+                "idio_corr_threshold and configure grouping on the estimator."
+            )
+        warnings.warn(
+            "`idio_corr_threshold` is deprecated and will be removed in version 2.0. "
+            "Legacy pairwise correlation thresholding can produce ill-conditioned "
+            "covariance matrices. For block-diagonal EW estimation, use "
+            "`idio_corr_estimator=BlockDiagonalEWCovariance("
+            f"corr_threshold={threshold})` instead.",
+            FutureWarning,
+            stacklevel=5,
+        )
+        if estimator is None:
+            # Nearest cov is handled in _compute_legacy_idio_covariance
+            return EWCovariance(nearest=False)
+        return estimator
 
     def _initialize(self) -> None:
         """Initialize internal state on the first call.
@@ -2031,12 +2145,7 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
                 self.idio_variance_estimator_
             )
 
-        self.idio_corr_estimator_ = check_estimator(
-            self.idio_corr_estimator,
-            # Nearest cov is handled in _compute_idio_covariance
-            default=EWCovariance(nearest=False),
-            check_type=BaseCovariance,
-        )
+        self.idio_corr_estimator_ = self._resolve_idio_corr_estimator()
 
         names, factors = self._validate_factors()
 
@@ -2356,7 +2465,7 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
         regression_weights : ndarray of shape (n_observations, n_assets)
             Regression weights: 0 for non-eligible assets, positive otherwise.
         """
-        n_observations, n_assets = asset_returns.shape
+        n_observations, _ = asset_returns.shape
 
         weights_mcap = _cap_weights_from_mask(
             self.regression_mcap_power,
@@ -2379,7 +2488,16 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
         # Two-step feasible GLS: estimate idio variances from the cap-weighted
         # first-pass residuals, then refit with weights blended toward inverse idio
         # variance
-        idio_variance_weights = []
+        estimator = self._idio_variance_estimator_inv_var
+        masks = _filter_supported_params(
+            estimator,
+            method="partial_fit",
+            estimation_mask=estimation_mask,
+            active_mask=active_mask,
+        )
+
+        # Assets in variance warmup (e.g. half-life warm-up of EWVariance) are NaN
+        idio_variance_weights = np.full(idio_returns.shape, np.nan)
         for t in range(n_observations):
             # Read the variance state before updating it with the date-t residual.
             # A variance that already includes the date-t squared residual embeds
@@ -2387,24 +2505,11 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
             # be down-weighted at date t itself, correlating weights with residuals.
             # On the very first observation no variance exists yet so the NaN row
             # falls back to cap weights below.
-            if hasattr(self._idio_variance_estimator_inv_var, "variance_"):
-                idio_variance_weights.append(
-                    1 / self._idio_variance_estimator_inv_var.variance_
-                )
-            else:
-                idio_variance_weights.append(np.full(n_assets, np.nan))
-            self._idio_variance_estimator_inv_var.partial_fit(
-                idio_returns[[t]],
-                **_filter_supported_params(
-                    self._idio_variance_estimator_inv_var,
-                    method="partial_fit",
-                    estimation_mask=estimation_mask[[t]],
-                    active_mask=active_mask[[t]],
-                ),
+            if hasattr(estimator, "variance_"):
+                idio_variance_weights[t] = 1 / estimator.variance_
+            estimator.partial_fit(
+                idio_returns[[t]], **{name: mask[[t]] for name, mask in masks.items()}
             )
-
-        # Assets in variance warmup (e.g. half-life warm-up of EWVariance) are NaN
-        idio_variance_weights = np.stack(idio_variance_weights)
 
         # Restrict to the regression-eligible set before the median cap and the
         # normalization below. Both blend components are then normalized over the
@@ -2459,7 +2564,7 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
         factor_names: StrArray,
         observations: AnyArray,
         routed_params: sku.Bunch,
-        first_call: bool,
+        method: str,
     ) -> ReturnDistribution:
         """Estimate the factor return distribution.
 
@@ -2482,20 +2587,13 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
         routed_params : Bunch
             Metadata-routed parameters for the factor prior estimator.
 
-        first_call : bool
-            Whether this is the first `fit`/`partial_fit` call. On the first call the
-            estimator is fitted, otherwise it is updated incrementally via `partial_fit`.
+        method : {"fit", "partial_fit"}
+            Method to call on the factor prior estimator.
 
         Returns
         -------
         ReturnDistribution
             Fitted factor return distribution.
-
-        Raises
-        ------
-        ValueError
-            If `partial_fit` is called but the factor prior estimator
-            does not implement `partial_fit`.
         """
         # Convert to Dataframe so that the factor prior estimator have access to factor
         # names if needed
@@ -2503,20 +2601,12 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
             factor_returns, index=observations, columns=factor_names, copy=False
         )
 
-        if first_call:
-            self.factor_prior_estimator_.fit(
-                factor_returns_df, None, **routed_params.factor_prior_estimator.fit
-            )
-        else:
-            if not hasattr(self.factor_prior_estimator_, "partial_fit"):
-                raise ValueError(
-                    "When calling CharacteristicsFactorModel partial_fit, you must "
-                    "provide a factor_prior_estimator that also implements `partial_fit`"
-                )
-            self.factor_prior_estimator_.partial_fit(
-                factor_returns_df, **routed_params.factor_prior_estimator.partial_fit
-            )
-
+        _call_estimator(
+            self.factor_prior_estimator_,
+            method,
+            factor_returns_df,
+            routed_params=routed_params.factor_prior_estimator,
+        )
         return self.factor_prior_estimator_.return_distribution_
 
     def _compute_idio_variances(
@@ -2525,12 +2615,12 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
         estimation_mask: BoolArray,
         active_mask: BoolArray,
         routed_params: sku.Bunch,
-    ) -> FloatArray:
-        """Estimate idiosyncratic variances.
+    ) -> tuple[FloatArray, FloatArray | None]:
+        """Estimate idiosyncratic variances and standardize returns for correlations.
 
         Updates the `idio_variance_estimator_` incrementally for each observation via
-        `partial_fit`, and returns the per-observation variance estimates for each
-        asset.
+        `partial_fit`. Preliminary (unmasked) variances are used only to standardize
+        returns for correlation estimation.
 
         Parameters
         ----------
@@ -2551,65 +2641,69 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
         Returns
         -------
         idio_variances : ndarray of shape (n_observations, n_assets)
-            Per-observation idiosyncratic variance estimates.
+            Per-observation idiosyncratic variance estimates from `variance_`.
+
+        standardized_idio_returns : ndarray of shape (n_observations, n_assets) or None
+            Returns standardized by their contemporaneous idiosyncratic volatility, or
+            None for diagonal forecasts and legacy pairwise thresholding.
         """
+        estimator = self.idio_variance_estimator_
         idio_variances = np.empty_like(idio_returns)
+        standardized_idio_returns = (
+            np.empty_like(idio_returns)
+            if self.idio_corr_estimator_ is not None and not self.idio_corr_threshold
+            else None
+        )
+        masks = _filter_supported_params(
+            estimator,
+            method="partial_fit",
+            estimation_mask=estimation_mask,
+            active_mask=active_mask,
+        )
         for t in range(len(idio_returns)):
-            self.idio_variance_estimator_.partial_fit(
+            _call_estimator(
+                estimator,
+                "partial_fit",
                 idio_returns[[t]],
-                **routed_params.idio_variance_estimator.partial_fit,
-                **_filter_supported_params(
-                    self.idio_variance_estimator_,
-                    method="partial_fit",
-                    estimation_mask=estimation_mask[[t]],
-                    active_mask=active_mask[[t]],
-                ),
+                routed_params=routed_params.idio_variance_estimator,
+                extra_params={name: mask[[t]] for name, mask in masks.items()},
             )
-            idio_variances[t] = self.idio_variance_estimator_.variance_
-        return idio_variances
+            idio_variances[t] = estimator.variance_
+            if standardized_idio_returns is not None:
+                # Preliminary (unmasked) variances let the correlation estimator use
+                # returns during variance warm-up. A missing or non-positive variance
+                # leaves the standardized return as NaN.
+                variance = getattr(estimator, "unmasked_variance_", estimator.variance_)
+                valid = np.isfinite(variance) & (variance > 0)
+                volatility = np.sqrt(np.where(valid, variance, np.nan))
+                standardized_idio_returns[t] = safe_divide(
+                    idio_returns[t], volatility, fill_value=np.nan
+                )
+        return idio_variances, standardized_idio_returns
 
     def _compute_idio_covariance(
         self,
         idio_returns: FloatArray,
-        idio_variances: FloatArray,
+        group_field: FieldCategorical | None,
         estimation_mask: BoolArray,
         active_mask: BoolArray,
         routed_params: sku.Bunch,
-        first_call: bool,
-    ) -> FloatArray:
-        """Compute the idiosyncratic covariance matrix.
+        method: str,
+    ) -> tuple[FloatArray, FloatArray]:
+        """Estimate the idiosyncratic variance history and latest covariance.
 
-        By construction, idiosyncratic returns are expected to be nearly
-        uncorrelated after removing the factor structure, so the idiosyncratic
-        covariance is diagonal by default. In that case, this method returns the
-        latest per-asset idiosyncratic variances estimated by
-        `idio_variance_estimator`.
-
-        When `idio_corr_threshold > 0`, this method allows for sparse residual
-        correlation between related securities, such as multiple share classes,
-        ADRs versus ordinary shares, dual listings, or otherwise linked assets. It
-        standardizes idiosyncratic returns by their contemporaneous idiosyncratic
-        volatility, fits `idio_corr_estimator` on the standardized residuals,
-        converts the result to a correlation matrix, thresholds small correlations,
-        and recombines the retained correlations with the latest idiosyncratic
-        variances.
-
-        Variances and correlations are estimated separately so that per-asset risk
-        remains driven by `idio_variance_estimator` while off-diagonal covariance
-        is introduced only where residual correlations are large enough to retain.
-        The final matrix is projected to the nearest positive semi-definite matrix
-        when correlation thresholding is used.
-
-        This estimator is fitted on the coverage universe, not the investment subset.
-        This is to maximize information.
+        The model combines the correlations of standardized idiosyncratic returns in the
+        coverage universe with the latest variances from `idio_variance_estimator`.
+        Without a correlation estimator, the latest covariance is represented by its
+        variance vector.
 
         Parameters
         ----------
         idio_returns : ndarray of shape (n_observations, n_assets)
             Idiosyncratic returns.
 
-        idio_variances : ndarray of shape (n_observations, n_assets)
-            Per-observation idiosyncratic variance estimates.
+        group_field : FieldCategorical or None
+            Categorical field identifying known groups in the coverage universe.
 
         estimation_mask : ndarray of shape (n_observations, n_assets)
             Boolean mask indicating estimation assets.
@@ -2618,56 +2712,199 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
             Boolean mask indicating active assets.
 
         routed_params : Bunch
-            Metadata-routed parameters for the correlation estimator.
+            Metadata-routed parameters for the variance and correlation estimators.
+
+        method : {"fit", "partial_fit"}
+            Method to call on the correlation estimator.
 
         Returns
         -------
+        idio_variances : ndarray of shape (n_observations, n_assets)
+            Per-observation idiosyncratic variance estimates from `variance_`.
+
         idio_cov : ndarray of shape (n_assets,) or (n_assets, n_assets)
             Idiosyncratic variance vector (diagonal case) or full covariance matrix
-            (when correlation overlay is applied).
+            (when an idiosyncratic correlation estimator is fitted).
+
+        Raises
+        ------
+        ValueError
+            If the estimator does not accept the supplied group labels, the covariance
+            matrix does not match the coverage universe, an available variance is
+            invalid or a covariance between assets with available variance estimates is
+            non-finite.
         """
-        latest_idio_variances = idio_variances[-1]
-
-        if self.idio_corr_threshold == 0:
-            return latest_idio_variances.copy()
-
-        # Standardize idio returns. Guard against non-positive or warmup-NaN variances
-        # so non-finite values do not propagate into the correlation estimator.
-        idio_returns_standardized = safe_divide(
-            idio_returns, np.sqrt(idio_variances), fill_value=np.nan
-        )
-
-        corr_kwargs = _filter_supported_params(
-            self.idio_corr_estimator_,
-            method="fit",
+        # Per-observation idiosyncratic variance estimates (n_observations, n_assets)
+        idio_variances, standardized_idio_returns = self._compute_idio_variances(
+            idio_returns=idio_returns,
             estimation_mask=estimation_mask,
             active_mask=active_mask,
+            routed_params=routed_params,
+        )
+        latest_idio_variances = idio_variances[-1]
+
+        estimator = self.idio_corr_estimator_
+        if estimator is None:
+            return idio_variances, latest_idio_variances.copy()
+
+        # TODO remove support in v2.0
+        if self.idio_corr_threshold:
+            return idio_variances, self._compute_legacy_idio_covariance(
+                estimator=estimator,
+                idio_returns=idio_returns,
+                idio_variances=idio_variances,
+                estimation_mask=estimation_mask,
+                active_mask=active_mask,
+                routed_params=routed_params.idio_corr_estimator,
+                method=method,
+            )
+
+        group_labels = None
+        if group_field is not None:
+            group_labels = group_field.decode(missing_label=MISSING_CATEGORY_CODE)
+            group_labels = group_labels[-len(idio_returns) :]
+
+        extra_params = _filter_supported_params(
+            estimator,
+            method,
+            estimation_mask=estimation_mask,
+            active_mask=active_mask,
+            available_mask=np.isfinite(idio_variances),
+            group_labels=group_labels,
+        )
+
+        # If the method is missing, _filter_supported_params returns an empty dict and
+        # we let _call_estimator report the missing method.
+        if (
+            group_labels is not None
+            and "group_labels" not in extra_params
+            and callable(getattr(estimator, method, None))
+        ):
+            raise ValueError(
+                f"With idio_corr_group={self.idio_corr_group!r}, "
+                f"idio_corr_estimator.{method} must accept `group_labels`."
+            )
+
+        _call_estimator(
+            estimator,
+            method,
+            standardized_idio_returns,
+            routed_params=routed_params.idio_corr_estimator,
+            extra_params=extra_params,
+        )
+
+        n_assets = idio_returns.shape[1]
+        cov = estimator.covariance_
+        # A frozen estimator may have been fitted on a different coverage universe.
+        if cov.shape != (n_assets, n_assets):
+            raise ValueError(
+                "`idio_corr_estimator.covariance_` must have shape "
+                f"{(n_assets, n_assets)}, got {cov.shape} instead."
+            )
+        variances = cov.diagonal()
+        if (
+            np.any(variances <= 0)
+            or np.isinf(latest_idio_variances).any()
+            or np.any(latest_idio_variances <= 0)
+        ):
+            raise ValueError(
+                "Available variances must be finite and strictly positive."
+            )
+
+        # A missing pair between two assets with variance estimates cannot safely be set
+        # to zero because doing so can make the covariance matrix indefinite.
+        missing_corr = np.isnan(variances)
+        missing_variance = np.isnan(latest_idio_variances)
+        valid = np.isfinite(cov)
+        valid[missing_corr] = True
+        valid[:, missing_corr] = True
+        if not valid.all():
+            raise ValueError(
+                "idio_corr_estimator returned a non-finite covariance between assets "
+                "with finite variance estimates."
+            )
+
+        # We convert the covariance of standardized residuals to correlations and
+        # rescale them by the latest idiosyncratic volatilities in one step. The outer
+        # product applies the same scale to both entries of each pair.
+        scale = np.sqrt(latest_idio_variances / variances)
+        covariance = np.outer(scale, scale)
+        covariance *= cov
+
+        # We keep each variance as soon as it is available and assume zero correlation
+        # until the correlation estimator has enough observations.
+        covariance[missing_corr] = 0.0
+        covariance[:, missing_corr] = 0.0
+        np.fill_diagonal(covariance, latest_idio_variances)
+        covariance[missing_variance] = np.nan
+        covariance[:, missing_variance] = np.nan
+        return idio_variances, covariance
+
+    # TODO remove the legacy estimator and pairwise thresholding in v2.0.
+    def _compute_legacy_idio_covariance(
+        self,
+        estimator: skt.Estimator[BaseCovariance],
+        idio_returns: FloatArray,
+        idio_variances: FloatArray,
+        estimation_mask: BoolArray,
+        active_mask: BoolArray,
+        routed_params: sku.Bunch,
+        method: str,
+    ) -> FloatArray:
+        """Reproduce the 1.x pairwise correlation threshold and full projection.
+
+        The correlation estimator receives valid standardized returns only after the
+        variance warm-up period. Using `unmasked_variance_` here would change historical
+        forecasts even with the same estimator and threshold.
+
+        Parameters
+        ----------
+        estimator : BaseCovariance
+            Covariance estimator for the standardized idiosyncratic returns.
+
+        idio_returns : ndarray of shape (n_observations, n_assets)
+            Idiosyncratic returns in the coverage universe.
+
+        idio_variances : ndarray of shape (n_observations, n_assets)
+            Per-observation idiosyncratic variance estimates from `variance_`.
+
+        estimation_mask : ndarray of shape (n_observations, n_assets)
+            Boolean mask indicating estimation assets.
+
+        active_mask : ndarray of shape (n_observations, n_assets)
+            Boolean mask indicating active assets.
+
+        routed_params : Bunch
+            Metadata routed to the correlation estimator.
+
+        method : {"fit", "partial_fit"}
+            Method to call on the correlation estimator.
+
+        Returns
+        -------
+        idio_cov : ndarray of shape (n_assets, n_assets)
+            Idiosyncratic covariance after thresholding and projection.
+        """
+        # Standardize idio returns. Guard against non-positive or warmup-NaN variances
+        # so non-finite values do not propagate into the correlation estimator.
+        standardized_idio_returns = safe_divide(
+            idio_returns, np.sqrt(idio_variances), fill_value=np.nan
+        )
+        extra_params = _filter_supported_params(
+            estimator, method, estimation_mask=estimation_mask, active_mask=active_mask
         )
 
         # Covariance of standardized residuals
-        if first_call:
-            self.idio_corr_estimator_.fit(
-                idio_returns_standardized,
-                None,
-                **corr_kwargs,
-                **routed_params.idio_corr_estimator.fit,
-            )
-        else:
-            if not hasattr(self.idio_corr_estimator_, "partial_fit"):
-                raise ValueError(
-                    "When calling CharacteristicsFactorModel partial_fit, you must provide "
-                    "an idio_corr_estimator that also implements `partial_fit`"
-                )
-            self.idio_corr_estimator_.partial_fit(
-                idio_returns_standardized,
-                **corr_kwargs,
-                **routed_params.idio_corr_estimator.partial_fit,
-            )
-
-        cov = self.idio_corr_estimator_.covariance_
+        _call_estimator(
+            estimator,
+            method,
+            standardized_idio_returns,
+            routed_params=routed_params,
+            extra_params=extra_params,
+        )
 
         # Convert to correlation
-        corr, _ = cov_to_corr(cov)
+        corr, _ = cov_to_corr(estimator.covariance_)
 
         # Sparsify via thresholding (preserve diagonal ones). `np.where` also zeroes
         # non-finite correlations (asset pairs within the correlation estimator
@@ -2677,6 +2914,7 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
         corr = np.where(keep, corr, 0.0)
 
         # Build idio covariance
+        latest_idio_variances = idio_variances[-1]
         cov = corr_to_cov(corr, std=np.sqrt(latest_idio_variances))
 
         # Enforce SPD on the sub-block of assets with finite variances. Assets within
@@ -2701,7 +2939,7 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
         factor_names: StrArray,
         factor_families: StrArray,
         routed_params: sku.Bunch,
-        first_call: bool,
+        method: str,
     ) -> FloatArray:
         """Compute the alpha forecast from the alpha estimator.
 
@@ -2745,6 +2983,9 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
 
         routed_params : Bunch
             Metadata-routed parameters for the alpha estimator.
+
+        method : {"fit", "partial_fit"}
+            Method to call on the alpha estimator.
 
         Returns
         -------
@@ -2798,20 +3039,12 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
             third_axis_groups=factor_families,
         )
 
-        if first_call:
-            self.alpha_estimator_.fit(
-                characteristics, None, **routed_params.alpha_estimator.fit
-            )
-        else:
-            if not hasattr(self.alpha_estimator_, "partial_fit"):
-                raise ValueError(
-                    "When calling CharacteristicsFactorModel partial_fit, you must "
-                    "provide an alpha_estimator that also implements `partial_fit`"
-                )
-            self.alpha_estimator_.partial_fit(
-                characteristics, **routed_params.alpha_estimator.partial_fit
-            )
-
+        _call_estimator(
+            self.alpha_estimator_,
+            method,
+            characteristics,
+            routed_params=routed_params.alpha_estimator,
+        )
         alpha = self.alpha_estimator_.alpha_
         if alpha is None:
             # Alpha estimators publish `alpha_ = None` while still in warmup
