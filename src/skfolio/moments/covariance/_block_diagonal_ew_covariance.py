@@ -27,6 +27,7 @@ from skfolio.moments.covariance._utils import _update_ew_covariance
 from skfolio.typing import ArrayLike, BoolArray, FloatArray, IntArray
 from skfolio.utils.stats import cov_nearest, cov_to_corr
 from skfolio.utils.tools import (
+    _find_stack_level,
     _validate_bool,
     _validate_mask,
     _validate_unit_interval,
@@ -588,16 +589,16 @@ class BlockDiagonalEWCovariance(BaseCovariance):
             if len(issues) > 5:
                 details += f", ... ({len(issues)} issues in total)"
             message = (
-                f"Check `group_labels` for {details}. These groups have more assets "
-                "than shared observations or contain pairs with absolute correlations "
-                f"below {_WEAK_CORRELATION:.2f}."
+                f"Check the supplied group assignments for {details}. These groups "
+                "have more assets than shared observations or contain pairs with "
+                f"absolute correlations below {_WEAK_CORRELATION:.2f}."
             )
             if 0 < self.corr_threshold < 1:
                 message += (
                     " Keeping these assets together can prevent a member from joining "
                     "a group of more strongly correlated assets."
                 )
-            warnings.warn(message, UserWarning, stacklevel=5)
+            warnings.warn(message, UserWarning, stacklevel=_find_stack_level())
 
         return known_groups
 

@@ -1,5 +1,7 @@
 """Idiosyncratic group membership, variance scaling and retained history."""
 
+import inspect
+
 import numpy as np
 import pytest
 import sklearn as sk
@@ -656,6 +658,27 @@ def test_custom_group_estimator_receives_aligned_labels_and_keeps_its_structure(
         )
         corr, _ = cov_to_corr(m.factor_model_.idio_covariance)
         np.testing.assert_allclose(corr[np.triu_indices(len(corr), 1)], 0.01)
+
+
+@pytest.mark.parametrize(
+    "method, start", [("fit", 0), ("partial_fit", 0), ("partial_fit", 170)]
+)
+def test_group_warning_points_to_caller(method, start):
+    panel, X = _data()
+    model = _model(idio_corr_group="issuer")
+    codes = np.full(X.shape, -1)
+    codes[start:, [0, 6]] = 0
+    panel.add_categorical_field("issuer", codes, levels=["ABC"])
+    if start:
+        model.partial_fit(X.iloc[:start], characteristics=panel[:start])
+
+    with pytest.warns(UserWarning, match="group assignments for 'ABC'") as messages:
+        frame = inspect.currentframe()
+        assert frame is not None
+        line = frame.f_lineno + 1
+        getattr(model, method)(X.iloc[start:], characteristics=panel[start:])
+    assert messages[0].filename == __file__
+    assert messages[0].lineno == line
 
 
 def test_group_field_validation():

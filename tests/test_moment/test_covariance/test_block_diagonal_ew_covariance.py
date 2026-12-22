@@ -1,5 +1,6 @@
 """Tests for covariance estimation with supplied and inferred asset groups."""
 
+import inspect
 import warnings
 
 import numpy as np
@@ -393,14 +394,20 @@ def test_failed_refit_resets_covariance():
     np.testing.assert_array_equal(model.labels_, expected.labels_)
 
 
-def test_warning_only_once_and_refit():
+@pytest.mark.parametrize("method", ["fit", "partial_fit"])
+def test_warning_only_once_and_refit(method):
     X = pd.DataFrame(
         np.random.default_rng(44).normal(size=(200, 2)), columns=["ABC.A", "ABC.B"]
     )
     m = BlockDiagonalEWCovariance(half_life=80, corr_threshold=0)
     labels = [1, 1]
     with pytest.warns(UserWarning, match="absolute correlations") as messages:
-        m.fit(X, group_labels=labels)
+        frame = inspect.currentframe()
+        assert frame is not None
+        line = frame.f_lineno + 1
+        getattr(m, method)(X, group_labels=labels)
+    assert messages[0].filename == __file__
+    assert messages[0].lineno == line
     message = str(messages[0].message)
     assert "assets ABC.A and ABC.B" in message
     assert "prevent" not in message
