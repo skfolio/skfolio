@@ -3239,19 +3239,14 @@ def _solve(
             error = _solve_error_message(solver, status, params_string)
         raise ConvexOptimizationError(error) from solver_error
 
-    factor_value = factor.value
-    if (
-        factor_value is None
-        or not np.isfinite(factor_value)
-        or factor_value <= _MIN_HOMOGENIZATION_FACTOR
-    ):
+    factor_value = np.asarray(factor.value, dtype=float).item()
+    if not np.isfinite(factor_value) or factor_value <= _MIN_HOMOGENIZATION_FACTOR:
         raise ConvexOptimizationError(
             "The optimization returned an invalid homogenization factor."
         )
-    factor_value = float(factor_value)
 
     with np.errstate(over="ignore", invalid="ignore"):
-        weights = w.value / factor_value
+        weights = np.asarray(w.value, dtype=float) / factor_value
     if not np.isfinite(weights).all():
         raise ConvexOptimizationError("Allocation produced non-finite weights.")
 
@@ -3275,13 +3270,13 @@ def _solve(
             recovered_boolean = np.asarray(product.value) / factor_value
             # CVXPY exposes sparse variables through .value_sparse, but diagonal
             # variables can return a sparse matrix through .value
-            boolean_value = (
+            boolean_value: Any = (
                 boolean.value_sparse
                 if boolean.attributes["sparsity"]
                 else boolean.value
             )
             if sp.issparse(boolean_value):
-                boolean_value = boolean_value.toarray()  # ty: ignore[missing-union-attribute]
+                boolean_value = boolean_value.toarray()
             if not np.allclose(
                 recovered_boolean,
                 np.rint(boolean_value),
