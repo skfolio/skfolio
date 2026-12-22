@@ -3,6 +3,9 @@
 from skfolio.moments.covariance._base import (
     BaseCovariance,
 )
+from skfolio.moments.covariance._block_diagonal_ew_covariance import (
+    BlockDiagonalEWCovariance,
+)
 from skfolio.moments.covariance._denoise_covariance import DenoiseCovariance
 from skfolio.moments.covariance._detone_covariance import DetoneCovariance
 from skfolio.moments.covariance._empirical_covariance import EmpiricalCovariance
@@ -26,6 +29,7 @@ from skfolio.moments.covariance._shrunk_covariance import ShrunkCovariance
 __all__ = [
     "OAS",
     "BaseCovariance",
+    "BlockDiagonalEWCovariance",
     "DenoiseCovariance",
     "DetoneCovariance",
     "EWCovariance",
