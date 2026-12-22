@@ -15,7 +15,7 @@ from skfolio.typing import BoolArray, FloatArray, IntArray
 _BIAS_CORRECTION_FLOOR = 1e-15
 
 
-def _ewma_weight_sum(decay: float, obs_count: IntArray) -> FloatArray:
+def _ewma_weight_sum(decay: float, observation_counts: IntArray) -> FloatArray:
     """Return the sum of EWMA weights used to correct for zero initialization.
 
     Parameters
@@ -23,16 +23,16 @@ def _ewma_weight_sum(decay: float, obs_count: IntArray) -> FloatArray:
     decay : float
         EWMA decay factor.
 
-    obs_count : ndarray of int
+    observation_counts : ndarray of int
         Valid observation counts per asset or per pair of assets.
 
     Returns
     -------
-    weight_sum : ndarray of same shape as `obs_count`
+    weight_sum : ndarray of same shape as `observation_counts`
         Sum of weights, floored to avoid division by zero for assets or pairs with no
         observations.
     """
-    return np.maximum(1.0 - decay**obs_count, _BIAS_CORRECTION_FLOOR)
+    return np.maximum(1.0 - decay**observation_counts, _BIAS_CORRECTION_FLOOR)
 
 
 def _update_hac_buffer(

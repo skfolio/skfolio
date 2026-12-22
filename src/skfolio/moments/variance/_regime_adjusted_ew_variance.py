@@ -213,6 +213,11 @@ class RegimeAdjustedEWVariance(BaseVariance):
     variance_ : ndarray of shape (n_assets,)
         Estimated regime-adjusted variances.
 
+    unmasked_variance_ : ndarray of shape (n_assets,)
+        Regime-adjusted variances before applying `min_observations`, including the HAC
+        adjustment when enabled. Early estimates can be noisy or zero. Inactive assets
+        and assets without a valid return have NaN.
+
     regime_multiplier_ : float
         The volatility regime adjustment factor applied.
         Equal to 1.0 if insufficient data or no regime adjustment needed.
@@ -418,9 +423,6 @@ class RegimeAdjustedEWVariance(BaseVariance):
         correction = 1.0 / _ewma_weight_sum(self._decay, self._obs_count)
         variance = raw_var * correction
 
-        # Inactive assets have zero observations, so the same mask covers them.
-        variance[self._obs_count < self._min_observations] = np.nan
-
         # Compute regime multiplier
         if self._n_regime_observations < self._regime_min_observations:
             regime_multiplier = 1.0
@@ -437,7 +439,9 @@ class RegimeAdjustedEWVariance(BaseVariance):
                 regime_multiplier = np.clip(regime_multiplier, lo, hi)
 
         self.regime_multiplier_ = regime_multiplier
-        self.variance_ = regime_multiplier**2 * variance
+        self._set_variance(
+            regime_multiplier**2 * variance, self._obs_count, self._min_observations
+        )
         return self
 
     def _validate_params(self) -> None:
@@ -658,6 +662,6 @@ class RegimeAdjustedEWVariance(BaseVariance):
 
     def _reset(self) -> None:
         """Clear the fitted marker and optional state a refit may leave unused."""
-        for attr in (_FITTED_ATTR, "_hac_var"):
+        for attr in (_FITTED_ATTR, "unmasked_variance_", "_hac_var"):
             if hasattr(self, attr):
                 delattr(self, attr)

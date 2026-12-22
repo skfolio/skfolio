@@ -797,7 +797,7 @@ def minimize_relative_weight_deviation(
             " information"
         ) from error
 
-    return w.value
+    return np.asarray(w.value, dtype=float)
 
 
 def combination_by_index(idx: int, n: int, k: int) -> IntArray:

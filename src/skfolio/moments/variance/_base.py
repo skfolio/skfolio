@@ -8,9 +8,10 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 
+import numpy as np
 import sklearn.base as skb
 
-from skfolio.typing import ArrayLike, FloatArray, StrArray
+from skfolio.typing import ArrayLike, FloatArray, IntArray, StrArray
 
 
 class BaseVariance(skb.BaseEstimator, ABC):
@@ -88,3 +89,27 @@ class BaseVariance(skb.BaseEstimator, ABC):
             Fitted estimator.
         """
         ...
+
+    def _set_variance(
+        self, variance: FloatArray, observation_counts: IntArray, min_observations: int
+    ) -> None:
+        """Store the variance estimates before and after the warm-up period is masked.
+
+        Parameters
+        ----------
+        variance : ndarray of shape (n_assets,)
+            Current variance estimates, including any adjustments. The array is masked
+            in place and stored as `variance_`.
+
+        observation_counts : ndarray of shape (n_assets,)
+            Number of valid observations for each asset since it last became active.
+
+        min_observations : int
+            Minimum number of valid observations per asset before its variance estimate
+            is considered reliable and exposed in the output `variance_`. Until this
+            threshold is reached, the asset's variance estimate remains NaN.
+        """
+        # Inactive assets have zero observations, so the same mask covers them.
+        self.unmasked_variance_ = np.where(observation_counts > 0, variance, np.nan)
+        variance[observation_counts < min_observations] = np.nan
+        self.variance_ = variance
