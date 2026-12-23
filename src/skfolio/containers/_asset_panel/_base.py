@@ -92,8 +92,8 @@ class _BaseAssetPanel(ABC):
         return 1
 
     def decode_categorical_field(
-        self, name: str, *, missing_label: str = "MISSING"
-    ) -> StrArray:
+        self, name: str, *, missing_label: str | int | None = "MISSING"
+    ) -> AnyArray:
         """Decode a categorical field to labels.
 
         Parameters
@@ -101,13 +101,15 @@ class _BaseAssetPanel(ABC):
         name : str
             Name of a `FieldCategorical` field.
 
-        missing_label : str, default="MISSING"
-            Label assigned to missing or out-of-bound codes.
+        missing_label : str, int or None, default="MISSING"
+            Label assigned to missing or out-of-bound codes. For example, use `-1` to
+            distinguish missing values from a category named `"-1"`.
 
         Returns
         -------
-        decoded : ndarray
-            Decoded labels with shape (n_observations, n_assets).
+        decoded : ndarray of shape (n_observations, n_assets)
+            Decoded labels. If `missing_label` is an integer or `None`, the result has
+            object dtype to preserve the label types.
         """
         field = self.get_field(name)
         if not isinstance(field, FieldCategorical):

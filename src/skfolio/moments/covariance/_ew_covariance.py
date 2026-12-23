@@ -16,7 +16,10 @@ import sklearn.utils as sku
 import sklearn.utils.validation as skv
 
 from skfolio.moments.covariance._base import BaseCovariance
-from skfolio.moments.covariance._utils import _repair_partial_ew_update
+from skfolio.moments.covariance._utils import (
+    _repair_partial_ew_update,
+    _update_ew_covariance,
+)
 from skfolio.typing import ArrayLike, BoolArray, FloatArray
 from skfolio.utils.stats import symmetrize
 from skfolio.utils.tools import (
@@ -345,7 +348,9 @@ class EWCovariance(BaseCovariance):
             for returns, active_row in zip(X, active_mask, strict=True):
                 self._process_return_row(returns, active_row)  # ty: ignore[invalid-argument-type]
         elif self.assume_centered and not np.isnan(X).any():
-            self._process_batch_no_nan(X)
+            _update_ew_covariance(self._cov, X, self._decay)
+            self._obs_count += len(X)
+            self._is_active[:] = True
         else:
             all_active = np.ones(self.n_features_in_, dtype=bool)
             for returns in X:
@@ -487,22 +492,6 @@ class EWCovariance(BaseCovariance):
         outer *= 1.0 - self._decay
         self._cov *= self._decay
         self._cov += outer
-
-    def _process_batch_no_nan(self, X: FloatArray) -> None:
-        """Vectorized EWMA update for the common case: no NaN, no active_mask,
-        and assume_centered=True.
-
-        Computes the weighted Gram matrix in one matrix multiply instead of
-        iterating row by row.
-        """
-        n_obs = X.shape[0]
-        decay_powers = self._decay ** np.arange(n_obs - 1, -1, -1)
-        weighted_returns = X * np.sqrt((1.0 - self._decay) * decay_powers)[:, None]
-
-        self._cov *= self._decay**n_obs
-        self._cov += weighted_returns.T @ weighted_returns
-        self._obs_count += n_obs
-        self._is_active[:] = True
 
     def _bias_correct_covariance(self) -> FloatArray:
         """Return a bias-corrected copy of the internal EWMA state.

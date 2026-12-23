@@ -6,13 +6,12 @@
 
 from __future__ import annotations
 
-import inspect
 import warnings
 
 import numpy as np
 
 from skfolio.typing import BoolArray, FloatArray
-from skfolio.utils.tools import _validate_positive_real
+from skfolio.utils.tools import _find_stack_level, _validate_positive_real
 
 # Minimum return spread relative to its absolute mean to exceed rounding noise.
 _MIN_RELATIVE_SPREAD = 32 * np.finfo(float).eps
@@ -685,17 +684,8 @@ def _warn_deprecated_eps(eps: float | None) -> None:
     if eps is not None:
         _validate_positive_real(eps, "eps")
 
-        # Skip estimator methods and scikit-learn output wrappers on either fit path.
-        frame = inspect.currentframe()
-        stacklevel = 1
-        while frame is not None and frame.f_globals.get("__name__", "").startswith(
-            ("skfolio.", "sklearn.")
-        ):
-            stacklevel += 1
-            frame = frame.f_back
-        del frame
         warnings.warn(
             "eps is deprecated and has no effect. It will be removed in version 2.0.",
             FutureWarning,
-            stacklevel=stacklevel,
+            stacklevel=_find_stack_level(),
         )

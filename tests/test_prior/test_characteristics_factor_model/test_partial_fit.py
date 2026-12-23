@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from skfolio.moments import BaseCovariance
+from skfolio.moments import BaseCovariance, BlockDiagonalEWCovariance
 from skfolio.moments.variance import EWVariance
 from skfolio.prior import BasePrior, CharacteristicsFactorModel, EmpiricalPrior
 
@@ -721,7 +721,7 @@ class TestPartialFitBasketNeutralDriftingCaps:
 
 
 class TestPartialFitIdioCorrelation:
-    """partial_fit with idio_corr_threshold > 0 must match fit(all)."""
+    """Incremental block-diagonal estimates must match the full fit."""
 
     N_OBS = 500
     N_ASSETS = 50
@@ -747,11 +747,12 @@ class TestPartialFitIdioCorrelation:
         betas_2d = np.broadcast_to(betas, (cls.N_OBS, cls.N_ASSETS)).copy()
         panel, X = make_panel(returns, extra_fields={"beta": betas_2d})
 
-        model_full = _make_model(idio_corr_threshold=cls.THRESHOLD)
+        estimator = BlockDiagonalEWCovariance(corr_threshold=cls.THRESHOLD)
+        model_full = _make_model(idio_corr_estimator=estimator)
         model_full.fit(X, characteristics=panel)
 
         split = cls.N_OBS // 2
-        model_pf = _make_model(idio_corr_threshold=cls.THRESHOLD)
+        model_pf = _make_model(idio_corr_estimator=estimator)
         model_pf.partial_fit(X.iloc[:split], characteristics=panel[:split])
         model_pf.partial_fit(X.iloc[split:], characteristics=panel[split:])
 
@@ -998,7 +999,7 @@ class _FitOnlyCovariance(BaseCovariance):
     def __init__(self):
         super().__init__()
 
-    def fit(self, X, y=None, **fit_params):
+    def fit(self, X, y=None, *, group_labels=None, **fit_params):
         X = np.asarray(X, dtype=float)
         self.covariance_ = np.ma.cov(np.ma.masked_invalid(X), rowvar=False).filled(
             np.nan
@@ -1014,6 +1015,9 @@ class TestPartialFitRequiresIncrementalSubEstimators:
 
     def _batches(self):
         panel, X, *_ = _make_single_factor_data(self.N_OBS, self.N_ASSETS)
+        codes = np.full(X.shape, -1)
+        codes[:, :2] = 0
+        panel.add_categorical_field("issuer", codes, levels=["A"])
         split = self.N_OBS // 2
         return (X.iloc[:split], panel[:split]), (X.iloc[split:], panel[split:])
 
@@ -1023,20 +1027,28 @@ class TestPartialFitRequiresIncrementalSubEstimators:
         model.partial_fit(X1, characteristics=panel1)
 
         with pytest.raises(
-            ValueError,
-            match="provide a factor_prior_estimator that also implements `partial_fit`",
+            TypeError, match="_FitOnlyPrior does not implement partial_fit"
         ):
             model.partial_fit(X2, characteristics=panel2)
 
-    def test_idio_corr_estimator_without_partial_fit_raises(self):
+    @pytest.mark.parametrize(
+        "threshold, group", [(None, None), (None, "issuer"), (0.1, None)]
+    )
+    def test_idio_corr_estimator_without_partial_fit_raises(self, threshold, group):
         (X1, panel1), (X2, panel2) = self._batches()
         model = _make_model(
-            idio_corr_threshold=0.1, idio_corr_estimator=_FitOnlyCovariance()
+            idio_corr_estimator=_FitOnlyCovariance(),
+            idio_corr_threshold=threshold,
+            idio_corr_group=group,
+            idio_variance_estimator=EWVariance(half_life=10),
         )
-        model.partial_fit(X1, characteristics=panel1)
+        if threshold:
+            with pytest.warns(FutureWarning, match="idio_corr_threshold"):
+                model.partial_fit(X1, characteristics=panel1)
+        else:
+            model.partial_fit(X1, characteristics=panel1)
 
         with pytest.raises(
-            ValueError,
-            match="provide an idio_corr_estimator that also implements `partial_fit`",
+            TypeError, match="_FitOnlyCovariance does not implement partial_fit"
         ):
             model.partial_fit(X2, characteristics=panel2)

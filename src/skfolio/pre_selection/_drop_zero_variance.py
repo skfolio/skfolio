@@ -18,15 +18,15 @@ class DropZeroVariance(skf.SelectorMixin, skb.BaseEstimator):
 
     On short windows, some assets can experience a near-zero variance, making
     the covariance matrix improper for optimization. This simple transformer drops
-    assets whose variance is below some threshold.
+    assets whose variance is at or below the threshold.
 
     Parameters
     ----------
     threshold : float, default=1e-8
         Minimum variance threshold. The default value is 1e-8. For daily asset returns,
-        this value filters out assets whose daily standard deviation is below 1e-4
+        this value filters out assets whose daily standard deviation is at or below 1e-4
         (0.01%), which corresponds to an annual standard deviation of approximately
-        0.16%, assuming 252 trading days.
+        0.16%, assuming 252 trading days. Set to zero to drop only constant assets.
 
     Attributes
     ----------
@@ -64,11 +64,12 @@ class DropZeroVariance(skf.SelectorMixin, skb.BaseEstimator):
         """
         X = skv.validate_data(self, X)
         if self.threshold < 0:
-            raise ValueError(
-                f"`threshold` must be higher than 0, got {self.threshold}."
-            )
+            raise ValueError(f"`threshold` must be non-negative, got {self.threshold}.")
 
-        self.to_keep_ = X.var(axis=0) > self.threshold
+        # Rounding errors can give constant columns a small positive variance.
+        self.to_keep_ = X.min(axis=0) != X.max(axis=0)
+        if self.threshold != 0:
+            self.to_keep_ &= X.var(axis=0, dtype=float) > self.threshold
 
         return self
 

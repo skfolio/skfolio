@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v1.18.0 (2026-12-22)
+
+### Features
+
+- **prior**: Model idiosyncratic correlations within known and inferred asset groups using
+  BlockDiagonalEWCovariance ([#617](https://github.com/skfolio/skfolio/pull/617),
+  [`eba6880`](https://github.com/skfolio/skfolio/commit/eba6880cfa55a31c09c97c94f7c1a8eb6caaf58a))
+
+
 ## v1.17.11 (2026-12-18)
 
 ### Bug Fixes
