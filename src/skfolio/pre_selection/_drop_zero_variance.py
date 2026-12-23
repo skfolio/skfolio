@@ -23,10 +23,10 @@ class DropZeroVariance(skf.SelectorMixin, skb.BaseEstimator):
     Parameters
     ----------
     threshold : float, default=1e-8
-        Non-negative variance threshold. Set to zero to drop only constant assets.
-        For daily returns, the default threshold filters out assets with a daily
-        standard deviation at or below 1e-4 (0.01%). This corresponds to an annual
-        standard deviation of approximately 0.16%, assuming 252 trading days.
+        Minimum variance threshold. The default value is 1e-8. For daily asset returns,
+        this value filters out assets whose daily standard deviation is at or below 1e-4
+        (0.01%), which corresponds to an annual standard deviation of approximately
+        0.16%, assuming 252 trading days. Set to zero to drop only constant assets.
 
     Attributes
     ----------
