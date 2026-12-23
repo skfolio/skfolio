@@ -24,6 +24,7 @@ Available estimators are:
     * :class:`EWCovariance`
     * :class:`RegimeAdjustedEWCovariance`
     * :class:`GerberCovariance`
+    * :class:`BlockDiagonalEWCovariance`
     * :class:`DenoiseCovariance`
     * :class:`DetoneCovariance`
     * :class:`LedoitWolf`
@@ -33,12 +34,13 @@ Available estimators are:
     * :class:`GraphicalLassoCV`
     * :class:`ImpliedCovariance`
 
-For online learning and streaming workflows, :class:`EWCovariance` and
-:class:`RegimeAdjustedEWCovariance` support incremental updates with
+For online learning, :class:`EWCovariance`, :class:`RegimeAdjustedEWCovariance`
+and :class:`BlockDiagonalEWCovariance` support incremental updates with
 `partial_fit`. They also support NaN-aware updates with `active_mask`, which
 helps distinguish assets that belong to the universe but have missing returns,
 (e.g. holidays) or assets outside the universe (e.g. during pre-listing or
 post-delisting periods).
+
 See :ref:`online_learning` for the full online workflow, including covariance
 forecast evaluation and online hyper-parameter tuning.
 See :ref:`Missing Data and Changing Universes <missing_data>` for the full convention

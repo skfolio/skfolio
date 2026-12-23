@@ -740,7 +740,6 @@ class TestAlphaPartialFit:
         model.partial_fit(X.iloc[:split], characteristics=panel[:split])
 
         with pytest.raises(
-            ValueError,
-            match="provide an alpha_estimator that also implements `partial_fit`",
+            TypeError, match="_FitOnlyAlpha does not implement partial_fit"
         ):
             model.partial_fit(X.iloc[split:], characteristics=panel[split:])

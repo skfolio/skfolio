@@ -14,7 +14,7 @@ import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from enum import Enum
 from functools import wraps
-from inspect import signature
+from inspect import currentframe, signature
 from itertools import compress
 from numbers import Integral, Real
 from types import FunctionType, MethodType
@@ -480,6 +480,30 @@ def args_names(func: FunctionType | MethodType) -> list[str]:
     return [
         v for v in func.__code__.co_varnames[: func.__code__.co_argcount] if v != "self"
     ]
+
+
+def _find_stack_level() -> int:
+    """Find the first caller outside skfolio and scikit-learn.
+
+    Returns
+    -------
+    stacklevel : int
+        Stack level to pass to `warnings.warn` so the warning points to the user's code,
+        even when estimators are nested.
+    """
+    frame = currentframe()
+    if frame is None:
+        return 1
+
+    # This helper has already returned when warnings.warn inspects the stack.
+    frame = frame.f_back
+    stacklevel = 1
+    while frame is not None and frame.f_globals.get("__name__", "").startswith(
+        ("skfolio.", "sklearn.")
+    ):
+        stacklevel += 1
+        frame = frame.f_back
+    return stacklevel
 
 
 def _is_real_number(value: object) -> TypeGuard[Real]:

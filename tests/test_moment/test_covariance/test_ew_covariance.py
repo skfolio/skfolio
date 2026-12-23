@@ -276,10 +276,114 @@ class TestNaNDelisting:
 
 
 class TestNaNHolidays:
-    """Missing data for in-universe assets (covariance freezes, no NaN)."""
+    """Missing returns for assets that remain in the universe."""
 
-    def test_holiday_freeze_no_nan(self, X_synth):
-        """Holiday NaN freezes covariance, no NaN in output."""
+    @pytest.mark.parametrize("n_valid", [2, 3, 4])
+    @pytest.mark.parametrize("assume_centered", [True, False])
+    def test_well_conditioned_partial_day(self, X_synth, assume_centered, n_valid):
+        """Both sides of the dense cutoff reproduce the indexed update exactly."""
+        model = EWCovariance(assume_centered=assume_centered, nearest=False)
+        model.fit(X_synth)
+        row = np.full(5, np.nan)
+        valid = np.array([0, 2, 4, 3])[:n_valid]
+        row[valid] = np.array([0.0, -0.01, 0.02, 0.01])[:n_valid]
+        innovation = row[valid] - model.location_[valid]
+        expected = model._cov.copy()
+        ix = np.ix_(valid, valid)
+        expected[ix] = model._decay * expected[ix] + (1 - model._decay) * np.outer(
+            innovation, innovation
+        )
+        assert np.linalg.cond(expected) < 10
+
+        model.partial_fit(row[None])
+        np.testing.assert_array_equal(model._cov, expected)
+
+    def test_holiday_during_exit_and_reentry(self, X_synth):
+        """Restoring a missing row must not revive the history of an exiting asset."""
+        model = EWCovariance(assume_centered=False, nearest=False).fit(X_synth)
+        frozen = model._cov[1].copy()
+        frozen[4] = 0.0
+        row = np.array([[0.01, np.nan, -0.01, 0.0, 0.02]])
+        model.partial_fit(row, active_mask=np.array([[True, True, True, True, False]]))
+        np.testing.assert_array_equal(model._cov[1], frozen)
+        np.testing.assert_array_equal(model._cov[:, 4], 0.0)
+        assert model._obs_count[4] == 0
+        assert np.isnan(model.location_[4])
+
+        lagged_mean = np.nan_to_num(model.location_)
+        innovation = np.nan_to_num(row[0] - lagged_mean)
+        model.partial_fit(row)
+        expected = (1 - model._decay) * (innovation[4] * innovation)
+        np.testing.assert_array_equal(model._cov[4], expected)
+        np.testing.assert_array_equal(model._cov[:, 1], frozen)
+        assert model._obs_count[4] == 1
+
+    @pytest.mark.parametrize("n_open", [2, 3])
+    @pytest.mark.parametrize("assume_centered", [True, False])
+    def test_partial_day_repairs_only_cross_covariances(self, assume_centered, n_open):
+        """A quiet open market can make frozen cross-covariances too large."""
+        X = np.array([[0.01, 0.02, 0.01, 0.03], [0.02, 0.01, 0.02, 0.01]])
+        kwargs = dict(half_life=2, assume_centered=assume_centered, nearest=False)
+        model = EWCovariance(**kwargs).fit(X)
+        before = model._cov.copy()
+        # With zero innovations, only the open assets' history decays.
+        row = model.location_.copy()
+        row[n_open:] = np.nan
+        model.partial_fit(row[None])
+        scale = np.ones(4)
+        scale[:n_open] = 2**-0.25
+        expected = before * np.outer(scale, scale)
+        np.testing.assert_allclose(model._cov, expected, atol=1e-18)
+        closed = np.s_[n_open:, n_open:]
+        np.testing.assert_array_equal(model._cov[closed], before[closed])
+        np.testing.assert_array_equal(model._cov, model._cov.T)
+        assert np.linalg.eigvalsh(model.covariance_)[0] >= -1e-16
+
+        model.partial_fit(X)
+        batch = EWCovariance(**kwargs).fit(np.vstack([X, row, X]))
+        np.testing.assert_allclose(model.covariance_, batch.covariance_, atol=1e-18)
+        assert np.linalg.eigvalsh(model._cov)[0] >= -1e-16
+
+    @pytest.mark.parametrize("n_assets", [2, 3])
+    def test_valid_holiday_preserves_frozen_entries(self, n_assets):
+        """Identical closed assets make the valid three-asset state singular."""
+        model = EWCovariance(half_life=1, nearest=False).fit(
+            np.full((1, n_assets), 0.01)
+        )
+        before = model._cov.copy()
+        row = np.full((1, n_assets), np.nan)
+        row[0, 0] = 0.02
+        model.partial_fit(row)
+        np.testing.assert_array_equal(model._cov[1:], before[1:])
+        np.testing.assert_array_equal(model._cov[:, 1:], before[:, 1:])
+
+    def test_zero_variance_during_warmup_does_not_trigger_repair(self):
+        """A new asset's first zero return leaves a valid singular state."""
+        X = np.array([[0.02, 0.01, np.nan], [0.01, -0.01, 0.0]])
+        model = EWCovariance(half_life=2, nearest=False).fit(X)
+        before = model._cov[0, 1]
+        assert before != 0
+
+        model.partial_fit(np.array([[0.0, np.nan, np.nan]]))
+        assert model._cov[0, 1] == before
+        assert model._obs_count[2] == 1
+        np.testing.assert_array_equal(model._cov[2], 0.0)
+
+    def test_repair_depends_on_the_full_live_block(self):
+        """A closed duplicate can trigger repair of another, valid pair."""
+        X = np.array([[0.01, 0.01, 0.01], [0.01, 0.0, 0.01]])
+        pair = EWCovariance(half_life=1, nearest=False).fit(X[:, :2])
+        full = EWCovariance(half_life=1, nearest=False).fit(X)
+        before = pair._cov[0, 1]
+
+        row = np.array([[0.0, np.nan, np.nan]])
+        pair.partial_fit(row[:, :2])
+        full.partial_fit(row)
+        assert pair._cov[0, 1] == before
+        assert full._cov[0, 1] == np.sqrt(0.5) * before
+
+    def test_holiday_no_nan(self, X_synth):
+        """A holiday leaves active assets in the output."""
         X_nan = X_synth.copy()
         X_nan[80:90, 1] = np.nan
 
@@ -313,7 +417,7 @@ class TestNaNHolidays:
         X_nan = X_synth.copy()
         X_nan[150:, 3] = np.nan
 
-        # Holiday (default active_mask=True) -> freeze, no NaN
+        # A holiday retains the asset's history.
         model_hol = EWCovariance(half_life=10, min_observations=1)
         model_hol.fit(X_nan)
         assert not np.any(np.isnan(model_hol.covariance_))

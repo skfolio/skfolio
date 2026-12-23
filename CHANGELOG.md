@@ -2,6 +2,48 @@
 
 <!-- version list -->
 
+## v1.18.0 (2026-12-22)
+
+### Features
+
+- **prior**: Model idiosyncratic correlations within known and inferred asset groups using
+  BlockDiagonalEWCovariance ([#617](https://github.com/skfolio/skfolio/pull/617),
+  [`eba6880`](https://github.com/skfolio/skfolio/commit/eba6880cfa55a31c09c97c94f7c1a8eb6caaf58a))
+
+
+## v1.17.11 (2026-12-18)
+
+### Bug Fixes
+
+- **moments**: Preserve positive semidefiniteness and eliminate variance clipping bias in EW HAC
+  estimators ([#608](https://github.com/skfolio/skfolio/pull/608),
+  [`6b2433a`](https://github.com/skfolio/skfolio/commit/6b2433ab34d0a30f7e99bc413fcce1bcfb15ef54))
+
+### Build System
+
+- **deps-dev**: Bump ty from 1.3.0 to 1.4.0 in the runtime group
+  ([#609](https://github.com/skfolio/skfolio/pull/609),
+  [`3519988`](https://github.com/skfolio/skfolio/commit/351998878ed2fd0267e9bcf97b88cdb63f4d89f9))
+
+
+## v1.17.10 (2026-12-17)
+
+### Bug Fixes
+
+- **moments**: Preserve EW covariance PSD on partial trading days
+  ([#607](https://github.com/skfolio/skfolio/pull/607),
+  [`077e7dd`](https://github.com/skfolio/skfolio/commit/077e7dd924d7cfef16e706bab3caf731cd939a40))
+
+
+## v1.17.9 (2026-12-16)
+
+### Bug Fixes
+
+- **optimization**: Validate the beta confidence levels of convex optimizers
+  ([#594](https://github.com/skfolio/skfolio/pull/594),
+  [`44ed425`](https://github.com/skfolio/skfolio/commit/44ed425ad9b63bcb1d0fb1fb98af002b1e1ebf1b))
+
+
 ## v1.17.8 (2026-12-16)
 
 ### Bug Fixes
