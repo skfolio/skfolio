@@ -655,7 +655,7 @@ def test_vine_copula(X, expected_marginals, expected_trees):
     n_samples = 100
     sample = model.sample(n_samples=n_samples)
     assert sample.shape == (n_samples, 20)
-    with pytest.warns(UserWarning, match="^When performing conditional sampling"):
+    with pytest.warns(UserWarning, match="^The structure of the fitted"):
         sample = model.sample(
             n_samples=n_samples,
             conditioning={
@@ -669,7 +669,7 @@ def test_vine_copula(X, expected_marginals, expected_trees):
     _ = model.fitted_repr
 
     _ = model.plot_scatter_matrix(X, n_samples=n_samples)
-    with pytest.warns(UserWarning, match="^When performing conditional sampling"):
+    with pytest.warns(UserWarning, match="^The structure of the fitted"):
         _ = model.plot_scatter_matrix(
             n_samples=n_samples,
             conditioning={
@@ -1115,6 +1115,74 @@ def test_vine_copula_conditional_sampling_without_priority(X):
             assert sample.shape == (1000, 20)
 
 
+@pytest.fixture(scope="module")
+def gaussian_vine(X):
+    model = VineCopula(
+        marginal_candidates=[Gaussian()],
+        copula_candidates=[GaussianCopula()],
+        central_assets=["AAPL", "JPM", "XOM"],
+        n_jobs=1,
+        random_state=42,
+    )
+    return model.fit(X)
+
+
+@pytest.mark.parametrize(
+    "assets", [["BAC"], ["GE"], ["JPM"], ["AAPL", "JPM"], ["AAPL", "JPM", "XOM"]]
+)
+@pytest.mark.filterwarnings("ignore:When performing conditional sampling")
+def test_vine_conditional_sample_distribution(X, gaussian_vine, assets):
+    """With Gaussian marginals and copulas, the conditional law has a closed form."""
+    samples = gaussian_vine.sample(n_samples=100_000)
+    mean, cov = samples.mean(axis=0), np.cov(samples.T)
+    std = np.sqrt(np.diag(cov))
+
+    cond = [X.columns.get_loc(asset) for asset in assets]
+    free = [i for i in range(X.shape[1]) if i not in cond]
+    values = mean[cond] - 2 * std[cond]
+    beta = np.linalg.solve(cov[np.ix_(cond, cond)], cov[np.ix_(cond, free)]).T
+    expected_mean = mean[free] + beta @ (values - mean[cond])
+    expected_cov = cov[np.ix_(free, free)] - beta @ cov[np.ix_(cond, free)]
+
+    samples = gaussian_vine.sample(
+        n_samples=100_000,
+        conditioning={asset: float(x) for asset, x in zip(assets, values, strict=True)},
+    )[:, free]
+    np.testing.assert_allclose(
+        (samples.mean(axis=0) - expected_mean) / std[free], 0, atol=0.05
+    )
+    np.testing.assert_allclose(
+        (np.cov(samples.T) - expected_cov) / np.outer(std[free], std[free]),
+        0,
+        atol=0.05,
+    )
+
+
+def test_vine_conditional_sample_incompatible_structure(gaussian_vine):
+    """JPM links AAPL and XOM, so it cannot be sampled last given only these two."""
+    with pytest.warns(UserWarning, match="samples do not follow the conditional"):
+        samples = gaussian_vine.sample(conditioning={"AAPL": -0.05, "XOM": -0.05})
+    assert samples.shape == (1, 20)
+
+
+@pytest.mark.parametrize("max_depth", [2, 3, 4, 10, None])
+def test_vine_sampling_order_starts_with_conditioning_vars(X, max_depth):
+    """Any single asset, and the set of central assets, can be sampled first."""
+    central_assets = {0, 5, 9}
+    model = VineCopula(
+        max_depth=max_depth,
+        marginal_candidates=[Gaussian()],
+        copula_candidates=[GaussianCopula()],
+        central_assets=list(central_assets),
+        n_jobs=1,
+    )
+    model.fit(X.iloc[-300:])
+    for conditioning_vars in [central_assets, *({i} for i in range(20))]:
+        sampling_order = model._sampling_order(conditioning_vars=conditioning_vars)
+        first_nodes = [node for node, _ in sampling_order[: len(conditioning_vars)]]
+        assert {node.ref for node in first_nodes} == conditioning_vars
+
+
 @pytest.mark.parametrize("max_depth", [*list(range(2, 22)), None])
 def test_vine_truncated_sampling_order(X, max_depth):
     X = X.iloc[-300:]
@@ -1322,20 +1390,20 @@ def test_vine_sample_truncated_consistency(X):
                     0.3,
                     0.02234,
                     -0.5,
-                    -0.07464,
-                    -0.05667,
-                    -0.0484,
-                    -0.0535,
-                    -0.02814,
+                    -0.03185,
+                    -0.03928,
+                    -0.08719,
+                    -0.01864,
+                    -0.02632,
                     -0.4,
-                    -0.04509,
-                    -0.05208,
-                    -0.05662,
-                    -0.05406,
-                    -0.04189,
-                    -0.0433,
-                    -0.04939,
-                    -0.02664,
+                    -0.02929,
+                    -0.03127,
+                    -0.03132,
+                    0.04028,
+                    -0.02775,
+                    -0.05435,
+                    0.00369,
+                    -0.04681,
                     -0.3,
                     0.00378,
                     -0.03305,
@@ -1344,20 +1412,20 @@ def test_vine_sample_truncated_consistency(X):
                     0.3,
                     -0.07427,
                     -0.5,
-                    0.03965,
-                    0.04203,
-                    0.09729,
-                    0.03582,
-                    0.01137,
+                    0.03896,
+                    -0.01173,
+                    0.02667,
+                    0.02529,
+                    -0.00985,
                     0.5,
-                    -0.00183,
-                    -0.01442,
-                    0.01049,
-                    0.03778,
-                    0.01047,
-                    -0.00675,
-                    0.00425,
-                    0.05569,
+                    -0.00735,
+                    -0.03089,
+                    -0.00285,
+                    0.07034,
+                    -0.02311,
+                    0.00664,
+                    0.01011,
+                    0.0153,
                     -0.3,
                     -0.01312,
                     -0.00292,
@@ -1366,20 +1434,20 @@ def test_vine_sample_truncated_consistency(X):
                     0.3,
                     0.07202,
                     -0.5,
-                    -0.06599,
-                    -0.08255,
-                    -0.06592,
-                    -0.04035,
-                    -0.04131,
+                    0.00277,
+                    -0.04373,
+                    -0.06204,
+                    -0.02702,
+                    -0.04364,
                     -0.8,
-                    -0.03456,
-                    -0.03254,
-                    -0.04828,
-                    -0.04206,
-                    -0.04008,
-                    -0.04772,
-                    -0.04586,
-                    -0.00194,
+                    -0.02434,
+                    -0.02965,
+                    -0.04025,
+                    0.04739,
+                    -0.01433,
+                    -0.04103,
+                    -0.0026,
+                    -0.00669,
                     -0.3,
                     -0.01312,
                     -0.00907,
@@ -1402,20 +1470,20 @@ def test_vine_sample_truncated_consistency(X):
                     0.3,
                     0.02156,
                     -0.5,
-                    -0.0728,
-                    -0.05559,
-                    -0.04744,
-                    -0.05267,
-                    -0.02788,
+                    -0.03207,
+                    -0.0388,
+                    -0.08191,
+                    -0.02063,
+                    -0.02419,
                     -0.4,
-                    -0.04437,
-                    -0.05038,
-                    -0.0547,
-                    -0.05275,
-                    -0.04122,
-                    -0.04225,
-                    -0.04828,
-                    -0.0266,
+                    -0.02905,
+                    -0.03072,
+                    -0.03093,
+                    0.03967,
+                    -0.02747,
+                    -0.05289,
+                    0.00362,
+                    -0.04595,
                     -0.3,
                     0.0037,
                     -0.03262,
@@ -1424,20 +1492,20 @@ def test_vine_sample_truncated_consistency(X):
                     0.3,
                     -0.0711,
                     -0.5,
-                    0.04044,
-                    0.04299,
-                    0.10195,
-                    0.03667,
-                    0.0114,
+                    0.03481,
+                    -0.01205,
+                    0.02403,
+                    0.02179,
+                    -0.01036,
                     0.5,
-                    -0.00191,
-                    -0.01443,
-                    0.01018,
-                    0.03834,
-                    0.01049,
-                    -0.0069,
-                    0.00419,
-                    0.0557,
+                    -0.0074,
+                    -0.03039,
+                    -0.00291,
+                    0.06784,
+                    -0.02297,
+                    0.00654,
+                    0.01005,
+                    0.00783,
                     -0.3,
                     -0.01312,
                     -0.00293,
@@ -1446,20 +1514,20 @@ def test_vine_sample_truncated_consistency(X):
                     0.3,
                     0.07276,
                     -0.5,
-                    -0.06468,
-                    -0.07986,
-                    -0.06401,
-                    -0.04001,
-                    -0.04063,
+                    0.00274,
+                    -0.04318,
+                    -0.06015,
+                    -0.02807,
+                    -0.03936,
                     -0.8,
-                    -0.03424,
-                    -0.03205,
-                    -0.04748,
-                    -0.04132,
-                    -0.03947,
-                    -0.04672,
-                    -0.04494,
-                    -0.0022,
+                    -0.02419,
+                    -0.02914,
+                    -0.03953,
+                    0.04721,
+                    -0.01426,
+                    -0.0402,
+                    -0.00262,
+                    -0.00778,
                     -0.3,
                     -0.01312,
                     -0.00908,
@@ -1474,6 +1542,7 @@ def test_vine_conditional_sample(X, conditioning, log_transform, expected):
         copula_candidates=[GaussianCopula(), ClaytonCopula()],
         log_transform=log_transform,
         max_depth=5,
+        central_assets=list(conditioning),
         random_state=42,
     )
     model.fit(X)
