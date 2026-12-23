@@ -502,16 +502,16 @@ extensions = [
     "jupyterlite_sphinx",
 ]
 
-# `sphinx-llm` builds the docs a second time with `llms-markdown` (`markdown` before
-# version 1.0), re-running this conf. Keep the extension list identical so the
-# sequential sub-build can reuse the primary build's doctree environment.
-_markdown_builders = ("markdown", "llms-markdown")
-_is_markdown_subbuild = any(builder in sys.argv for builder in _markdown_builders)
+tags: Tags  # Sphinx supplies this when executing the configuration file.
+
+# `sphinx-llm` sets this tag when it reruns this configuration for `llms-markdown`. We
+# keep the extension list identical so the sequential sub-build can reuse the primary
+# build's doctree environment.
+_is_markdown_subbuild = tags.has("sphinx_llm_markdown")
 
 # Fast mode checks that the documentation sources build. It skips gallery execution,
 # the JupyterLite site build and the sphinx-llm Markdown sub-build, which the
 # deployment workflow runs in full. Enable it with `sphinx-build -t fast`.
-tags: Tags  # Sphinx supplies this when executing the configuration file.
 _fast_docs_build = tags.has("fast")
 if _fast_docs_build:
     for _extension in ("skfolio_jupyterlite", "sphinx_llm.txt", "jupyterlite_sphinx"):
@@ -756,14 +756,9 @@ llms_txt_description = (
 # sphinx-llm >= 1.1 no longer builds `llms-full.txt` by default.
 llms_txt_full_build = True
 
-# make the links in llms.txt absolute
+# The base URL makes links in `llms.txt` absolute. sphinx-llm 1.2 resolves internal
+# references to the published `<page>.html.md` files automatically.
 markdown_http_base = "https://skfolio.org"
-
-# sphinx-markdown-builder defaults its cross-reference suffix to ".md", but sphinx-llm
-# writes per-page files as "<page>.html.md" to follow llmstxt.org's "append .md to any
-# HTML URL" convention. Override the URI suffix so internal references inside the
-# generated markdown resolve to the files that actually ship on the site.
-markdown_uri_doc_suffix = ".html.md"
 
 # Preserve Sphinx targets so cross-references to sections, modules, classes, methods,
 # functions and properties keep working in the generated Markdown pages.
@@ -1039,22 +1034,22 @@ def _disable_jupyterlite_markdown_cleanup(app):
 def patch_markdown_builder(app):
     """Configure the Markdown builder for the documentation structure.
 
-    Numpydoc emits the type for each parameter as a docutils `classifier` node.
-    `sphinx-markdown-builder` has no `visit_classifier`, so the type is silently dropped
-    in the markdown output (e.g. `returns : ndarray of shape (n,)` becomes just
-    `returns`). Docutils and Sphinx-Gallery also emit nodes that the Markdown translator
-    does not support. Register visitors that preserve their content or intentionally
-    omit metadata.
-
-    Sphinx-Gallery opens every example with a "Go to the end" download note. Skip it so
-    that the example title is the first heading of the page, which sphinx-llm uses as
-    the title of its `llms.txt` entry.
+    Numpydoc emits the type for each parameter as a docutils `classifier` node. We keep
+    the type inline with the parameter name (e.g. `returns : ndarray of shape (n,)`)
+    because sphinx-llm would otherwise render it in a separate reStructuredText block.
+    The other visitors preserve unsupported Docutils and Sphinx-Gallery nodes or skip
+    metadata.
 
     The generic Markdown builder also treats HTML static and extra paths as source
-    documents. Excluding those asset trees matches the HTML builder and prevents
-    static reStructuredText fragments from entering the LLM artifacts.
+    documents. Excluding those asset trees matches the HTML builder and prevents static
+    reStructuredText fragments from entering the LLM artifacts.
+
+    Parameters
+    ----------
+    app : sphinx.application.Sphinx
+        Sphinx application for the current build.
     """
-    if app.builder.name not in _markdown_builders:
+    if app.builder.name not in ("markdown", "llms-markdown"):
         return
     from docutils import nodes
     from sphinx_markdown_builder.builder import MarkdownBuilder
@@ -1092,13 +1087,6 @@ def patch_markdown_builder(app):
     def depart_imgsgnode(self, _node):
         return
 
-    visit_note = MarkdownTranslator.visit_note
-
-    def visit_note_without_gallery_download_link(self, node):
-        if "sphx-glr-download-link-note" in node["classes"]:
-            raise nodes.SkipNode
-        visit_note(self, node)
-
     def make_admonition_visitor(title):
         def visit_admonition(self, _node):
             self._push_box(title)
@@ -1117,8 +1105,8 @@ def patch_markdown_builder(app):
     MarkdownTranslator.depart_citation = depart_citation
     MarkdownTranslator.visit_imgsgnode = visit_imgsgnode
     MarkdownTranslator.depart_imgsgnode = depart_imgsgnode
-    MarkdownTranslator.visit_note = visit_note_without_gallery_download_link
-    MarkdownTranslator.depart_note = depart_admonition
+
+    # sphinx-markdown-builder 0.6.8 lacks visitors for these admonitions.
     for node_name, title in {
         "caution": "CAUTION",
         "danger": "DANGER",
@@ -1391,10 +1379,17 @@ def get_llms_txt_description(pagename, doctree) -> str | None:
 def inject_llms_txt_description(app, doctree):
     """Add the page description to the doctree as `description` metadata.
 
-    sphinx-llm describes each `llms.txt` entry with this metadata. Without it, it takes
-    the first line of the page's Markdown, which stops mid-sentence where the source
-    wraps and shows inline code as escaped backticks. The `html-page-context` hooks
-    replace this metadata in the HTML pages, and the Markdown builder skips it.
+    sphinx-llm uses this metadata for each `llms.txt` entry. Its fallback takes up to
+    100 characters from the first line of prose, which can cut a sentence short. The
+    `html-page-context` hooks replace this metadata in the HTML pages, and the Markdown
+    builder skips it.
+
+    Parameters
+    ----------
+    app : sphinx.application.Sphinx
+        Sphinx application for the current build.
+    doctree : docutils.nodes.document
+        Document whose metadata may receive a page description.
     """
     from docutils import nodes
 
@@ -2189,75 +2184,11 @@ def skip_strenum_public_str_methods(
     return None
 
 
-# Each Plotly figure is emitted by sphinx-markdown-builder as a verbatim HTML block
-# containing a `plotly-graph-div` and a `Plotly.newPlot(...)` payload (often ~200 KB per
-# figure). The payload is useless to an LLM and bloats both the per-page `*.html.md` and
-# the concatenated `llms-full.txt`. Two wrappers occur: sphinx-gallery's
-# `<div class="output_subarea ...">` cell wrapper and the `<html><body>...` standalone
-# document emitted by `plotly.io.show()`.
-_PLOTLY_BLOCK_RES = [
-    re.compile(
-        r'<div class="output_subarea output_html rendered_html output_result">'
-        r"(?:(?!</div>\s*</div>).)*?plotly-graph-div"
-        r".*?</div>\s*</div>",
-        flags=re.DOTALL,
-    ),
-    re.compile(
-        r"<html>(?:(?!</html>).)*?plotly-graph-div.*?</html>",
-        flags=re.DOTALL,
-    ),
-]
-_PLOTLY_PLACEHOLDER = "[plotly figure stripped from llms output]"
-_PLOTLY_STYLE_SCRIPT_RE = re.compile(
-    r"<style>[^<]*plotly-graph-div[^<]*</style>\s*<script>[^<]*</script>"
-)
-
-# Remove metadata comments (e.g. `<!-- !! processed by numpydoc !! -->`) from
-# sphinx-llm pages
+# sphinx-llm 1.2 skips raw Plotly HTML and the HTML-only Sphinx-Gallery download note.
+# The Markdown still contains comments such as `<!-- !! processed by numpydoc !! -->`.
 _LLMS_HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
 _LLMS_EXCESS_BLANK_LINES_RE = re.compile(r"\n{3,}")
-_LLMS_SITE_URL_RE = re.compile(
-    r"(?P<prefix>\]\(https://skfolio\.org/)" r"(?P<path>[^)\r\n]*\\[^)\r\n]*)(?=\))"
-)
-_LLMS_TRUNCATED_SECONDARY_LINK_RE = re.compile(
-    r"\[(?P<label>[^\]\r\n]+)\]\(" r"https://skfolio\.org(?:/[^)\r\n]*)?\.\.\.(?=\r?$)",
-    flags=re.MULTILINE,
-)
 _LLMS_TXT_ENTRY_URL_RE = re.compile(r"^- \[[^\]]*\]\((?P<url>[^)\s]+)\.html\.md\)")
-
-
-def _sanitize_llm_markdown_text(text: str) -> tuple[str, int, int]:
-    """Prepare sphinx-llm markdown text for LLM-oriented output.
-
-    Order of operations: replace Plotly HTML regions first, then remove all HTML
-    comments, collapse runs of three or more newlines to two and strip leading newlines
-    so files do not start with empty lines after comment removal.
-    """
-    n_plotly = 0
-    text = _PLOTLY_STYLE_SCRIPT_RE.sub("", text)
-    for regex in _PLOTLY_BLOCK_RES:
-        text, n = regex.subn(_PLOTLY_PLACEHOLDER, text)
-        n_plotly += n
-    text, n_comments = _LLMS_HTML_COMMENT_RE.subn("", text)
-    text = _LLMS_EXCESS_BLANK_LINES_RE.sub("\n\n", text).lstrip("\n")
-    return text, n_plotly, n_comments
-
-
-def _normalize_llms_txt_urls(text: str) -> tuple[str, int]:
-    """Use URL separators in links generated for the `llms.txt` sitemap."""
-
-    def replace_url(match: re.Match) -> str:
-        return match.group("prefix") + match.group("path").replace("\\", "/")
-
-    return _LLMS_SITE_URL_RE.subn(replace_url, text)
-
-
-def _repair_truncated_llms_txt_links(text: str) -> tuple[str, int]:
-    """Replace truncated secondary links with their readable labels."""
-    return _LLMS_TRUNCATED_SECONDARY_LINK_RE.subn(
-        lambda match: match.group("label"),
-        text,
-    )
 
 
 def _llms_txt_section_titles(app) -> dict[str, str]:
@@ -2328,14 +2259,18 @@ def _group_llms_txt_sections(app, text: str) -> tuple[str, int]:
 
 
 def postprocess_llm_markdown_artifacts(app, exception):
-    """Post-process sphinx-llm markdown files after the HTML build.
+    """Post-process sphinx-llm Markdown files after the HTML build.
 
-    Runs after sphinx-llm's own `build-finished` hook (priority > 500) so the per-page
-    `*.html.md`, `llms-full.txt` and `llms.txt` files already exist on disk. Strips
-    inline Plotly HTML, removes leftover numpydoc/sphinx-gallery metadata comments,
-    normalises whitespace, repairs truncated description links, ensures sitemap
-    links use URL separators on every platform and groups the `llms.txt` pages into
-    toctree sections.
+    We remove metadata comments and excess blank lines from the per-page `*.html.md`
+    files, `llms-full.txt` and `llms.txt`. We also group the `llms.txt` entries by
+    toctree section and remove stale pages left by incremental HTML builds.
+
+    Parameters
+    ----------
+    app : sphinx.application.Sphinx
+        Sphinx application for the HTML build.
+    exception : Exception or None
+        Build error, or None if the build succeeded.
     """
     if exception is not None:
         return
@@ -2358,39 +2293,22 @@ def postprocess_llm_markdown_artifacts(app, exception):
     llms_index = outdir / "llms.txt"
     if llms_index.exists():
         targets.append(llms_index)
-    total_plotly = 0
     total_comments = 0
-    total_normalized_urls = 0
-    total_repaired_links = 0
     total_files = 0
     llms_txt_sections = 0
     for path in targets:
         original = path.read_text(encoding="utf-8")
-        text, n_plotly, n_comments = _sanitize_llm_markdown_text(original)
-        n_normalized_urls = 0
-        n_repaired_links = 0
+        text, n_comments = _LLMS_HTML_COMMENT_RE.subn("", original)
+        text = _LLMS_EXCESS_BLANK_LINES_RE.sub("\n\n", text).lstrip("\n")
         if path == llms_index:
-            text, n_normalized_urls = _normalize_llms_txt_urls(text)
-            text, n_repaired_links = _repair_truncated_llms_txt_links(text)
             text, llms_txt_sections = _group_llms_txt_sections(app, text)
-        if (
-            n_plotly
-            or n_comments
-            or n_normalized_urls
-            or n_repaired_links
-            or text != original
-        ):
+        if text != original:
             path.write_text(text, encoding="utf-8")
-            total_plotly += n_plotly
             total_comments += n_comments
-            total_normalized_urls += n_normalized_urls
-            total_repaired_links += n_repaired_links
             total_files += 1
     print(
         f"[llms-postprocess] updated {total_files} file(s): "
-        f"{total_plotly} Plotly block(s), {total_comments} HTML comment(s), "
-        f"{total_normalized_urls} URL(s) normalized, "
-        f"{total_repaired_links} truncated link(s) repaired, "
+        f"{total_comments} HTML comment(s), "
         f"{stale_files} stale file(s) removed, "
         f"{llms_txt_sections} llms.txt section(s)"
     )
@@ -2441,8 +2359,7 @@ def setup(app):
     app.connect("build-finished", create_redirects)
     app.connect("build-finished", normalize_viewport_meta, priority=998)
 
-    # We set priority>500 so this runs after sphinx-llm's build-finished hook, which
-    # generates the .html.md / llms-full.txt that we then post-process.
+    # We run this hook after sphinx-llm writes the Markdown pages and both text files.
     app.connect("build-finished", postprocess_llm_markdown_artifacts, priority=999)
 
     return {
