@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import numpy as np
 import sklearn.base as skb
 import sklearn.feature_selection as skf
 import sklearn.utils.validation as skv
@@ -67,12 +66,10 @@ class DropZeroVariance(skf.SelectorMixin, skb.BaseEstimator):
         if self.threshold < 0:
             raise ValueError(f"`threshold` must be non-negative, got {self.threshold}.")
 
-        # Rounding the mean of a constant column can produce a nonzero variance.
+        # Rounding errors can give constant columns a small positive variance.
         self.to_keep_ = X.min(axis=0) != X.max(axis=0)
         if self.threshold != 0:
-            # Accumulate in at least float64 so small variances survive low-precision inputs.
-            variance = X.var(axis=0, dtype=np.result_type(X.dtype, np.float64))
-            self.to_keep_ &= variance > self.threshold
+            self.to_keep_ &= X.var(axis=0, dtype=float) > self.threshold
 
         return self
 
