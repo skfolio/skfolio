@@ -13,6 +13,9 @@ from skfolio.optimization import (
     HierarchicalRiskParity,
     SchurComplementary,
 )
+from skfolio.optimization.hierarchical._utils import (
+    _apply_weight_constraints_to_split_factor,
+)
 from skfolio.prior import EmpiricalPrior, EntropyPooling, TimeSeriesFactorModel
 from skfolio.seriation import HierarchicalSeriation
 from skfolio.typing import FloatArray
@@ -588,13 +591,16 @@ def test_hierarchical_finite_weight_bounds(small_X, optimizer, bound):
         model.fit(small_X)
 
 
+class FixedSeriation(HierarchicalSeriation):
+    """Keep assets in input order so recursive splits are deterministic."""
+
+    def fit(self, X, y=None, **fit_params):
+        self.ordering_ = np.arange(X.shape[0])
+        return self
+
+
 def test_hrp_rejects_clusters_with_zero_total_risk():
     """Offsetting assets give each bisected cluster zero risk, so no split exists."""
-
-    class FixedSeriation(HierarchicalSeriation):
-        def fit(self, X, y=None, **fit_params):
-            self.ordering_ = np.arange(X.shape[0])
-            return self
 
     rng = np.random.default_rng(0)
     a, b = rng.normal(0, 0.01, 60), rng.normal(0, 0.02, 60)
@@ -605,3 +611,43 @@ def test_hrp_rejects_clusters_with_zero_total_risk():
     )
     with pytest.raises(OptimizationError, match="zero total or nonfinite risk"):
         model.fit(returns)
+
+
+def test_hrp_floor_leaves_a_cluster_without_weight(X):
+    model = HierarchicalRiskParity(min_weights={"AAPL": 0.3}).fit(X)
+    np.testing.assert_allclose(model.weights_.sum(), 1.0)
+    assert model.weights_[X.columns.get_loc("AAPL")] >= 0.3 - 1e-8
+    assert np.all(model.weights_ >= 0)
+
+
+def test_hrp_zero_max_weights(X):
+    excluded = ["AAPL", "AMD", "MSFT", "HD"]
+    model = HierarchicalRiskParity(max_weights=dict.fromkeys(excluded, 0)).fit(X)
+    np.testing.assert_allclose(model.weights_.sum(), 1.0)
+    np.testing.assert_array_equal(model.weights_[X.columns.get_indexer(excluded)], 0)
+    assert np.all(model.weights_ >= 0)
+
+
+@pytest.mark.parametrize("optimizer", [HierarchicalRiskParity, SchurComplementary])
+def test_zero_weight_cluster(optimizer):
+    returns = np.vstack([np.eye(4), -np.eye(4)]) * 0.01
+    model = optimizer(
+        seriation_estimator=FixedSeriation(),
+        max_weights=np.array([0.0, 0.0, 1.0, 1.0]),
+    )
+    with np.errstate(divide="raise", invalid="raise"):
+        model.fit(returns)
+    np.testing.assert_allclose(model.weights_, [0.0, 0.0, 0.5, 0.5])
+
+
+def test_split_factor_clips_negative_roundoff_to_zero():
+    # 1 - (1 - 0.1) rounds just below the right cluster's minimum weight.
+    alpha = _apply_weight_constraints_to_split_factor(
+        alpha=0.5,
+        max_weights=np.ones(3),
+        min_weights=np.array([0.0, 0.0, 0.1]),
+        weights=np.full(3, 1 - (1 - 0.1)),
+        left_cluster=np.array([0, 1]),
+        right_cluster=np.array([2]),
+    )
+    assert alpha == 0.0
