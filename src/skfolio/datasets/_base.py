@@ -150,7 +150,8 @@ def download_dataset(
         f"datasets/{data_filename}.csv.gz"
     )
 
-    data_home = get_data_home(data_home=data_home)
+    # The CSV reader treats relative paths as bundled package resources.
+    data_home = Path(get_data_home(data_home=data_home)).absolute()
     filepath = os.path.join(data_home, f"{data_filename}.csv.gz")
 
     if os.path.exists(filepath):
