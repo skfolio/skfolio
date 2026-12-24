@@ -252,7 +252,8 @@ class FixedWeightedAlpha(BaseAlphaDescriptorComposition, BaseAlpha):
         )
         total_abs_weight = float(abs_weights.sum())
         coverage = safe_divide(available_abs_weight, total_abs_weight, fill_value=0.0)
-        composite[coverage < self.min_coverage] = np.nan
+        # The tolerance absorbs rounding errors in the sum of the available weights
+        composite[coverage < self.min_coverage - 1e-12] = np.nan
         return composite
 
     def _compute_alpha(
