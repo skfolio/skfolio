@@ -17,6 +17,7 @@ from skfolio import (
     FailedPortfolio,
     MultiPeriodPortfolio,
     PerfMeasure,
+    Population,
     Portfolio,
     RatioMeasure,
     RiskMeasure,
@@ -2216,3 +2217,35 @@ def test_empty_multi_period_dependency_exposure(history):
         MultiPeriodPortfolio().dependency_exposure(
             GraphSeries([graph]) if history else graph
         )
+
+
+@pytest.mark.parametrize("percentile_cutoff", [None, 1.0])
+def test_returns_distribution_ignores_failed_periods(percentile_cutoff):
+    X = np.random.default_rng(0).normal(scale=0.01, size=(60, 3))
+    weights = [0.3, 0.3, 0.4]
+    success = Portfolio(X=X[:30], weights=weights, name="success")
+    mpp = MultiPeriodPortfolio([success, FailedPortfolio(X=X[30:])])
+    sample_weight = np.arange(1, 61) / np.arange(1, 61).sum()
+    mpp.sample_weight = sample_weight
+    success.sample_weight = sample_weight[:30] / sample_weight[:30].sum()
+
+    expected = success.plot_returns_distribution(percentile_cutoff).data[0]
+    for figure in [
+        mpp.plot_returns_distribution(percentile_cutoff),
+        Population([mpp]).plot_returns_distribution(percentile_cutoff),
+    ]:
+        np.testing.assert_allclose(figure.data[0].x, expected.x)
+        np.testing.assert_allclose(figure.data[0].y, expected.y)
+
+
+def test_returns_distribution_without_observed_returns():
+    """Failed portfolios are plotted without raising."""
+    X = np.random.default_rng(0).normal(scale=0.01, size=(60, 3))
+    failed = FailedPortfolio(X=X[:30])
+    mpp = MultiPeriodPortfolio([failed, FailedPortfolio(X=X[30:])])
+    success = Portfolio(X=X, weights=[0.3, 0.3, 0.4])
+
+    assert len(failed.plot_returns_distribution().data[0].x) == 0
+    assert len(mpp.plot_returns_distribution().data[0].x) == 0
+    traces = Population([mpp, success]).plot_returns_distribution().data
+    assert [len(trace.x) for trace in traces] == [0, 500]
