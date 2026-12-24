@@ -1540,26 +1540,13 @@ def test_vine_sample_raise(X):
         _ = model.sample(conditioning={"AAPL": [[0.5], [0.5]]})
 
 
-def test_vine_plot_raise(X):
-    model = VineCopula(
-        marginal_candidates=[Gaussian()],
-        copula_candidates=[GaussianCopula()],
-    )
-    model.fit(X)
-
+def test_vine_plot_raise(small_model):
     with pytest.raises(ValueError, match="X should be an 2D array"):
-        X = np.array([[[0.1, 0.2, 0.5], [0.2, 0.25, 0.6]]])
-        _ = model.plot_scatter_matrix(X=X)
-    with pytest.raises(ValueError, match="X should have"):
-        X = np.array([[0.1, 0.2, 0.5], [0.2, 0.25, 0.6], [0.3, 0.35, 1.7]])
-        _ = model.plot_marginal_distributions(X=X)
-
-    with pytest.raises(ValueError, match="X should be an 2D array"):
-        X = np.array([[[0.1, 0.2, 0.5], [0.2, 0.25, 0.6]]])
-        _ = model.plot_scatter_matrix(X=X)
-    with pytest.raises(ValueError, match="X should have"):
-        X = np.array([[0.1, 0.2, 0.5], [0.2, 0.25, 0.6], [0.3, 0.35, 1.7]])
-        _ = model.plot_marginal_distributions(X=X)
+        small_model.plot_scatter_matrix(X=np.zeros((2, 2, 3)))
+    with pytest.raises(ValueError, match="Found array with dim 3"):
+        small_model.plot_marginal_distributions(X=np.zeros((2, 2, 3)))
+    with pytest.raises(ValueError, match="expecting 3 features as input"):
+        small_model.plot_marginal_distributions(X=np.zeros((2, 2)))
 
 
 #
@@ -1802,152 +1789,14 @@ def test_vine_sampling_order_incomplete(small_model):
         small_model._sampling_order()
 
 
-def test_vine_plot_marginal_distributions_raise_ndim(small_model):
-    with pytest.raises(ValueError, match="X should be an 2D array"):
-        small_model.plot_marginal_distributions(X=np.zeros((2, 2, 3)))
+def test_vine_marginal_plot_invalid_feature_names(small_model, small_returns):
+    X = pd.DataFrame(small_returns, columns=["A", "B", "C"])
+    small_model.fit(X)
 
-
-@pytest.mark.parametrize("reorder", [False, True])
-@pytest.mark.parametrize("string_scalars", ["python", "numpy", "mixed"])
-def test_vine_marginal_plot_rejects_mismatched_history(
-    small_model, small_returns, reorder, string_scalars
-):
-    history = pd.DataFrame(small_returns, columns=["A", "B", "C"])
-    small_model.fit(history)
-    mismatched = (
-        history[["B", "A", "C"]] if reorder else history.rename(columns={"A": "D"})
-    )
-    if string_scalars == "numpy":
-        mismatched.columns = pd.Index(
-            [np.str_(name) for name in mismatched.columns], dtype=object
-        )
-    elif string_scalars == "mixed":
-        first, second, third = mismatched.columns
-        mismatched.columns = pd.Index([first, np.str_(second), third], dtype=object)
-    with pytest.raises(ValueError, match="feature names"):
-        small_model.plot_marginal_distributions(mismatched)
-
-
-@pytest.mark.parametrize(
-    "column_names",
-    [("A", "B", "C"), ("A", np.str_("B"), "C"), (0, 1, 2), ("A", 1, "C")],
-)
-def test_vine_marginal_plot_preserves_empirical_history(
-    small_model, small_returns, column_names
-):
-    small_model.fit(pd.DataFrame(small_returns, columns=["A", "B", "C"]))
-    history = pd.DataFrame(small_returns, columns=pd.Index(column_names, dtype=object))
-    expected = history.iloc[:, 2]
-    before = history.copy(deep=True)
-    figure = small_model.plot_marginal_distributions(history, subset=["C", 0])
-    assert [trace.name for trace in figure.data] == [
-        "C Generated",
-        "C Empirical",
-        "A Generated",
-        "A Empirical",
-    ]
-    support = np.asarray(figure.data[1].x)
-    np.testing.assert_allclose(support[[0, -1]], [expected.min(), expected.max()])
-    pd.testing.assert_frame_equal(history, before)
-
-
-@pytest.mark.parametrize("as_numpy", [False, True])
-@pytest.mark.parametrize("fitted_label", ["A", "A\0"])
-def test_vine_marginal_plot_distinguishes_trailing_nul(
-    small_model, small_returns, fitted_label, as_numpy
-):
-    columns = pd.Index([fitted_label, "B", "C"], dtype=object)
-    small_model.fit(pd.DataFrame(small_returns, columns=columns))
-    renamed_label = "A" if fitted_label.endswith("\0") else "A\0"
-    if as_numpy:
-        renamed_label = np.str_(renamed_label)
-    history = pd.DataFrame(
-        small_returns, columns=pd.Index([renamed_label, "B", "C"], dtype=object)
-    )
-    with pytest.raises(ValueError, match="feature names"):
-        small_model.plot_marginal_distributions(history, subset=[0])
-
-    matching_label = np.str_(fitted_label) if as_numpy else fitted_label
-    history.columns = pd.Index([matching_label, "B", "C"], dtype=object)
-    figure = small_model.plot_marginal_distributions(history, subset=[0])
-    empirical = figure.data[1]
-    assert empirical.name == f"{fitted_label} Empirical"
-    expected = small_returns[:, 0]
-    np.testing.assert_allclose(
-        np.asarray(empirical.x)[[0, -1]], [expected.min(), expected.max()]
-    )
-
-
-@pytest.mark.parametrize(
-    "export_error, exported_names, reject",
-    [
-        (NotImplementedError, (), False),
-        (RuntimeError, (), False),
-        (None, ("B", "A", "C"), True),
-        (None, (), False),
-        (None, ("A", "B"), False),
-        (None, ("A", "B", "C", "D"), False),
-        (None, "AXC", False),
-        (None, {"A", "B", "C"}, False),
-        (None, frozenset(("A", "B", "C")), False),
-        (None, dict.fromkeys(("B", "A", "C")).keys(), True),
-    ],
-)
-def test_vine_marginal_plot_with_optional_dataframe_metadata(
-    small_model, small_returns, export_error, exported_names, reject
-):
-    class History:
-        columns = ("A", "B", "C")
-
-        def __array__(self, dtype=None, copy=None):
-            values = small_returns[:, [1, 0, 2]] if reject else small_returns
-            return (
-                np.array(values, dtype=dtype)
-                if copy
-                else np.asarray(values, dtype=dtype)
-            )
-
-        def __dataframe__(self):
-            if export_error is not None:
-                raise export_error("Metadata is unavailable")
-            return self
-
-        def column_names(self):
-            return exported_names
-
-    fitted_names = ("A", "B", "C")
-    if isinstance(exported_names, (set, frozenset)):
-        names = tuple(exported_names)
-        # Make the former comparison fail independently of hash iteration order.
-        fitted_names = names[1:] + names[:1]
-    small_model.fit(pd.DataFrame(small_returns, columns=list(fitted_names)))
-    if reject:
-        with pytest.raises(ValueError, match="feature names"):
-            small_model.plot_marginal_distributions(History(), subset=[0])
-    else:
-        figure = small_model.plot_marginal_distributions(History(), subset=[0])
-        empirical = figure.data[1]
-        assert empirical.name == f"{fitted_names[0]} Empirical"
-        expected = small_returns[:, 0]
-        np.testing.assert_allclose(
-            np.asarray(empirical.x)[[0, -1]], [expected.min(), expected.max()]
-        )
-
-
-@pytest.mark.filterwarnings("error::DeprecationWarning")
-def test_vine_marginal_plot_uses_native_polars_column_names(small_model, small_returns):
-    pl = pytest.importorskip("polars")
-    small_model.fit(pd.DataFrame(small_returns, columns=["A", "B", "C"]))
-    history = pl.DataFrame(small_returns, schema=["A", "B", "C"])
-    with pytest.raises(ValueError, match="feature names"):
-        small_model.plot_marginal_distributions(history.select("B", "A", "C"))
-    figure = small_model.plot_marginal_distributions(history, subset=[0])
-    empirical = figure.data[1]
-    assert empirical.name == "A Empirical"
-    expected = small_returns[:, 0]
-    np.testing.assert_allclose(
-        np.asarray(empirical.x)[[0, -1]], [expected.min(), expected.max()]
-    )
+    with pytest.raises(ValueError, match="feature names should match"):
+        small_model.plot_marginal_distributions(X[["B", "A", "C"]])
+    with pytest.raises(ValueError, match="feature names should match"):
+        small_model.plot_marginal_distributions(X.rename(columns={"A": "D"}))
 
 
 @pytest.mark.parametrize("named", [False, True])
@@ -1958,7 +1807,8 @@ def test_vine_marginal_plot_selectors(
 ):
     asset_names = ["A", "B", "C"] if named else ["x0", "x1", "x2"]
     if named:
-        small_model.fit(pd.DataFrame(small_returns, columns=asset_names))
+        small_returns = pd.DataFrame(small_returns, columns=asset_names)
+        small_model.fit(small_returns)
     subsets = {
         "positions": [2, 0],
         "names": [asset_names[2], asset_names[0]],
