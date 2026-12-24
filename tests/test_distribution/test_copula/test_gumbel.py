@@ -353,3 +353,43 @@ def test_fitted_repr(fitted_model):
     )
     rotation_str = str(fitted_model.rotation_)
     assert rotation_str in rep, f"fitted_repr does not include rotation: {rotation_str}"
+
+
+@pytest.mark.parametrize(
+    "theta,x,derivative,score",
+    [
+        (40.0, [1 - 1e-9, 1 - 1e-9], 0.5087398460424506, 23.017861830260706),
+        (80.0, [1 - 1e-5, 1 - 1.01e-5], 0.6923394613224246, 14.346336076476208),
+        (80.0, [1 - 1e-5, 1 - 1e-5], 0.5043509480064404, 14.504748336772229),
+        (80.0, [0.999, 1 - 1e-5], 0.0, -352.57084057246647),
+        (80.0, [1 - 1e-5, 0.999], 1.0, -352.57084057246647),
+    ],
+)
+def test_gumbel_strong_dependence_upper_tail(fitted_model, theta, x, derivative, score):
+    """The powers (-log u)^theta underflow here.
+
+    Expected values use 120-digit arithmetic.
+    """
+    fitted_model.theta_ = theta
+    np.testing.assert_allclose(
+        fitted_model.partial_derivative([x]), [derivative], rtol=1e-12, atol=1e-15
+    )
+    np.testing.assert_allclose(fitted_model.score_samples([x]), [score], rtol=1e-12)
+
+
+@pytest.mark.parametrize(
+    "x,expected",
+    [
+        ([0.3, 1 - 1.01e-5], 1.0210308574165057e-05),
+        ([0.7, 1 - 1e-5], 9.896498985530375e-06),
+        ([0.5, 0.999], 0.0010002180898068258),
+    ],
+)
+def test_gumbel_strong_dependence_inverse(fitted_model, x, expected):
+    """The powers (-log v)^theta underflow here.
+
+    Expected values of 1 - u use 120-digit arithmetic.
+    """
+    fitted_model.theta_ = 80.0
+    u = fitted_model.inverse_partial_derivative([x])
+    np.testing.assert_allclose(1 - u, [expected], rtol=1e-6)
