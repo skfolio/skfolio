@@ -39,6 +39,11 @@ def optimal_block_size(x: FloatArray) -> float:
     """
     n = x.shape[0]
     eps = x - x.mean(0)
+    if not np.any(eps):
+        # A constant series has no dependence to preserve, and the
+        # Politis & White ratio below is 0 / 0. The smallest block size
+        # reproduces it exactly.
+        return 1.0
     b_max = np.ceil(min(3 * np.sqrt(n), n / 3))
     kn = max(5, int(np.log10(n)))
     m_max = int(np.ceil(np.sqrt(n))) + kn
@@ -65,8 +70,14 @@ def optimal_block_size(x: FloatArray) -> float:
         lr_acv += 2 * lam * acv[k]
     d = 2 * lr_acv**2
     b = ((2 * g**2) / d) ** (1 / 3) * n ** (1 / 3)
-    b = min(b, b_max)
-    return b
+    if np.isnan(b):
+        # Both the long-run variance and its derivative estimate are zero,
+        # so there is no dependence signal to size a block from.
+        return 1.0
+    # An expected block length below one observation is not meaningful;
+    # it would also make the continuation probability 1 / b exceed one.
+    b = min(max(b, 1.0), b_max)
+    return float(b)
 
 
 def stationary_bootstrap(
@@ -88,8 +99,10 @@ def stationary_bootstrap(
 
     block_size: float, optional
         The block size.
-        If this is set to None, we estimate the optimal block size using Politis &
-        White algorithm for all individual asset and the median.
+        If this is set to None, we estimate the optimal block size using the
+        Politis & White algorithm for each non-constant asset and take the
+        median. Constant assets are excluded, as they carry no dependence
+        information; if every asset is constant, a block size of one is used.
 
     seed: int, optional
         Random seed used to initialize the pseudo-random number generator
@@ -148,9 +161,16 @@ def _stationary_bootstrap_indices(
     rng = np.random.RandomState(seed=seed)
     n_observations, n_assets = returns.shape
     if block_size is None:
-        block_size = np.median(
-            [optimal_block_size(returns[:, i]) for i in range(n_assets)]
-        )
+        # Constant assets (for example cash with a zero rate) carry no
+        # dependence information. Exclude them from the median instead of
+        # letting an arbitrary block size of one shrink the estimate for
+        # the remaining assets towards independent resampling.
+        block_sizes = [
+            optimal_block_size(returns[:, i])
+            for i in range(n_assets)
+            if not np.all(returns[:, i] == returns[0, i])
+        ]
+        block_size = float(np.median(block_sizes)) if block_sizes else 1.0
 
     indices = rng.randint(n_observations, size=(n_bootstrap_samples, n_observations))
     continue_block = rng.rand(n_bootstrap_samples, n_observations) >= 1.0 / block_size
