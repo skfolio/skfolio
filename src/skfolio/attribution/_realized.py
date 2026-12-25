@@ -225,6 +225,17 @@ def realized_factor_attribution(
     `factor_returns`, `portfolio_returns`, and `weights` must not contain NaN; a
     `ValueError` is raised otherwise.
 
+    **Collinear factors:**
+
+    When factors are collinear at an observation, their individual returns are not
+    identified. The standard errors of these factors and of their families then follow a
+    convention, the minimum-norm solution, and should not be interpreted. This is the
+    case for a global factor with all industry factors when `family_constraint_basis` is
+    not provided. It can also be the case when all assets of an industry are excluded
+    from the uncertainty estimate. With a global factor, this affects the global factor
+    and all industry factors. The systematic standard error can only be affected when
+    the portfolio holds assets that are excluded from the estimate.
+
     Examples
     --------
     >>> import numpy as np
@@ -1258,7 +1269,8 @@ def _compute_attribution_uncertainty(
 
     where :math:`W_t = \operatorname{diag}(q_{i,t})` and
     :math:`\Omega_{\varepsilon,t} =
-    \operatorname{diag}(\sigma^2_{\varepsilon,i,t})`.
+    \operatorname{diag}(\sigma^2_{\varepsilon,i,t})`. If the Gram matrix
+    :math:`B_t^\top W_t B_t` is singular, the pseudo-inverse replaces its inverse.
 
     When `family_constraint_basis` is provided, the sandwich covariance is computed in
     the reduced full-rank basis and mapped back to the full factor basis for per-factor
@@ -1414,15 +1426,17 @@ def _compute_attribution_uncertainty(
             optimize=True,
         )
 
+    # The Gram matrix is singular when factors are collinear or when no asset exposed to
+    # a factor is available at an observation. Because of rounding errors,
+    # `np.linalg.solve` usually does not detect this and returns arbitrary values. The
+    # added term selects the minimum-norm solution, as `np.linalg.pinv` does.
+    gram += _null_space_term(gram)
+
     # Covariance via solve (avoids explicit inverse):
-    try:
-        left_solved_term = np.linalg.solve(gram, sandwich_middle_term)
-        factor_covariance_regression = np.linalg.solve(
-            gram, left_solved_term.transpose(0, 2, 1)
-        ).transpose(0, 2, 1)
-    except np.linalg.LinAlgError:
-        gram_inv = np.linalg.pinv(gram)
-        factor_covariance_regression = gram_inv @ sandwich_middle_term @ gram_inv
+    left_solved_term = np.linalg.solve(gram, sandwich_middle_term)
+    factor_covariance_regression = np.linalg.solve(
+        gram, left_solved_term.transpose(0, 2, 1)
+    ).transpose(0, 2, 1)
 
     scale = annualization_factor / n_observations
 
@@ -1494,6 +1508,54 @@ def _compute_attribution_uncertainty(
         per_family_uncertainty = None
 
     return systematic_uncertainty, per_factor_uncertainty, per_family_uncertainty
+
+
+def _null_space_term(gram: FloatArray) -> FloatArray:
+    r"""Return a term that makes singular Gram matrices invertible.
+
+    The term is :math:`N N^\top`, where the columns of :math:`N` span the null space of
+    the Gram matrix :math:`G`. For any :math:`b` in the range of :math:`G`, the solution
+    of :math:`(G + N N^\top) x = b` is then the minimum-norm solution of
+    :math:`G x = b`.
+
+    Parameters
+    ----------
+    gram : ndarray of shape (n_observations, n_factors, n_factors)
+        Gram matrices of the weighted exposures.
+
+    Returns
+    -------
+    term : ndarray of shape (n_observations, n_factors, n_factors)
+        Zero for matrices with full numerical rank.
+    """
+    # Scale each factor by the norm of its weighted exposures, so that the numerical rank
+    # does not depend on the exposure units. The norm is zero when no available asset is
+    # exposed to the factor.
+    factor_norm = np.sqrt(np.einsum("tkk->tk", gram))[:, :, np.newaxis]
+    factor_norm = np.where(factor_norm > 0, factor_norm, 1.0)
+    eigenvalues, eigenvectors = np.linalg.eigh(
+        gram / (factor_norm * factor_norm.transpose(0, 2, 1))
+    )
+
+    # Rounding errors leave zero eigenvalues at a few multiples of the machine epsilon,
+    # relative to the largest eigenvalue, which comes last. `<=` covers a zero matrix.
+    eps = np.finfo(float).eps
+    is_zero = np.abs(eigenvalues) <= 100 * eps * eigenvalues[:, -1:]
+    if not is_zero.any():
+        return np.zeros_like(gram)
+
+    # If `v` is a null vector of the scaled matrix, `v / factor_norm` is one of the Gram
+    # matrix. The minimum norm refers to these original units, as in `np.linalg.pinv`.
+    # Remove the rounding errors of zero entries first, because a small `factor_norm`
+    # would amplify them.
+    eigenvectors[np.abs(eigenvectors) <= np.sqrt(eps)] = 0.0
+    null_space, _ = np.linalg.qr(eigenvectors / factor_norm)
+
+    # The null vectors come first, so the first columns span the null space. Scale them
+    # to the magnitude of the Gram matrix in their direction.
+    null_space *= is_zero[:, np.newaxis, :]
+    null_space *= np.linalg.norm(null_space * factor_norm, axis=1, keepdims=True)
+    return null_space @ null_space.transpose(0, 2, 1)
 
 
 def _stack_dataclass(items: list) -> Any:  # noqa: ANN401  # same type as items

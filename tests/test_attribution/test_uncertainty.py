@@ -971,6 +971,75 @@ class TestAttributionUncertaintyNumerical:
         assert np.all(np.isfinite(result.families.mu_contrib_uncertainty))
         assert np.all(result.families.mu_contrib_uncertainty >= 0)
 
+    @staticmethod
+    def _assert_matches_reference(model, rtol):
+        """Compare with standard errors that are computed without a Gram matrix."""
+        portfolio_exposure = model["weights"] @ model["exposures"]
+        # One row for the contribution of each factor and a last row for their sum
+        contributions = np.vstack([np.diag(portfolio_exposure), portfolio_exposure])
+        variances = np.zeros(len(contributions))
+        for regression_weights, idio_variances in zip(
+            model["regression_weights"], model["idio_variances"], strict=True
+        ):
+            # Estimated factor returns are weighted sums of the asset returns
+            sqrt_weights = np.sqrt(regression_weights)
+            pseudo_inverse = np.linalg.pinv(
+                sqrt_weights[:, np.newaxis] * model["exposures"], rcond=1e-12
+            )
+            return_weights = (contributions @ pseudo_inverse) * sqrt_weights
+            variances += return_weights**2 @ idio_variances
+        expected = np.sqrt(variances) / len(model["idio_variances"])
+
+        result = realized_factor_attribution(**model, annualization_factor=1)
+        np.testing.assert_allclose(
+            result.factors.mu_contrib_uncertainty, expected[:-1], rtol=rtol
+        )
+        np.testing.assert_allclose(
+            result.systematic.mu_uncertainty, expected[-1], rtol=rtol
+        )
+
+    @pytest.mark.parametrize("n_industries", [4, 5], ids=["exact", "empty industry"])
+    def test_collinear_factors(self, n_industries):
+        """The market factor is the sum of the industry factors."""
+        model = _create_uncertainty_model(
+            n_obs=10, n_assets=50, n_factors=n_industries + 4
+        )
+        model["exposures"][:, 0] = 1.0
+        # The assets belong to the first four industries, so a fifth one is empty
+        industries = np.eye(n_industries)[np.arange(50) % 4]
+        model["exposures"][:, 1 : n_industries + 1] = industries
+        # Large weights reveal an added term that is not scaled to the Gram matrix
+        model["regression_weights"] *= 1e9
+        self._assert_matches_reference(model, rtol=1e-7)
+
+    def test_almost_collinear_factors(self):
+        """Factors that differ by a small amount are not treated as collinear."""
+        model = _create_uncertainty_model(n_obs=10, n_assets=50, n_factors=4)
+        exposures = model["exposures"]
+        # The smallest eigenvalue is about ten times the cutoff for zero
+        exposures[:, 3] = exposures[:, 2] + 1e-6 * exposures[:, 3]
+        # So close to a singular matrix, only a few digits are correct
+        self._assert_matches_reference(model, rtol=1e-2)
+
+    def test_extreme_exposure_of_excluded_asset(self, time_varying_uncertainty_model):
+        """An asset without regression and portfolio weight has no effect."""
+        model = time_varying_uncertainty_model
+        model["weights"][:, 0] = 0.0
+        model["regression_weights"][:, 0] = 0.0
+        expected = realized_factor_attribution(**model)
+
+        # The asset is outside the regression and must not change the numerical rank
+        model["exposures"][:, 0, 0] = 1e9
+        result = realized_factor_attribution(**model)
+
+        np.testing.assert_allclose(
+            result.systematic.mu_uncertainty, expected.systematic.mu_uncertainty
+        )
+        np.testing.assert_allclose(
+            result.factors.mu_contrib_uncertainty,
+            expected.factors.mu_contrib_uncertainty,
+        )
+
 
 class TestAttributionUncertaintyBasketNeutral:
     """Tests for uncertainty with basket-neutral basis (industry factors)."""
@@ -1043,6 +1112,92 @@ class TestAttributionUncertaintyBasketNeutral:
             regression_weights=regression_weights,
             idio_variances=idio_variances,
             bnb=bnb,
+        )
+
+    @pytest.fixture
+    def market_industry_model(self):
+        """Market, style and constrained industry factors with uneven market caps."""
+        from skfolio.prior._model._family_constraint_basis import (
+            compute_family_constraint_basis,
+        )
+
+        rng = np.random.RandomState(0)
+        model = self._create_industry_model(n_obs=3)
+        del model["bnb"]
+        model["exposures"][:, :, 0] = 1.0
+        model["factor_names"][0] = model["factor_families"][0] = "Market"
+        market_caps = rng.lognormal(size=model["idio_returns"].shape)
+        model["regression_weights"] = np.sqrt(market_caps)
+        model["family_constraint_basis"], _ = compute_family_constraint_basis(
+            constrained_families=[("Industry", None)],
+            factor_exposures=model["exposures"],
+            benchmark_weights=market_caps / market_caps.sum(axis=1, keepdims=True),
+            factor_names=model["factor_names"],
+            factor_families=model["factor_families"],
+        )
+        model["compute_uncertainty"] = True
+        return model
+
+    @pytest.mark.parametrize(
+        ("factor", "unit"), [(0, 1e12), (1, 1e-12)], ids=["market", "style"]
+    )
+    def test_collinear_factors_in_other_units(
+        self, market_industry_model, factor, unit
+    ):
+        """Exposure units do not change the standard errors that are identified."""
+        model = market_industry_model
+        del model["family_constraint_basis"]
+        expected = realized_factor_attribution(**model)
+
+        model["exposures"][:, :, factor] *= unit
+        model["factor_returns"][:, factor] /= unit
+        result = realized_factor_attribution(**model)
+
+        np.testing.assert_allclose(
+            result.systematic.mu_uncertainty, expected.systematic.mu_uncertainty
+        )
+        # Only the style is not collinear with other factors
+        np.testing.assert_allclose(
+            result.factors.mu_contrib_uncertainty[1],
+            expected.factors.mu_contrib_uncertainty[1],
+        )
+
+    def test_excluded_industry_without_idio_variances(self, market_industry_model):
+        """An industry in warmup does not affect a portfolio that excludes it."""
+        model = market_industry_model
+        in_warmup = model["exposures"][0, :, -1] == 1.0
+        weights = np.where(in_warmup, 0.0, 1.0)
+        model["weights"] = weights / weights.sum()
+        model["idio_variances"][:, in_warmup] = np.nan
+        result = realized_factor_attribution(**model)
+
+        # Same attribution without the industry and the market factor, which is now the
+        # sum of the remaining industries
+        del model["family_constraint_basis"]
+        for name in ("factor_names", "factor_families", "factor_returns", "exposures"):
+            model[name] = model[name][..., 1:-1]
+        expected = realized_factor_attribution(**model)
+
+        np.testing.assert_allclose(
+            result.systematic.mu_uncertainty, expected.systematic.mu_uncertainty
+        )
+
+    def test_held_industry_without_idio_variances(self, market_industry_model):
+        """A small position in an industry in variance warmup has a small effect."""
+        model = market_industry_model
+        in_warmup = model["exposures"][0, :, -1] == 1.0
+        model["weights"] = np.where(
+            in_warmup, 0.05 / in_warmup.sum(), 0.95 / (~in_warmup).sum()
+        )
+        expected = realized_factor_attribution(**model)
+        model["idio_variances"][:, in_warmup] = np.nan
+        result = realized_factor_attribution(**model)
+
+        # The minimum-norm solution in scaled units would differ by more than 5%
+        np.testing.assert_allclose(
+            result.systematic.mu_uncertainty,
+            expected.systematic.mu_uncertainty,
+            rtol=0.05,
         )
 
     def test_without_basis_differs_from_with_basis(self):
@@ -1412,6 +1567,16 @@ class TestUncertaintyEdgeBranches:
         assert np.isnan(result.factors.mu_contrib_uncertainty[2])
         assert np.all(np.isfinite(result.factors.mu_contrib_uncertainty[:2]))
         assert np.isfinite(result.systematic.mu_uncertainty)
+
+    def test_currency_factors_only(self, static_uncertainty_model):
+        """Currency factors are observed, so the regression has no factors."""
+        result = realized_factor_attribution(
+            **static_uncertainty_model,
+            factor_families=np.array(["currency"] * 3),
+            annualization_factor=1,
+        )
+        assert result.systematic.mu_uncertainty == 0.0
+        assert np.all(np.isnan(result.factors.mu_contrib_uncertainty))
 
     def test_compute_attribution_uncertainty_shape_mismatch(self):
         from skfolio.attribution._realized import _compute_attribution_uncertainty
