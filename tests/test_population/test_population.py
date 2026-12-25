@@ -142,6 +142,24 @@ def test_non_dominated_sorting(population):
         assert dominates
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_non_dominated_sorting_with_undefined_sharpe(reverse):
+    X = np.array([[0.0, -0.01], [0.0, -0.02], [0.0, -0.03]])
+    fitness_measures = [PerfMeasure.MEAN, RatioMeasure.SHARPE_RATIO]
+    cash = Portfolio(X, weights=[1.0, 0.0], fitness_measures=fitness_measures)
+    risky = Portfolio(X, weights=[0.0, 1.0], fitness_measures=fitness_measures)
+    population = Population([risky, cash] if reverse else [cash, risky])
+
+    with np.errstate(invalid="ignore"):
+        assert np.isnan(cash.sharpe_ratio)
+        assert not cash.dominates(risky)
+        assert not risky.dominates(cash)
+        assert population.non_dominated_sort() == [[0, 1]]
+
+    # Restricting the comparison to the defined mean still permits dominance.
+    assert cash.dominates(risky, idx=slice(0, 1))
+
+
 def test_population_collection_contracts(small_population):
     empty = Population([])
     first = small_population[:1]

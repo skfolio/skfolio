@@ -34,6 +34,11 @@ def dominate(fitness_1: FloatArray, fitness_2: FloatArray) -> bool:
     -------
     is_dominated : bool
         True if `fitness_1` dominates `fitness_2`, False otherwise.
+
+    Notes
+    -----
+    If either fitness array contains NaN, the arrays are incomparable and neither
+    dominates the other. Infinite objectives retain their usual ordering.
     """
     if fitness_1.ndim != 1 or fitness_2.ndim != 1:
         raise ValueError("fitness_1 and fitness_2 must be 1D array")
@@ -41,7 +46,8 @@ def dominate(fitness_1: FloatArray, fitness_2: FloatArray) -> bool:
     for self_value, other_value in zip(fitness_1, fitness_2, strict=True):
         if self_value > other_value:
             not_equal = True
-        elif self_value < other_value:
+        # NaN is unordered, so it cannot satisfy the required >= comparison.
+        elif not self_value >= other_value:
             return False
     return not_equal
 
@@ -67,6 +73,11 @@ def non_dominated_sort(
     -------
     fronts: list[list[int]]
       A list of Pareto fronts (lists), the first list includes non-dominated fitnesses.
+
+    Notes
+    -----
+    Fitness arrays containing NaN are incomparable with all other arrays and remain
+    in the first front. They do not affect the ranking of fully defined fitnesses.
     """
     n = len(fitnesses)
     fronts = []
