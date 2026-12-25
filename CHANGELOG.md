@@ -2,6 +2,19 @@
 
 <!-- version list -->
 
+## v1.18.4 (2026-12-25)
+
+### Bug Fixes
+
+- **measures**: Preserve correlations with concentrated sample weights
+  ([#606](https://github.com/skfolio/skfolio/pull/606),
+  [`8863162`](https://github.com/skfolio/skfolio/commit/88631624bce0f101427a0c3c75108639683b4412))
+
+- **optimization**: Apply min_return to the expected return in MaximumDiversification
+  ([#611](https://github.com/skfolio/skfolio/pull/611),
+  [`2c6cdff`](https://github.com/skfolio/skfolio/commit/2c6cdffcddfb0161bdab620312b5181d89ed8b3e))
+
+
 ## v1.18.3 (2026-12-25)
 
 ### Bug Fixes
