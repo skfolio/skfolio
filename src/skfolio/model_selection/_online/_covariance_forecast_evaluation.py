@@ -12,11 +12,10 @@ import sklearn.base as skb
 import sklearn.utils as sku
 from sklearn.pipeline import Pipeline
 
-from skfolio.metrics._covariance import _get_covariance
+from skfolio.metrics._covariance import _get_covariance, _prepare_portfolio_weights
 from skfolio.model_selection._covariance_forecast_evaluation import (
     CovarianceForecastEvaluation,
     _compute_step_diagnostics,
-    _normalize_portfolio_weights,
 )
 from skfolio.model_selection._online._validation import (
     _online_walk_forward,
@@ -110,8 +109,9 @@ def online_covariance_forecast_evaluation(
         If a 2D array of shape `(n_portfolios, n_assets)` is provided, each row defines
         a test portfolio and diagnostics are computed independently for each.
 
-        Each portfolio is rescaled to an absolute net exposure of one, or to a gross
-        exposure of one if it is dollar-neutral.
+        At each step, we divide the weights of the active assets by the sum of their
+        absolute values so that each portfolio has unit gross exposure. If a portfolio
+        has no active holdings, its standardized return and QLIKE are NaN for that step.
 
         For equal-weight calibration, pass `portfolio_weights=np.ones(n_assets) / n_assets`.
 
@@ -133,7 +133,8 @@ def online_covariance_forecast_evaluation(
         If the estimator does not support `partial_fit`.
 
     ValueError
-        If the data is too short for at least one evaluation step.
+        If the data is too short for at least one evaluation step or `portfolio_weights`
+        contains non-finite values.
 
     See Also
     --------
@@ -190,7 +191,7 @@ def online_covariance_forecast_evaluation(
         callee="partial_fit",
     )
 
-    portfolio_weights = _normalize_portfolio_weights(portfolio_weights)
+    portfolio_weights = _prepare_portfolio_weights(portfolio_weights)
     n_portfolios = portfolio_weights.shape[0] if portfolio_weights is not None else 1
 
     evaluation_observations: list = []

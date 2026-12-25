@@ -9,6 +9,7 @@ import pytest
 from sklearn import config_context
 from sklearn.exceptions import UnsetMetadataPassedError
 
+from skfolio.metrics import portfolio_variance_qlike_loss
 from skfolio.model_selection import (
     CovarianceForecastEvaluation,
     online_covariance_forecast_evaluation,
@@ -107,6 +108,15 @@ class TestOnlineCovarianceForecastEvaluation:
         assert bs.shape == (1,)
         assert isinstance(bs[0], np.floating)
 
+    def test_non_finite_weights(self, X_array):
+        with pytest.raises(ValueError, match=r"portfolio_weights.*finite"):
+            online_covariance_forecast_evaluation(
+                EWCovariance(),
+                X_array[:, :2],
+                warmup_size=100,
+                portfolio_weights=[[1.0, 0.0], [0.0, np.inf]],
+            )
+
     def test_custom_weights_1d(self, X_array):
         w = np.array([0.5, 0.2, 0.1, 0.1, 0.1])
         ev = online_covariance_forecast_evaluation(
@@ -137,12 +147,14 @@ class TestOnlineCovarianceForecastEvaluation:
         assert ev.portfolio_variance_qlike_loss.shape == (n_steps, 4)
         assert ev.bias_statistic.shape == (4,)
 
-    def test_long_short_weights(self, X_array):
-        """A zero net exposure gives finite diagnostics, unaffected by the sign."""
-        w = np.array([0.5, -0.5, 0.0, 0.0, 0.0])
+    @pytest.mark.parametrize("weights", [[0.5, -0.5], [1.3000013, -1.2999987]])
+    def test_long_short_weights(self, X_array, weights):
+        """Reversing the positions reverses standardized returns and preserves QLIKE."""
+        X = X_array[:110, :2]
+        w = np.array(weights)
         ev = online_covariance_forecast_evaluation(
             EWCovariance(half_life=30),
-            X_array,
+            X,
             warmup_size=100,
             test_size=1,
             portfolio_weights=[w, -w],
@@ -156,10 +168,9 @@ class TestOnlineCovarianceForecastEvaluation:
             ev.portfolio_variance_qlike_loss[:, 0],
             ev.portfolio_variance_qlike_loss[:, 1],
         )
-        # Daily variances are 1e-4, so the portfolio variance is about 5e-5.
-        np.testing.assert_allclose(
-            ev.portfolio_variance_qlike_loss.mean(), np.log(5e-5) + 1, atol=0.2
-        )
+        est = EWCovariance(half_life=30).partial_fit(X[:100])
+        loss = portfolio_variance_qlike_loss(est, X[100:101], portfolio_weights=w)
+        assert ev.portfolio_variance_qlike_loss[0, 0] == pytest.approx(loss)
 
     def test_multi_step(self, X_array):
         ev = online_covariance_forecast_evaluation(

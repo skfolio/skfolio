@@ -12,8 +12,13 @@ import numpy as np
 import scipy.stats as sst
 import sklearn.base as skb
 
+import skfolio.measures as sm
 from skfolio.typing import ArrayLike, FloatArray, IntArray
-from skfolio.utils.stats import inverse_volatility_weights, squared_mahalanobis_dist
+from skfolio.utils.stats import (
+    inverse_volatility_weights,
+    safe_divide,
+    squared_mahalanobis_dist,
+)
 
 __all__ = [
     "diagonal_calibration_loss",
@@ -28,8 +33,6 @@ __all__ = [
 ]
 
 _NUMERICAL_THRESHOLD = 1e-12
-# Net exposure relative to gross exposure below which a portfolio is dollar-neutral.
-_DOLLAR_NEUTRAL_TOLERANCE = 1e-6
 
 
 def mahalanobis_calibration_ratio(
@@ -227,11 +230,20 @@ def portfolio_variance_calibration_ratio(
         portfolio and the mean ratio across portfolios is returned. For equal-weight
         calibration, pass `portfolio_weights=np.ones(n_assets) / n_assets`.
 
+        Weights are normalized to unit gross exposure (sum of absolute weights) on the
+        active assets. Portfolios with no active holdings are excluded from the mean. If
+        none remain, the result is NaN.
+
     Returns
     -------
     float
         Calibration ratio. Values near `1.0` indicate that the projected
         portfolio variance is well calibrated on average.
+
+    Raises
+    ------
+    ValueError
+        If `portfolio_weights` contains non-finite values.
 
     See Also
     --------
@@ -241,11 +253,12 @@ def portfolio_variance_calibration_ratio(
         variance.
     """
     cov = _get_covariance(estimator)
+    weights = _prepare_portfolio_weights(portfolio_weights)
     result = _prepare_active_subset(cov, X_test)
     if result is None:
         return float(np.nan)
     active_cov, active_returns, active_asset_indices, _ = result
-    w = _resolve_weights(active_cov, portfolio_weights, active_asset_indices)
+    w = _resolve_weights(active_cov, weights, active_asset_indices)
     _, effective_cov = _aggregated_return_and_effective_covariance(
         active_returns, active_cov
     )
@@ -255,7 +268,7 @@ def portfolio_variance_calibration_ratio(
     active_returns_filled = np.where(np.isfinite(active_returns), active_returns, 0.0)
     realized_ptf = active_returns_filled @ w.T
     realized_var = np.sum(realized_ptf**2, axis=0)
-    return float(np.mean(realized_var / forecast_var))
+    return float(sm.mean(realized_var / forecast_var))
 
 
 def mahalanobis_calibration_loss(
@@ -398,10 +411,19 @@ def portfolio_variance_calibration_loss(
         portfolio. For equal-weight calibration, pass
         `portfolio_weights=np.ones(n_assets) / n_assets`.
 
+        Weights are normalized to unit gross exposure (sum of absolute weights) on the
+        active assets. Portfolios with no active holdings are excluded from the mean. If
+        none remain, the result is NaN.
+
     Returns
     -------
     float
         Calibration loss. Lower values are better and the optimum is `0.0`.
+
+    Raises
+    ------
+    ValueError
+        If `portfolio_weights` contains non-finite values.
 
     See Also
     --------
@@ -466,14 +488,21 @@ def portfolio_variance_qlike_loss(
         which neutralizes volatility dispersion so that high-volatility assets do not
         dominate the diagnostic. If a 2D array is provided, each row defines a test
         portfolio and the mean QLIKE across portfolios is returned.
-        Each portfolio is rescaled to an absolute net exposure of one, or to a gross
-        exposure of one if it is dollar-neutral.
+
+        Weights are normalized to unit gross exposure (sum of absolute weights) on the
+        active assets. Portfolios with no active holdings are excluded from the mean. If
+        none remain, the result is NaN.
 
     Returns
     -------
     float
         Mean portfolio QLIKE loss. Lower values are better; in expectation, the loss
         is minimized by the true conditional portfolio variance forecast.
+
+    Raises
+    ------
+    ValueError
+        If `portfolio_weights` contains non-finite values.
 
     See Also
     --------
@@ -489,11 +518,12 @@ def portfolio_variance_qlike_loss(
         Journal of Econometrics. Patton, A. J. (2011).
     """
     cov = _get_covariance(estimator)
+    weights = _prepare_portfolio_weights(portfolio_weights)
     result = _prepare_active_subset(cov, X_test)
     if result is None:
         return float(np.nan)
     active_cov, active_returns, active_asset_indices, _ = result
-    w = _resolve_weights(active_cov, portfolio_weights, active_asset_indices)
+    w = _resolve_weights(active_cov, weights, active_asset_indices)
     _, effective_cov = _aggregated_return_and_effective_covariance(
         active_returns, active_cov
     )
@@ -503,7 +533,7 @@ def portfolio_variance_qlike_loss(
     active_returns_filled = np.where(np.isfinite(active_returns), active_returns, 0.0)
     realized_ptf = active_returns_filled @ w.T
     realized_var = np.sum(realized_ptf**2, axis=0)
-    return float(np.mean(np.log(forecast_var) + realized_var / forecast_var))
+    return float(sm.mean(np.log(forecast_var) + realized_var / forecast_var))
 
 
 def exceedance_rate(
@@ -613,9 +643,37 @@ def qlike_loss(
     return float(np.mean(np.log(variance) + (returns**2) / variance))
 
 
+def _prepare_portfolio_weights(
+    portfolio_weights: ArrayLike | None,
+) -> FloatArray | None:
+    """Validate portfolio weights and arrange them in rows.
+
+    Parameters
+    ----------
+    portfolio_weights : array-like of shape (n_assets,) or (n_portfolios, n_assets), optional
+        User-provided portfolio weights.
+
+    Returns
+    -------
+    weights : ndarray of shape (n_portfolios, n_assets) or None
+        One row per portfolio, or `None` for inverse-volatility weights.
+
+    Raises
+    ------
+    ValueError
+        If `portfolio_weights` contains non-finite values.
+    """
+    if portfolio_weights is None:
+        return None
+    weights = np.atleast_2d(np.asarray(portfolio_weights, dtype=float))
+    if not np.isfinite(weights).all():
+        raise ValueError("portfolio_weights must contain only finite values.")
+    return weights
+
+
 def _resolve_weights(
     active_covariance: FloatArray,
-    portfolio_weights: ArrayLike | None,
+    portfolio_weights: FloatArray | None,
     active_asset_indices: IntArray,
 ) -> FloatArray:
     """Compute normalized weights on the active asset subset if portfolio weights are
@@ -626,7 +684,7 @@ def _resolve_weights(
     active_covariance : ndarray of shape (n_active, n_active)
         Active covariance submatrix.
 
-    portfolio_weights : array-like of shape (n_assets,) or (n_portfolios, n_assets), optional
+    portfolio_weights : ndarray of shape (n_portfolios, n_assets) or None
         User-provided portfolio weights on the original asset universe.
         If `None`, inverse-volatility weights are computed from
         `active_covariance`.
@@ -637,36 +695,15 @@ def _resolve_weights(
     Returns
     -------
     w : ndarray of shape (n_portfolios, n_active)
-        Row-normalized weight matrix on the active asset subset.
+        Weights normalized to unit gross exposure on the active asset subset. Rows with
+        no active holdings contain NaNs.
     """
-    if portfolio_weights is not None:
-        w = np.atleast_2d(np.asarray(portfolio_weights, dtype=np.float64))
-        w = w[:, active_asset_indices]
-        w = w / np.maximum(_weight_scale(w), _NUMERICAL_THRESHOLD)
-    else:
-        w = inverse_volatility_weights(active_covariance)[np.newaxis, :]
-    return w
+    if portfolio_weights is None:
+        return inverse_volatility_weights(active_covariance)[np.newaxis, :]
 
-
-def _weight_scale(weights: FloatArray) -> FloatArray:
-    """Positive divisor used to normalize the weights of each portfolio.
-
-    This is the absolute net exposure, or the gross exposure for dollar-neutral
-    portfolios, whose net exposure is zero up to solver or rounding errors.
-
-    Parameters
-    ----------
-    weights : ndarray of shape (n_portfolios, n_assets)
-        Portfolio weights.
-
-    Returns
-    -------
-    scale : ndarray of shape (n_portfolios, 1)
-        Divisor of each row. It is zero only when all weights of the row are zero.
-    """
-    net = np.abs(weights.sum(axis=1, keepdims=True))
-    gross = np.abs(weights).sum(axis=1, keepdims=True)
-    return np.where(net > _DOLLAR_NEUTRAL_TOLERANCE * gross, net, gross)
+    weights = portfolio_weights[:, active_asset_indices]
+    gross_exposure = np.abs(weights).sum(axis=1, keepdims=True)
+    return safe_divide(weights, gross_exposure, fill_value=np.nan)
 
 
 def _aggregated_return_and_effective_covariance(
