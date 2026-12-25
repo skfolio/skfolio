@@ -91,6 +91,27 @@ def test_select_non_expiring_retains_unlisted_timezone_aware_asset():
     assert selector.to_keep_.tolist() == [False, True]
 
 
+@pytest.mark.parametrize("missing", [None, pd.NaT, np.nan])
+@pytest.mark.parametrize("tz", [None, "UTC"])
+def test_select_non_expiring_retains_missing_dates(missing, tz):
+    """Retain an asset whose expiration date is missing."""
+    X = pd.DataFrame(
+        {"expired": [1.0, 2.0], "missing": [3.0, 4.0], "live": [5.0, 6.0]},
+        index=pd.date_range("2023-01-01", periods=2, freq="D", tz=tz),
+    )
+    selector = SelectNonExpiring(
+        expiration_dates={
+            "expired": pd.Timestamp("2023-01-06", tz=tz),
+            "missing": missing,
+            "live": pd.Timestamp("2030-01-01", tz=tz),
+        },
+        expiration_lookahead=pd.DateOffset(days=5),
+    )
+
+    selector.fit(X)
+    assert selector.to_keep_.tolist() == [False, True, True]
+
+
 def test_pipeline(prices):
     X = prices_to_returns(prices, drop_inceptions_nan=False, fill_nan=False)
 
