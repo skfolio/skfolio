@@ -252,3 +252,8 @@ def test_stacking_cv_with_y(X_tiny):
     )
     model.fit(X_tiny, y)
     np.testing.assert_almost_equal(np.sum(model.weights_), 1.0)
+
+
+def test_get_params_deep_default_includes_estimator_params():
+    model = StackingOptimization(estimators=[("mr", MeanRisk())])
+    assert "mr__risk_measure" in model.get_params()
