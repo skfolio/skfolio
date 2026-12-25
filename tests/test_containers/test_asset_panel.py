@@ -1915,7 +1915,7 @@ class TestFill:
         assert panel["x"].dtype == values.dtype
 
     @pytest.mark.parametrize("method", ["ffill", "bfill"])
-    @pytest.mark.parametrize("limit", [None, 1, np.int64(2), 5])
+    @pytest.mark.parametrize("limit", [None, 1, 2, 5])
     def test_fill_with_default_mask_matches_pandas(self, method, limit):
         values = np.array(
             [
@@ -1963,17 +1963,23 @@ class TestFill:
         assert np.isnan(panel["x"][1, 0])
         assert np.isnan(panel["x"][2, 0])
 
-    def test_ffill_respects_limit(self):
+    @pytest.mark.parametrize(
+        ("method", "expected"),
+        [
+            ("ffill", [1.0, 1.0, np.nan, np.nan, 5.0]),
+            ("bfill", [1.0, np.nan, np.nan, 5.0, 5.0]),
+        ],
+    )
+    def test_fill_respects_numpy_integer_limit(self, method, expected):
         panel = _make_panel(
             fields={"x": np.array([[1.0], [np.nan], [np.nan], [np.nan], [5.0]])},
             observations=np.arange(5),
             assets=np.array(["A"]),
         )
 
-        panel.ffill("x", limit=1)
+        getattr(panel, method)("x", limit=np.int64(1))
 
-        assert panel["x"][1, 0] == 1.0
-        assert np.isnan(panel["x"][2, 0])
+        np.testing.assert_array_equal(panel["x"][:, 0], expected)
 
 
 class TestDataFrameDescribeInfo:
