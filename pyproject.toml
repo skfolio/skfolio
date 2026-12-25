@@ -86,7 +86,7 @@ dev = [
     "pytest-xdist",
     "pytest-cov",
     "ruff",
-    "ty==1.4.0",
+    "ty==1.5.0",
     "pre-commit>=4.4.0",
 ]
 docs = [
