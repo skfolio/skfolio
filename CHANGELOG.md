@@ -2,6 +2,29 @@
 
 <!-- version list -->
 
+## v1.18.2 (2026-12-25)
+
+### Bug Fixes
+
+- **containers**: Carry infinite values in AssetPanel ffill and bfill
+  ([#595](https://github.com/skfolio/skfolio/pull/595),
+  [`5bd483a`](https://github.com/skfolio/skfolio/commit/5bd483a2ea77801ecddcb416dcdfab568d0eccba))
+
+- **metrics**: Normalize covariance diagnostic weights by gross exposure
+  ([#593](https://github.com/skfolio/skfolio/pull/593),
+  [`67ca6d6`](https://github.com/skfolio/skfolio/commit/67ca6d66cc4d7a1bf2460a8d652f317222cc5ff0))
+
+- **optimization**: Restrict InverseVolatility to investable assets
+  ([#602](https://github.com/skfolio/skfolio/pull/602),
+  [`f9481ee`](https://github.com/skfolio/skfolio/commit/f9481ee30f56a35ccc5eee52b2b5526407023b1c))
+
+### Build System
+
+- **deps-dev**: Bump ty from 1.4.0 to 1.5.0 in the runtime group
+  ([#627](https://github.com/skfolio/skfolio/pull/627),
+  [`be75b7f`](https://github.com/skfolio/skfolio/commit/be75b7f9a34e03e29c23cb62fdc16e04ebf4be43))
+
+
 ## v1.18.1 (2026-12-25)
 
 ### Bug Fixes
