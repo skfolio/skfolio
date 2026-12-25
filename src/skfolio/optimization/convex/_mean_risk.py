@@ -11,7 +11,7 @@ from __future__ import annotations
 import warnings
 from fractions import Fraction
 from functools import partial
-from typing import Any
+from typing import Any, ClassVar
 
 import cvxpy as cp
 import cvxpy.constraints.constraint as cpc
@@ -825,6 +825,8 @@ class MeanRisk(ConvexOptimization):
         Daniel P. Palomar (2025)
     """
 
+    _min_return_bounds_ratio_numerator: ClassVar[bool] = True
+
     def __init__(
         self,
         objective_function: ObjectiveFunction = ObjectiveFunction.MINIMIZE_RISK,
@@ -1280,9 +1282,12 @@ class MeanRisk(ConvexOptimization):
         # min_return constraint
         for min_return in (frontier_returns, self.min_return):
             if min_return is not None:
+                constrained_return = expected_return
+                if not self._min_return_bounds_ratio_numerator:
+                    constrained_return = return_distribution.mu @ w - costs_and_fees
                 parameter = cp.Parameter()
                 constraints += [
-                    _scaled(expected_return, scale)
+                    _scaled(constrained_return, scale)
                     >= _scaled(parameter * factor, scale)
                 ]
                 parameters_values.append((parameter, min_return))
@@ -1803,6 +1808,9 @@ class MeanRisk(ConvexOptimization):
         min_returns, volatility_limits = np.broadcast_arrays(
             np.asarray(min_return, dtype=float), volatility_limits
         )
+        use_min_return = (
+            self.min_return is not None and self._min_return_bounds_ratio_numerator
+        )
         needs_previous_weights = (
             self.max_turnover is not None or transaction_costs is not None
         )
@@ -1845,7 +1853,7 @@ class MeanRisk(ConvexOptimization):
             )
             excess_return_floor = compute_floor(max_weights=max_weights)
             # The smallest return target applies to every optimization in the sweep.
-            if self.min_return is not None:
+            if use_min_return:
                 lowest_target = min_returns.min()
                 if np.isfinite(lowest_target):
                     excess_return_floor = max(
@@ -1880,17 +1888,18 @@ class MeanRisk(ConvexOptimization):
                             compute_floor(max_weights=adjusted_max_weights),
                         )
 
-        # A minimum return above the risk-free rate bounds the factor even for a
-        # custom affine return, since the ratio normalization uses the same expression.
+        # A numerator floor above the risk-free rate bounds the factor even for a custom
+        # affine return.
         bounds = np.full(min_returns.shape, np.inf)
         for index, value in np.ndenumerate(min_returns):
             if not np.isfinite(value):
                 continue
 
             floor = floors_by_limit.get(volatility_limits[index], excess_return_floor)
-            excess_return = max(floor, Fraction(float(value)) - risk_free_rate)
-            if excess_return > 0:
-                bounds[index] = _round_up_to_float(normalization_target / excess_return)
+            if use_min_return:
+                floor = max(floor, Fraction(float(value)) - risk_free_rate)
+            if floor > 0:
+                bounds[index] = _round_up_to_float(normalization_target / floor)
 
         # We try to tighten the bound using volatility when the bound from
         # excess return is missing or exceeds the default.
@@ -1961,9 +1970,11 @@ class MeanRisk(ConvexOptimization):
         management_fees = np.broadcast_to(management_fees, weights.shape)
         net_return = -Fraction(float(liquidation_cost))
         for i in np.flatnonzero(weights):
-            asset_return = Fraction(float(return_coefficients[i]))
+            numerator_coefficient = Fraction(float(return_coefficients[i]))
             management_fee = Fraction(float(management_fees[i]))
-            net_return += Fraction(weights[i]) * (asset_return - management_fee)
+            net_return += Fraction(weights[i]) * (
+                numerator_coefficient - management_fee
+            )
 
         if needs_previous_weights:
             previous_weights, max_turnover = np.broadcast_arrays(
@@ -1981,10 +1992,20 @@ class MeanRisk(ConvexOptimization):
         if net_return <= risk_free_rate:
             return bounds
 
+        # We adjust only the asset coefficients because costs and fees are unchanged.
+        constrained_return = net_return
+        if self.min_return is not None and not self._min_return_bounds_ratio_numerator:
+            for i in np.flatnonzero(weights):
+                asset_return = Fraction(float(return_distribution.mu[i]))
+                numerator_coefficient = Fraction(float(return_coefficients[i]))
+                constrained_return += Fraction(weights[i]) * (
+                    asset_return - numerator_coefficient
+                )
+
         eligible_indices = [
             index
             for index, value in np.ndenumerate(min_returns)
-            if needs_comparison[index] and net_return >= float(value)
+            if needs_comparison[index] and constrained_return >= float(value)
         ]
         if not eligible_indices:
             return bounds
