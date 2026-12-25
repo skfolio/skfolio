@@ -19,15 +19,18 @@ import sklearn.base as skb
 import sklearn.utils as sku
 from sklearn.pipeline import Pipeline
 
+import skfolio.measures as sm
 from skfolio.metrics._covariance import (
     _aggregated_return_and_effective_covariance,
     _get_covariance,
     _prepare_active_subset,
+    _prepare_portfolio_weights,
+    _resolve_weights,
 )
 from skfolio.model_selection._validation import _route_params
 from skfolio.model_selection._walk_forward import WalkForward
 from skfolio.typing import ArrayLike, FloatArray, IntArray
-from skfolio.utils.stats import inverse_volatility_weights, squared_mahalanobis_dist
+from skfolio.utils.stats import squared_mahalanobis_dist
 from skfolio.utils.tools import fit_single_estimator, safe_indexing
 
 __all__ = [
@@ -209,7 +212,7 @@ class CovarianceForecastEvaluation:
         -------
         bias : ndarray of shape (n_portfolios,)
         """
-        return np.std(self.portfolio_standardized_return, axis=0, ddof=1)
+        return sm.standard_deviation(self.portfolio_standardized_return)  # ty: ignore[invalid-explicit-return]
 
     def bias_statistic_summary(self) -> pd.Series:
         r"""Cross-portfolio distribution of bias statistics.
@@ -220,7 +223,7 @@ class CovarianceForecastEvaluation:
 
         Under Gaussian returns with perfect forecasts, :math:`B^2(T-1)`
         follows a :math:`\chi^2(T-1)` distribution where :math:`T` is the
-        number of evaluation steps. Reference bands can be derived from
+        number of valid steps for each portfolio. Reference bands can be derived from
         the appropriate chi-squared quantiles:
         :math:`B_{p} = \sqrt{\chi^2_{p}(T-1) / (T-1)}`. In financial return
         series, heavy tails widen these bands because the sampling variance of
@@ -229,16 +232,19 @@ class CovarianceForecastEvaluation:
         Returns
         -------
         summary : Series
+            The percentiles and mean exclude missing bias statistics. `n_portfolios`
+            counts all test portfolios.
         """
-        bias_values = self.bias_statistic
+        bias_values = pd.Series(self.bias_statistic)
+        quantiles = bias_values.quantile([0.05, 0.25, 0.5, 0.75, 0.95])
         return pd.Series(
             {
-                "p5": float(np.percentile(bias_values, 5)),
-                "p25": float(np.percentile(bias_values, 25)),
-                "median": float(np.median(bias_values)),
-                "p75": float(np.percentile(bias_values, 75)),
-                "p95": float(np.percentile(bias_values, 95)),
-                "mean": float(np.mean(bias_values)),
+                "p5": quantiles[0.05],
+                "p25": quantiles[0.25],
+                "median": quantiles[0.5],
+                "p75": quantiles[0.75],
+                "p95": quantiles[0.95],
+                "mean": bias_values.mean(),
                 "n_portfolios": self.n_portfolios,
             },
             name="Bias statistic",
@@ -912,6 +918,10 @@ def covariance_forecast_evaluation(
         If a 2D array of shape `(n_portfolios, n_assets)` is provided, each row defines
         a test portfolio and diagnostics are computed independently for each.
 
+        At each step, we divide the weights of the active assets by the sum of their
+        absolute values so that each portfolio has unit gross exposure. If a portfolio
+        has no active holdings, its standardized return and QLIKE are NaN for that step.
+
         For equal-weight calibration, pass `portfolio_weights=np.ones(n_assets) / n_assets`.
 
     purged_size : int, default=0
@@ -929,7 +939,8 @@ def covariance_forecast_evaluation(
     Raises
     ------
     ValueError
-        If the data is too short for at least one evaluation fold.
+        If the data is too short for at least one evaluation fold or `portfolio_weights`
+        contains non-finite values.
 
     See Also
     --------
@@ -978,7 +989,7 @@ def covariance_forecast_evaluation(
         callee="fit",
     )
 
-    portfolio_weights = _normalize_portfolio_weights(portfolio_weights)
+    portfolio_weights = _prepare_portfolio_weights(portfolio_weights)
     n_portfolios = portfolio_weights.shape[0] if portfolio_weights is not None else 1
 
     cv = WalkForward(
@@ -1048,28 +1059,6 @@ def covariance_forecast_evaluation(
     )
 
 
-def _normalize_portfolio_weights(
-    portfolio_weights: ArrayLike | None,
-) -> FloatArray | None:
-    """Normalize portfolio weights for portfolio-level diagnostics.
-
-    Parameters
-    ----------
-    portfolio_weights : array-like of shape (n_assets,) or (n_portfolios, n_assets), optional
-        User-provided portfolio weights.
-
-    Returns
-    -------
-    normalized_portfolio_weights : ndarray of shape (n_portfolios, n_assets) or None
-        Normalized weights, or `None` if not provided.
-    """
-    if portfolio_weights is None:
-        return None
-
-    weights = np.atleast_2d(np.asarray(portfolio_weights, dtype=np.float64))
-    return weights / weights.sum(axis=1, keepdims=True)
-
-
 def _compute_step_diagnostics(
     covariance: FloatArray, X_test: FloatArray, portfolio_weights: FloatArray | None
 ) -> tuple[float, float, float, FloatArray, FloatArray, int] | None:
@@ -1124,13 +1113,9 @@ def _compute_step_diagnostics(
         np.sum(aggregated_return**2 / scaled_variances) / n_active_assets
     )
 
-    if portfolio_weights is None:
-        portfolio_weights = inverse_volatility_weights(active_cov)[np.newaxis, :]
-    else:
-        portfolio_weights = portfolio_weights[:, active_asset_indices]
-        row_sums = portfolio_weights.sum(axis=1, keepdims=True)
-        row_sums = np.maximum(row_sums, _NUMERICAL_THRESHOLD)
-        portfolio_weights = portfolio_weights / row_sums
+    portfolio_weights = _resolve_weights(
+        active_cov, portfolio_weights, active_asset_indices
+    )
 
     forecast_portfolio_variance = np.maximum(
         np.sum(
@@ -1280,10 +1265,9 @@ def _validate_rolling_window(window: int, n_observations: int) -> None:
 def _median_portfolio_stats(arr: FloatArray, stats_func: Callable) -> dict[str, object]:
     """Aggregate per-portfolio summary statistics by their median.
 
-    Computes `stats_type` independently for each portfolio column, then
-    takes the median of each numeric statistic across portfolios.
-    Non-numeric values (strings, NaN sentinels) are passed through from the
-    first portfolio.
+    Computes `stats_func` independently for each portfolio column, then takes the median
+    of each numeric statistic across portfolios, ignoring NaNs. Strings are passed
+    through from the first portfolio.
 
     Parameters
     ----------
@@ -1303,10 +1287,10 @@ def _median_portfolio_stats(arr: FloatArray, stats_func: Callable) -> dict[str, 
     for key in per_portfolio[0]:
         values = [d[key] for d in per_portfolio]
         first = values[0]
-        if isinstance(first, str) or (isinstance(first, float) and np.isnan(first)):
+        if isinstance(first, str) or np.isnan(values).all():
             result[key] = first
         else:
-            result[key] = float(np.median(values))
+            result[key] = float(np.nanmedian(values))
     return result
 
 
@@ -1415,10 +1399,12 @@ def _base_stats(arr: FloatArray) -> dict[str, object]:
         Dictionary with mean, median, standard deviation, and tail
         percentiles.
     """
+    if not arr.size:
+        return dict.fromkeys(("mean", "median", "std", "p5", "p95"), np.nan)
     return {
         "mean": float(np.mean(arr)),
         "median": float(np.median(arr)),
-        "std": float(np.std(arr, ddof=1)),
+        "std": float(np.std(arr, ddof=1)) if arr.size > 1 else np.nan,
         "p5": float(np.percentile(arr, 5)),
         "p95": float(np.percentile(arr, 95)),
     }
@@ -1458,8 +1444,9 @@ def _centered_stats(arr: FloatArray) -> dict[str, object]:
         Summary statistics with target-specific fields for a metric whose
         target is mean `0` and standard deviation `1`.
     """
+    arr = arr[~np.isnan(arr)]
     stats = _base_stats(arr)
-    stats["mad_from_target"] = float(np.mean(np.abs(arr)))
+    stats["mad_from_target"] = float(np.mean(np.abs(arr))) if arr.size else np.nan
     stats["target"] = "mean=0, std=1"
     return stats
 
@@ -1478,7 +1465,7 @@ def _loss_stats(arr: FloatArray) -> dict[str, object]:
         Summary statistics with target metadata indicating that lower values
         are better.
     """
-    stats = _base_stats(arr)
+    stats = _base_stats(arr[~np.isnan(arr)])
     stats["mad_from_target"] = np.nan
     stats["target"] = "lower is better"
     return stats
