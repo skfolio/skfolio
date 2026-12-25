@@ -537,6 +537,10 @@ class EntropyPooling(BasePrior):
                 assets_names=assets_names,
                 name="groups",
             )
+            if hasattr(self, "feature_names_in_") and not isinstance(self.groups, dict):
+                # Views read the asset names from the first level, as for a dict.
+                is_names = np.all(self._groups.astype(str) == assets_names, axis=1)
+                self._groups = np.vstack([assets_names, self._groups[~is_names]])
 
         # Init problem variables
         self._is_fixed_mean = np.zeros(n_assets, dtype=bool)
