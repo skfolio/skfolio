@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v1.18.3 (2026-12-25)
+
+### Bug Fixes
+
+- **model-selection**: Accept sequence inputs in cross-validators
+  ([#605](https://github.com/skfolio/skfolio/pull/605),
+  [`4b633af`](https://github.com/skfolio/skfolio/commit/4b633af2d6fcf3afc476d914415ed0f0e18e88c9))
+
+
 ## v1.18.2 (2026-12-25)
 
 ### Bug Fixes
