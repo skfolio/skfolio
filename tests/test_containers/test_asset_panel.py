@@ -1886,6 +1886,64 @@ class TestFill:
         assert np.isnan(panel["x"][2, 1])
         assert np.isnan(panel["x"][3, 1])
 
+    @pytest.mark.parametrize(
+        ("method", "expected"),
+        [
+            ("ffill", [[np.inf, -np.inf], [np.inf, np.nan], [np.inf, np.nan]]),
+            ("bfill", [[-np.inf, np.nan], [-np.inf, np.nan], [-np.inf, np.inf]]),
+        ],
+    )
+    @pytest.mark.parametrize("dtype", [np.float16, np.float64, np.dtype(">f8")])
+    def test_fill_carries_infinite_values_until_inactive_observation(
+        self, method, expected, dtype
+    ):
+        values = np.full((5, 2), np.nan, dtype=dtype)
+        values[0] = [np.inf, -np.inf]
+        values[-1] = [-np.inf, np.inf]
+        active_mask = np.ones(values.shape, dtype=bool)
+        active_mask[2, 1] = False
+        panel = _make_panel(
+            fields={"x": values},
+            observations=np.arange(5),
+            assets=np.array(["A", "B"]),
+            active_mask=active_mask,
+        )
+
+        getattr(panel, method)("x")
+
+        np.testing.assert_array_equal(panel["x"][1:-1], expected)
+        assert panel["x"].dtype == values.dtype
+
+    @pytest.mark.parametrize("method", ["ffill", "bfill"])
+    @pytest.mark.parametrize("limit", [None, 1, 2, 5])
+    def test_fill_with_default_mask_matches_pandas(self, method, limit):
+        values = np.array(
+            [
+                [1.0, np.nan],
+                [np.inf, np.nan],
+                [np.nan, np.nan],
+                [np.nan, np.nan],
+                [3.0, -np.inf],
+            ]
+        )
+        panel = _make_panel(
+            fields={"x": values.copy()},
+            observations=np.arange(5),
+            assets=np.array(["A", "B"]),
+        )
+
+        getattr(panel, method)("x", limit=limit)
+
+        expected = getattr(pd.DataFrame(values), method)(limit=limit)
+        np.testing.assert_array_equal(panel["x"], expected.to_numpy())
+
+    @pytest.mark.parametrize("method", ["ffill", "bfill"])
+    @pytest.mark.parametrize("limit", [0, -1, 1.5, True])
+    def test_fill_rejects_invalid_limit(self, method, limit):
+        panel = _make_panel()
+        with pytest.raises(ValueError, match="limit must be a positive integer"):
+            getattr(panel, method)("x", limit=limit)
+
     def test_ffill_treats_inactive_gap_as_barrier(self):
         active_mask = np.array(
             [[True, True], [False, True], [False, True], [True, True]]
@@ -1905,17 +1963,23 @@ class TestFill:
         assert np.isnan(panel["x"][1, 0])
         assert np.isnan(panel["x"][2, 0])
 
-    def test_ffill_respects_limit(self):
+    @pytest.mark.parametrize(
+        ("method", "expected"),
+        [
+            ("ffill", [1.0, 1.0, np.nan, np.nan, 5.0]),
+            ("bfill", [1.0, np.nan, np.nan, 5.0, 5.0]),
+        ],
+    )
+    def test_fill_respects_numpy_integer_limit(self, method, expected):
         panel = _make_panel(
             fields={"x": np.array([[1.0], [np.nan], [np.nan], [np.nan], [5.0]])},
             observations=np.arange(5),
             assets=np.array(["A"]),
         )
 
-        panel.ffill("x", limit=1)
+        getattr(panel, method)("x", limit=np.int64(1))
 
-        assert panel["x"][1, 0] == 1.0
-        assert np.isnan(panel["x"][2, 0])
+        np.testing.assert_array_equal(panel["x"][:, 0], expected)
 
 
 class TestDataFrameDescribeInfo:
