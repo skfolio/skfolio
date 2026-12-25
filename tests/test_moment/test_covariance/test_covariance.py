@@ -1185,6 +1185,81 @@ class TestDenoiseCovariance:
         assert model.covariance_estimator_.r2_scores_.shape == (20,)
         assert model.covariance_.shape == (20, 20)
 
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    def test_square_uncorrelated_returns(self, dtype):
+        # The columns are orthogonal with distinct volatilities. All correlation
+        # eigenvalues are one, so averaging any noise subset leaves them unchanged.
+        X = np.array(
+            [
+                [1, 1, 1, 1],
+                [1, -1, 1, -1],
+                [1, 1, -1, -1],
+                [1, -1, -1, 1],
+            ],
+            dtype=dtype,
+        )
+        vol = np.array([0.01, 0.02, 0.03, 0.04], dtype=dtype)
+        X *= vol
+        model = DenoiseCovariance(
+            covariance_estimator=EmpiricalCovariance(assume_centered=True, ddof=0)
+        )
+
+        with np.errstate(divide="raise", invalid="raise"):
+            model.fit(X)
+
+        np.testing.assert_allclose(model.covariance_, np.diag(vol**2), atol=1e-10)
+
+    def test_square_returns_preserve_market_factor(self, monkeypatch):
+        # Two groups of three assets. The correlation eigenvalues are 4.9
+        # (market), 0.7 (group contrast) and 0.1 (four within-group contrasts).
+        n_assets = 6
+        group = np.repeat([0, 1], 3)
+        corr = 0.7 + 0.2 * (group[:, None] == group) + 0.1 * np.eye(n_assets)
+        vol = np.arange(1, n_assets + 1) * 0.01
+        covariance = corr * np.outer(vol, vol)
+        X = np.sqrt(n_assets) * np.linalg.cholesky(covariance).T
+
+        def minimize(fun, x0, bounds):
+            # At q = 1, noise variance v gives a bulk edge of 4v. Check the
+            # actual loss at several trial values before fixing the edge at 2.
+            for variance in (0.25, 0.5, 0.75):
+                assert np.isfinite(fun(np.array([variance])))
+            return {"x": np.array([0.5])}
+
+        monkeypatch.setattr(
+            _denoise_covariance, "sco", SimpleNamespace(minimize=minimize)
+        )
+        model = DenoiseCovariance(
+            covariance_estimator=EmpiricalCovariance(assume_centered=True, ddof=0)
+        )
+        model.fit(X)
+
+        # Retain 4.9 and average the five noise eigenvalues to 0.22. The
+        # resulting equicorrelation is (4.9 - 0.22) / 6 = 0.78.
+        expected_corr = 0.78 + 0.22 * np.eye(n_assets)
+        np.testing.assert_allclose(
+            model.covariance_, expected_corr * np.outer(vol, vol)
+        )
+
+    @pytest.mark.filterwarnings("ignore:The covariance matrix is not positive definite")
+    def test_square_returns_default_estimator(self):
+        # Centering four observations makes the empirical covariance singular.
+        # The default estimator repairs it before fitting the noise distribution.
+        X = np.array(
+            [
+                [0.01, 0.02, -0.02, 0.03],
+                [0.03, -0.03, 0.01, 0.01],
+                [-0.02, 0.01, 0.03, -0.01],
+                [0.04, 0.02, 0.03, -0.01],
+            ]
+        )
+        with np.errstate(divide="raise", invalid="raise"):
+            model = DenoiseCovariance().fit(X)
+
+        np.testing.assert_allclose(np.diag(model.covariance_), X.var(axis=0, ddof=1))
+        np.testing.assert_allclose(model.covariance_, model.covariance_.T, atol=1e-15)
+        assert np.linalg.eigvalsh(model.covariance_).min() > 0
+
     def test_marchenko_pastur_variance(self, monkeypatch):
         # Each asset has factor variance 0.5 and noise variance 1, so the noise
         # carries 2/3 of the variance of every asset.
