@@ -69,35 +69,42 @@ def test_diversification_above_risk_free_rate(
 
 
 @pytest.mark.parametrize(
-    "mu, fee, min_return, expected",
-    [
-        # The weighted volatilities (0.01) always exceed min_return, so a bound on
-        # them instead of the expected return would leave the weights equal.
-        ([0.01, 0.0], 0.0, 0.004, [0.5, 0.5]),
-        ([0.01, 0.0], 0.0, 0.008, [0.8, 0.2]),
-        ([0.01, 0.0], 0.0, 0.01, [1.0, 0.0]),
-        ([0.01, 0.0], 0.002, 0.006, [0.8, 0.2]),
-        ([-0.01, -0.02], 0.0, -0.012, [0.8, 0.2]),
-    ],
+    "mu, min_return",
+    [([0.02, 0.0], [0.006, 0.0134]), ([-0.01, -0.03], [-0.024, -0.0166])],
 )
-def test_min_return_bounds_expected_return(
-    fixed_return_distribution_prior, mu, fee, min_return, expected
+def test_min_return_after_costs_and_fees(
+    fixed_return_distribution_prior, mu, min_return
 ):
     prior = fixed_return_distribution_prior(mu, np.eye(2) * 0.01**2)
     model = MaximumDiversification(
-        prior_estimator=prior, management_fees=fee, min_return=min_return
+        prior_estimator=prior,
+        previous_weights=[0.5, 0.5],
+        transaction_costs=0.001,
+        management_fees=0.002,
+        min_return=min_return,
     ).fit(np.eye(2))
-    np.testing.assert_allclose(model.weights_, expected, atol=1e-4)
-    expected_return = np.asarray(mu) @ model.weights_ - fee * np.sum(model.weights_)
-    assert expected_return >= min_return - 1e-8
+    # The second target requires 80% in the first asset after paying 0.002 in fees and
+    # 0.6 * 0.001 in transaction costs.
+    np.testing.assert_allclose(model.weights_, [[0.5, 0.5], [0.8, 0.2]], atol=1e-5)
 
 
-def test_min_return_array_bounds_expected_return(fixed_return_distribution_prior):
-    prior = fixed_return_distribution_prior([0.01, 0.0], np.eye(2) * 0.01**2)
+@pytest.mark.parametrize("first_volatility", [0.0009, 0.01])
+def test_min_return_comparison_portfolio(
+    fixed_return_distribution_prior, first_volatility
+):
+    # The greedy portfolio selects the more volatile asset. Only the second asset meets
+    # the return floor, and investing in it requires a factor of 2,000.
+    prior = fixed_return_distribution_prior(
+        [0.0, 0.004], np.diag([first_volatility, 0.001001]) ** 2
+    )
     model = MaximumDiversification(
-        prior_estimator=prior, min_return=[0.004, 0.008]
+        prior_estimator=prior,
+        min_return=0.004,
+        risk_free_rate=0.001,
+        threshold_long=0.05,
+        solver="SCIP",
     ).fit(np.eye(2))
-    np.testing.assert_allclose(model.weights_, [[0.5, 0.5], [0.8, 0.2]], atol=1e-4)
+    np.testing.assert_allclose(model.weights_, [0, 1], atol=1e-6)
 
 
 def test_min_return_above_maximum_expected_return_is_infeasible(

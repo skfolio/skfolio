@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from typing import ClassVar
+
 import cvxpy as cp
 import numpy as np
 
@@ -315,7 +317,8 @@ class MaximumDiversification(MeanRisk):
         can also be used to control turnover.
 
     min_return : float | array-like of shape (n_optimization), optional
-        Lower bound constraint on the expected return.
+        Lower bound on the expected portfolio return estimated by the prior, net of
+        transaction costs and management fees.
 
     add_objective : Callable[[cp.Variable], cp.Expression], optional
         Add a custom objective to the existing objective expression.
@@ -417,7 +420,8 @@ class MaximumDiversification(MeanRisk):
         Weights of the assets.
 
     problem_values_ :  dict[str, float] | list[dict[str, float]] of size n_optimizations
-        Expression values retrieved from the CVXPY problem.
+        Expression values from the CVXPY problem. The `"expected_return"` entry reports
+        the weighted sum of asset volatilities after costs and fees.
 
     prior_estimator_ : BasePrior
         Fitted `prior_estimator`.
@@ -487,6 +491,9 @@ class MaximumDiversification(MeanRisk):
     >>> print(model.weights_)
     [0.08   0.0706 0.0288 ... 0.08   0.08   0.0289]
     """
+
+    # We use asset volatilities in the ratio and expected returns for `min_return`.
+    _min_return_bounds_ratio_numerator: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -572,17 +579,3 @@ class MaximumDiversification(MeanRisk):
         """Return the weighted sum of asset volatilities and its coefficients."""
         volatilities = np.sqrt(np.diag(return_distribution.covariance))
         return volatilities @ w, volatilities
-
-    def _cvx_bounded_return(
-        self,
-        return_distribution: ReturnDistribution,
-        w: cp.Variable,
-        expected_return: cp.Expression,
-        costs_and_fees: cp.Expression,
-    ) -> cp.Expression:
-        """Return the expected return net of costs and fees.
-
-        The weighted volatilities replace the expected return only in the objective,
-        so `min_return` still bounds the expected return.
-        """
-        return return_distribution.mu @ w - costs_and_fees
