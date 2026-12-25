@@ -2,6 +2,29 @@
 
 <!-- version list -->
 
+## v1.18.1 (2026-12-25)
+
+### Bug Fixes
+
+- **distribution**: Validate empirical chart data
+  ([#596](https://github.com/skfolio/skfolio/pull/596),
+  [`6406c6a`](https://github.com/skfolio/skfolio/commit/6406c6a999dd841962d5bafda0bdd671e1422f22))
+
+- **optimization**: Handle zero-weight clusters in HRP and Schur weight bounds
+  ([#612](https://github.com/skfolio/skfolio/pull/612),
+  [`0e02b8a`](https://github.com/skfolio/skfolio/commit/0e02b8a2fc4cbe060e0d1a85b2bb0a6cd8fc481d))
+
+- **pre-selection**: Distinguish constant columns from small variations
+  ([#613](https://github.com/skfolio/skfolio/pull/613),
+  [`1df9e26`](https://github.com/skfolio/skfolio/commit/1df9e267261e1c655a36c6a9c7cbd75ed2a7569e))
+
+### Build System
+
+- **deps-dev**: Bump sphinx-llm from 1.1.0 to 1.2.0
+  ([#616](https://github.com/skfolio/skfolio/pull/616),
+  [`f125022`](https://github.com/skfolio/skfolio/commit/f12502222bce8f38522a54537272beee593bdd20))
+
+
 ## v1.18.0 (2026-12-22)
 
 ### Features

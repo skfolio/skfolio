@@ -1540,26 +1540,13 @@ def test_vine_sample_raise(X):
         _ = model.sample(conditioning={"AAPL": [[0.5], [0.5]]})
 
 
-def test_vine_plot_raise(X):
-    model = VineCopula(
-        marginal_candidates=[Gaussian()],
-        copula_candidates=[GaussianCopula()],
-    )
-    model.fit(X)
-
+def test_vine_plot_raise(small_model):
     with pytest.raises(ValueError, match="X should be an 2D array"):
-        X = np.array([[[0.1, 0.2, 0.5], [0.2, 0.25, 0.6]]])
-        _ = model.plot_scatter_matrix(X=X)
-    with pytest.raises(ValueError, match="X should have"):
-        X = np.array([[0.1, 0.2, 0.5], [0.2, 0.25, 0.6], [0.3, 0.35, 1.7]])
-        _ = model.plot_marginal_distributions(X=X)
-
-    with pytest.raises(ValueError, match="X should be an 2D array"):
-        X = np.array([[[0.1, 0.2, 0.5], [0.2, 0.25, 0.6]]])
-        _ = model.plot_scatter_matrix(X=X)
-    with pytest.raises(ValueError, match="X should have"):
-        X = np.array([[0.1, 0.2, 0.5], [0.2, 0.25, 0.6], [0.3, 0.35, 1.7]])
-        _ = model.plot_marginal_distributions(X=X)
+        small_model.plot_scatter_matrix(X=np.zeros((2, 2, 3)))
+    with pytest.raises(ValueError, match="Found array with dim 3"):
+        small_model.plot_marginal_distributions(X=np.zeros((2, 2, 3)))
+    with pytest.raises(ValueError, match="expecting 3 features as input"):
+        small_model.plot_marginal_distributions(X=np.zeros((2, 2)))
 
 
 #
@@ -1802,9 +1789,14 @@ def test_vine_sampling_order_incomplete(small_model):
         small_model._sampling_order()
 
 
-def test_vine_plot_marginal_distributions_raise_ndim(small_model):
-    with pytest.raises(ValueError, match="X should be an 2D array"):
-        small_model.plot_marginal_distributions(X=np.zeros((2, 2, 3)))
+def test_vine_marginal_plot_invalid_feature_names(small_model, small_returns):
+    X = pd.DataFrame(small_returns, columns=["A", "B", "C"])
+    small_model.fit(X)
+
+    with pytest.raises(ValueError, match="feature names should match"):
+        small_model.plot_marginal_distributions(X[["B", "A", "C"]])
+    with pytest.raises(ValueError, match="feature names should match"):
+        small_model.plot_marginal_distributions(X.rename(columns={"A": "D"}))
 
 
 @pytest.mark.parametrize("named", [False, True])
@@ -1815,7 +1807,8 @@ def test_vine_marginal_plot_selectors(
 ):
     asset_names = ["A", "B", "C"] if named else ["x0", "x1", "x2"]
     if named:
-        small_model.fit(pd.DataFrame(small_returns, columns=asset_names))
+        small_returns = pd.DataFrame(small_returns, columns=asset_names)
+        small_model.fit(small_returns)
     subsets = {
         "positions": [2, 0],
         "names": [asset_names[2], asset_names[0]],
