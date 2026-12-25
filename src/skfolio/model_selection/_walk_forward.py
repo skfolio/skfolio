@@ -21,6 +21,7 @@ import sklearn.utils as sku
 from skfolio.typing import ArrayLike, IntArray
 from skfolio.utils.tools import (
     _is_integer_number,
+    _num_samples,
     _validate_non_negative_integer,
     _validate_positive_integer,
 )
@@ -299,7 +300,7 @@ class WalkForward(sks.BaseCrossValidator):
         """
         test_size, train_size = self._validate_window_sizes()
         X, y = sku.indexable(X, y)
-        n_samples = X.shape[0]
+        n_samples = _num_samples(X)
 
         if self.freq is None:
             _validate_observation_count(
@@ -370,7 +371,7 @@ class WalkForward(sks.BaseCrossValidator):
             raise ValueError("The 'X' parameter should not be None.")
         test_size, train_size = self._validate_window_sizes()
         X, y = sku.indexable(X, y)
-        n_samples = X.shape[0]
+        n_samples = _num_samples(X)
 
         if self.freq is None:
             _validate_observation_count(
@@ -378,7 +379,7 @@ class WalkForward(sks.BaseCrossValidator):
                 train_size=train_size,  # ty: ignore[invalid-argument-type]
                 purged_size=self.purged_size,
             )
-            n = n_samples - train_size - self.purged_size
+            n = n_samples - train_size - self.purged_size  # ty: ignore[unsupported-operator]
 
             if self.reduce_test and n % test_size != 0:
                 return n // test_size + 1
