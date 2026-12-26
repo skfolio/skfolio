@@ -268,10 +268,10 @@ def _check_method_params(
 
     axis : int, default=0
         The axis along which `X` will be sub-sampled. `axis=0` will select rows while
-        `axis=1` will select columns. With `axis=1`, one-dimensional metadata has one
-        value per observation and is returned unchanged. Ragged observation
-        sequences are also preserved because they have no shared asset axis.
-        Rectangular metadata with more dimensions must have one column per asset.
+        `axis=1` will select columns. With `axis=1`, only metadata with one column
+        per asset is sliced. Other metadata, such as one-dimensional sample weights,
+        factor returns or ragged observation sequences, is returned unchanged. When
+        both have column names, metadata sharing none with `X` is also unchanged.
 
     Returns
     -------
@@ -300,7 +300,16 @@ def _check_method_params(
                 except ValueError:
                     # Ragged observation payloads have no shared asset axis.
                     continue
-            if param_value.ndim < 2:
+            if param_value.ndim < 2 or param_value.shape[1] != np.shape(X)[1]:
+                continue
+            asset_names = get_feature_names(X)
+            names = get_feature_names(param_value)
+            if (
+                asset_names is not None
+                and names is not None
+                and not np.isin(names, asset_names).any()
+            ):
+                # As many columns as assets, but none of them is an asset.
                 continue
 
         method_params_validated[param_key] = safe_indexing(

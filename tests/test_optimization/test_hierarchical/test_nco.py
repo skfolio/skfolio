@@ -5,7 +5,7 @@ import pandas as pd
 import pytest
 import sklearn.cluster as skc
 import sklearn.model_selection as sks
-from sklearn import config_context
+from sklearn import clone, config_context
 
 from skfolio import RiskMeasure
 from skfolio.cluster import HierarchicalClustering, LinkageMethod
@@ -15,7 +15,7 @@ from skfolio.optimization import EqualWeighted
 from skfolio.optimization.convex import MeanRisk, ObjectiveFunction
 from skfolio.optimization.hierarchical import NestedClustersOptimization
 from skfolio.population import Population
-from skfolio.prior import EmpiricalPrior
+from skfolio.prior import EmpiricalPrior, TimeSeriesFactorModel
 
 
 def test_nco_hierarchical_clustering(X_medium, linkage_method):
@@ -274,6 +274,32 @@ def test_metadata_routing(X_medium, implied_vol, implied_vol_medium):
     assert model.inner_estimators_[
         0
     ].prior_estimator_.covariance_estimator_.r2_scores_.shape == (5,)
+
+
+@pytest.mark.parametrize("n_factors", [2, 6, 8])
+def test_nco_keeps_all_factors(n_factors):
+    rng = np.random.default_rng(0)
+    factors = pd.DataFrame(rng.normal(0.0005, 0.01, (120, n_factors)))
+    factors.columns = [f"F{i}" for i in range(n_factors)]
+    loadings = rng.normal(0.5, 0.3, (n_factors, 6))
+    X = pd.DataFrame(
+        factors.to_numpy() @ loadings + rng.normal(0.0, 0.005, (120, 6)),
+        columns=list("ABCDEF"),
+    )
+    with config_context(enable_metadata_routing=True):
+        inner_estimator = MeanRisk(prior_estimator=TimeSeriesFactorModel())
+        model = NestedClustersOptimization(
+            inner_estimator=inner_estimator,
+            outer_estimator=EqualWeighted(),
+            clustering_estimator=HierarchicalClustering(max_clusters=2),
+            cv="ignore",
+        ).fit(X, factors=factors)
+        assert model.inner_estimators_
+        for inner in model.inner_estimators_:
+            expected = clone(inner_estimator).fit(
+                X[inner.feature_names_in_], factors=factors
+            )
+            np.testing.assert_allclose(inner.weights_, expected.weights_)
 
 
 def test_nco_with_y_and_cv():

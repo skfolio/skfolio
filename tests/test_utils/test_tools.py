@@ -72,6 +72,34 @@ def test_check_method_params_slices_mixed_metadata(container, columns):
     )
 
 
+@pytest.mark.parametrize("n_factors", [2, 5])
+@pytest.mark.parametrize("container", [np.asarray, pd.DataFrame, list, sp.csr_array])
+def test_check_method_params_keeps_all_factors(container, n_factors):
+    X = np.arange(24).reshape(6, 4)
+    factors = np.arange(6.0 * n_factors).reshape(6, n_factors)
+    params = {"factors": container(factors.tolist())}
+
+    selected = _check_method_params(X, params, indices=np.array([1, 0]), axis=1)
+    assert np.shape(selected["factors"]) == (6, n_factors)
+
+    train = np.array([5, 2, 0])
+    fitted = _check_method_params(X, selected, indices=train)["factors"]
+    fitted = fitted.toarray() if sp.issparse(fitted) else np.asarray(fitted)
+    np.testing.assert_array_equal(fitted, factors[train])
+
+
+def test_check_method_params_uses_names_when_factors_match_n_assets():
+    X = pd.DataFrame(np.arange(24.0).reshape(6, 4), columns=list("ABCD"))
+    params = {"factors": X.set_axis(list("WXYZ"), axis=1), "asset_metadata": X + 0.5}
+    columns = np.array([3, 1])
+
+    selected = _check_method_params(X, params, indices=columns, axis=1)
+    pd.testing.assert_frame_equal(selected["factors"], params["factors"])
+    pd.testing.assert_frame_equal(
+        selected["asset_metadata"], params["asset_metadata"].iloc[:, columns]
+    )
+
+
 @pytest.mark.parametrize("axis", [0, 1])
 def test_check_method_params_preserves_non_sample_metadata(axis):
     X = np.arange(24).reshape(6, 4)
