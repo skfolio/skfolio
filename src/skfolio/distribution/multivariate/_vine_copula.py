@@ -137,7 +137,9 @@ class VineCopula(BaseMultivariateDist):
         the input `X` of the `fit` method must be a DataFrame with the assets names in
         columns. Assets marked as central are forced to occupy central positions in the
         vine, leading to C-like or clustered structure. This is needed for conditional
-        sampling, where the conditioning assets should be central nodes.
+        sampling, where the conditioning assets should be central nodes. Set it to
+        exactly the assets you condition on: the vine may not allow conditioning on
+        only some of the central assets.
 
         For example:
 
@@ -572,7 +574,9 @@ class VineCopula(BaseMultivariateDist):
             **Important:** When using conditional sampling, it is recommended that the
             assets you condition on are set as central during the vine copula
             construction. This can be specified via the `central_assets` parameter in
-            the vine copula instantiation.
+            the vine copula instantiation. Any single asset can be conditioned on, but
+            several assets that are not exactly the central ones may not be compatible
+            with the vine structure, in which case a warning is raised.
 
         Returns
         -------
@@ -590,6 +594,7 @@ class VineCopula(BaseMultivariateDist):
 
         # Determine sampling order based on vine structure.
         sampling_order = self._sampling_order(conditioning_vars=conditioning_vars)
+        self._warn_conditioning(conditioning_vars, sampling_order)
 
         # Generate independent Uniform(0,1) samples for non-conditioned nodes.
         X_rand = rng.random(size=(n_assets - len(conditioning_vars), n_samples))
@@ -771,22 +776,10 @@ class VineCopula(BaseMultivariateDist):
             name="conditioning",
         )
 
-        missing_central_vars = set(conditioning_vars).difference(self.central_assets_)
-
         if len(conditioning_vars) >= n_assets:
             raise ValueError(
                 "`conditioning` must be provided for strictly fewer assets "
                 "than the total."
-            )
-
-        if missing_central_vars:
-            warnings.warn(
-                "When performing conditional sampling, it is recommended to set "
-                "conditioning assets as central during Vine Copula construction. "
-                "The following conditioning assets were not set as central: "
-                f"{missing_central_vars}. "
-                "This can be achieved by using the `central_assets` parameter.",
-                stacklevel=2,
             )
 
         for var, value in zip(conditioning_vars, conditioning.values(), strict=True):
@@ -863,6 +856,43 @@ class VineCopula(BaseMultivariateDist):
 
         return rng, set(conditioning_vars), conditioning_clean, uniform_cond_samples
 
+    def _warn_conditioning(
+        self,
+        conditioning_vars: set[int],
+        sampling_order: list[tuple[RootNode | ChildNode, bool | None]],
+    ) -> None:
+        """Warn when the vine structure is not suited to the conditioning variables.
+
+        The samples follow the conditional distribution only if the conditioning
+        variables are sampled first: a variable sampled before one of them does not
+        depend on its conditioning value.
+        """
+        first_vars = {
+            node.ref if isinstance(node, RootNode) else node.get_var(is_left)
+            for node, is_left in sampling_order[: len(conditioning_vars)]
+        }
+        if first_vars != conditioning_vars:
+            warnings.warn(
+                "The structure of the fitted Vine Copula does not allow sampling the "
+                "other assets conditionally on all the conditioning assets "
+                f"{conditioning_vars}: the samples do not follow the conditional "
+                "distribution. Refit the Vine Copula with `central_assets` set to "
+                "exactly these assets.",
+                stacklevel=3,
+            )
+            return
+
+        missing_central_vars = conditioning_vars.difference(self.central_assets_)
+        if missing_central_vars:
+            warnings.warn(
+                "When performing conditional sampling, it is recommended to set "
+                "conditioning assets as central during Vine Copula construction. "
+                "The following conditioning assets were not set as central: "
+                f"{missing_central_vars}. "
+                "This can be achieved by using the `central_assets` parameter.",
+                stacklevel=3,
+            )
+
     def _sampling_order(
         self, conditioning_vars: set[int] | None = None
     ) -> list[tuple[RootNode | ChildNode, bool | None]]:
@@ -920,8 +950,7 @@ class VineCopula(BaseMultivariateDist):
             visited: set[Edge] = set()
             prev_visited: set[Edge] = set()
             while remaining:
-                selected = []
-                costs = []
+                candidates = []
                 for edge in remaining:
                     c1 = len(edge.node1.edges - prev_visited) == 1
                     c2 = len(edge.node2.edges - prev_visited) == 1
@@ -935,19 +964,29 @@ class VineCopula(BaseMultivariateDist):
                             )
                         else:
                             is_left = c1
-                        costs.append(
-                            conditioning_counts[
-                                -1, edge.cond_sets.conditioned[0 if is_left else 1]
-                            ]
-                        )
-                        selected.append((edge.ref_node, is_left))
-                        visited.add(edge)
+                        var = edge.cond_sets.conditioned[0 if is_left else 1]
+                        candidates.append((edge, is_left, var))
+
+                # Keep the conditioning variables for last, so that they are sampled
+                # first. Eliminating a variable never prevents another one from being
+                # eliminated later, so this finds such an order whenever there is one.
+                selected = [
+                    candidate
+                    for candidate in candidates
+                    if candidate[2] not in conditioning_vars
+                ] or candidates
+
+                visited.update(edge for edge, _, _ in selected)
                 remaining = [x for x in remaining if x not in visited]
+                edge, is_left, _ = selected[-1]
+
                 # Sort selected nodes by cost and add to sampling order.
-                ordered_selected = sorted(
-                    zip(costs, selected, strict=True), key=lambda pair: pair[0]
+                selected.sort(
+                    key=lambda candidate: conditioning_counts[-1, candidate[2]]
                 )
-                sampling_order.extend(node for _, node in ordered_selected)
+                sampling_order.extend(
+                    (edge.ref_node, is_left) for edge, is_left, _ in selected
+                )
                 prev_visited = visited.copy()
 
         # Marginalization: Peeling off the tree level by level.
