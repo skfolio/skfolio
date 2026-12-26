@@ -90,6 +90,7 @@ Functions
     measures.expected_max_sharpe_ratio
     measures.probabilistic_sharpe_ratio
     measures.deflated_sharpe_ratio
+    measures.autocorrelation_adjusted_sharpe_ratio
 
 .. _portfolio_ref:
 
