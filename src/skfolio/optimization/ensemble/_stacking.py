@@ -344,6 +344,10 @@ class StackingOptimization(BaseOptimization, BaseComposition):
             check_type=BaseOptimization,
         )
 
+        # Record the asset schema for every `cv` option, including "prefit" and
+        # "ignore", so that `predict` can validate it. Let the estimators validate X.
+        _ = skv.validate_data(self, X, skip_check_array=True)
+
         if self.cv == "prefit":
             self.estimators_ = []
             for estimator in all_estimators:

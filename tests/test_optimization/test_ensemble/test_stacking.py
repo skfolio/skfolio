@@ -10,7 +10,12 @@ from sklearn.exceptions import NotFittedError
 from skfolio import RiskMeasure
 from skfolio.model_selection import CombinatorialPurgedCV
 from skfolio.moments import ImpliedCovariance
-from skfolio.optimization import EqualWeighted, MeanRisk, StackingOptimization
+from skfolio.optimization import (
+    EqualWeighted,
+    InverseVolatility,
+    MeanRisk,
+    StackingOptimization,
+)
 from skfolio.prior import EmpiricalPrior, TimeSeriesFactorModel
 
 
@@ -252,3 +257,58 @@ def test_stacking_cv_with_y(X_tiny):
     )
     model.fit(X_tiny, y)
     np.testing.assert_almost_equal(np.sum(model.weights_), 1.0)
+
+
+@pytest.mark.parametrize("cv", ["prefit", "ignore", 3])
+def test_stacking_validates_prediction_assets(X_tiny, cv):
+    estimators = [("ew", EqualWeighted()), ("iv", InverseVolatility())]
+    if cv == "prefit":
+        estimators = [(name, est.fit(X_tiny)) for name, est in estimators]
+    model = StackingOptimization(
+        estimators=estimators, final_estimator=EqualWeighted(), cv=cv
+    )
+    model.fit(X_tiny)
+
+    assert model.n_features_in_ == X_tiny.shape[1]
+    np.testing.assert_array_equal(model.feature_names_in_, X_tiny.columns)
+    np.testing.assert_allclose(
+        model.predict(X_tiny).returns, X_tiny.to_numpy() @ model.weights_
+    )
+    # The weights must not be applied to reordered or missing assets.
+    for X_invalid in (X_tiny.iloc[:, ::-1], X_tiny.iloc[:, :-1]):
+        with pytest.raises(ValueError, match="feature names should match"):
+            model.predict(X_invalid)
+
+
+@pytest.mark.parametrize("cv", ["prefit", "ignore", 3])
+def test_stacking_validates_prediction_assets_without_names(X_tiny, cv):
+    X = X_tiny.to_numpy()
+    estimators = [("ew", EqualWeighted()), ("iv", InverseVolatility())]
+    if cv == "prefit":
+        estimators = [(name, est.fit(X)) for name, est in estimators]
+    model = StackingOptimization(
+        estimators=estimators, final_estimator=EqualWeighted(), cv=cv
+    )
+    model.fit(X)
+
+    assert model.n_features_in_ == X.shape[1]
+    assert not hasattr(model, "feature_names_in_")
+    with pytest.raises(ValueError, match="expecting 6 features"):
+        model.predict(X[:, :-1])
+
+
+def test_stacking_refit_updates_assets(X_tiny):
+    model = StackingOptimization(
+        estimators=[("ew", EqualWeighted()), ("iv", InverseVolatility())],
+        final_estimator=EqualWeighted(),
+        cv=3,
+    )
+    model.fit(X_tiny)
+
+    X_new = X_tiny.iloc[:, [4, 2, 0]]
+    model.set_params(cv="ignore").fit(X_new)
+
+    np.testing.assert_array_equal(model.feature_names_in_, X_new.columns)
+    np.testing.assert_allclose(
+        model.predict(X_new).returns, X_new.to_numpy() @ model.weights_
+    )
