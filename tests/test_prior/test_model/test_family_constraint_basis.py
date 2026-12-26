@@ -766,3 +766,43 @@ def test_stack_family_full_indices_returns_empty_array_without_families():
     stacked = _stack_family_full_indices(())
     assert stacked.dtype == int
     assert stacked.shape == (0,)
+
+
+class TestEmptyFactorDirections:
+    """Directions of the reduced basis that carry the returns of empty factors."""
+
+    @staticmethod
+    def _directions(mask):
+        """Three assets, one per country, with C dropped and ratios 3 and 4."""
+        mask = np.array(mask, dtype=bool)
+        basis = FamilyConstraintBasis(
+            n_full_factors=4,
+            family_constraints=(FamilyConstraint("country", np.array([1, 2, 3]), 2),),
+            constraint_ratios=np.tile([3.0, 4.0], (len(mask), 1)),
+        )
+        exposures = np.column_stack([np.ones(3), np.eye(3)])
+        return basis._empty_factor_directions(
+            np.tile(exposures, (len(mask), 1, 1)), mask
+        )
+
+    def test_directions(self):
+        directions = self._directions(
+            [[1, 1, 1], [0, 1, 1], [1, 1, 0], [0, 1, 0], [0, 0, 0]]
+        )
+
+        # One row per country. Columns are the market, A and B.
+        none, only_a, only_b = [0, 0, 0], [0, 1, 0], [0, 0, 1]
+        expected = [
+            [none, none, none],
+            [only_a, none, none],
+            # The return of C is -(3 * A + 4 * B)
+            [none, none, [0, 0.6, 0.8]],
+            # The return of A is zero, so C only depends on B
+            [only_a, none, only_b],
+            # The returns of A and B are zero, so C is zero as well
+            [only_a, only_b, none],
+        ]
+        np.testing.assert_allclose(directions, expected)
+
+    def test_no_direction_without_empty_factor(self):
+        assert self._directions([[1, 1, 1], [1, 1, 1]]).shape == (2, 0, 3)

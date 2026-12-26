@@ -318,8 +318,8 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
             Unlike factor exposures, which are typically winsorized and standardized
             by the exposure estimators, asset returns enter the cross-sectional
             regression unadjusted. Cleaning return data errors is an upstream
-            responsibility, since the same returns drive benchmark weights, realized
-            performance and downstream optimization. Winsorizing legitimate extreme
+            responsibility, since the same returns drive realized performance and
+            downstream optimization. Winsorizing legitimate extreme
             returns would break the reconciliation of
             :math:`R = B\,f + \epsilon` and understate idiosyncratic risk for
             heavy-tailed assets; outlier influence is instead limited through
@@ -366,6 +366,11 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
         The model removes one redundant factor and rewrites the family exposures in
         an equivalent full-rank basis. If `factor_to_drop` is `None`, the redundant
         factor is selected automatically to improve numerical conditioning.
+
+        When no asset with a positive regression weight has exposure to a constrained
+        factor at a given observation, for example when a whole country is on holiday,
+        the return of that factor is set to zero and the constraint applies to the other
+        factors of the family.
 
         The same full-rank basis is used by downstream factor-level estimators, such
         as the factor prior and covariance estimator.
@@ -1212,8 +1217,12 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
                 )
             )
             lagged_basis = basis.with_constraint_ratios(lagged_constraint_ratios)
+            lagged_exposures, _, self._buffer_exposures = _lag_with_buffer(
+                exposures, self._buffer_exposures, self.exposure_lag
+            )
         else:
             lagged_basis = None
+            lagged_exposures = lagged_exposures_reduced
 
         # The market cap used for regression weighting is lagged like the exposures.
         # The current observation cap is endogenous to the regressand so weighting
@@ -1282,6 +1291,8 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
         idio_returns, factor_returns_reduced, regression_weights = (
             self._cross_sectional_regression(
                 lagged_exposures=lagged_exposures_reduced,
+                lagged_full_exposures=lagged_exposures,
+                lagged_basis=lagged_basis,
                 asset_returns=asset_returns,
                 lagged_market_cap=lagged_market_cap,
                 regression_eligible_mask=regression_eligible_mask,
@@ -1368,6 +1379,8 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
         factor_mu_reduced, orthogonal_alpha = self._decompose_alpha(
             alpha=alpha,
             exposure=exposures_reduced[[-1]],
+            full_exposure=exposures[[-1]],
+            basis=basis[-1] if basis is not None else None,
             regression_weights=regression_weights[[-1]],
             routed_params=routed_params.cs_regressor.fit,
         )
@@ -2165,6 +2178,7 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
         # Buffers carrying the last `exposure_lag` rows across partial_fit calls,
         # used to lag exposures, family-constraint ratios and market cap at batch
         # boundaries
+        self._buffer_exposures = None
         self._buffer_exposures_reduced = None
         self._buffer_constraint_ratios = None
         self._buffer_market_cap = None
@@ -2186,13 +2200,13 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
         """Compute benchmark_weights and add it as a field in characteristics for
         sub-estimators.
         """
-        benchmark_weight_mask = (
-            np.isfinite(characteristics[_RETURNS]) & characteristics.estimation_mask
-        )
+        # A missing return does not remove an asset from the benchmark. Otherwise, a
+        # country on holiday would shift the exposures centered with these weights and
+        # would drop out of the family constraints of the next regression.
         benchmark_weights = _cap_weights_from_mask(
             self.benchmark_mcap_power,
             market_cap=characteristics[_MARKET_CAP] if self._need_market_cap else None,
-            weight_mask=benchmark_weight_mask,
+            weight_mask=characteristics.estimation_mask,
         )
         # Attach benchmark weights for sub_estimators. The panel is a shallow copy from
         # _validate_data, so the user-provided AssetPanel is not mutated.
@@ -2424,6 +2438,8 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
     def _cross_sectional_regression(
         self,
         lagged_exposures: FloatArray,
+        lagged_full_exposures: FloatArray,
+        lagged_basis: FamilyConstraintBasis | None,
         asset_returns: FloatArray,
         lagged_market_cap: FloatArray | None,
         regression_eligible_mask: BoolArray,
@@ -2437,6 +2453,12 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
         ----------
         lagged_exposures : ndarray of shape (n_observations, n_assets, n_factors)
             Lagged exposures.
+
+        lagged_full_exposures : ndarray of shape (n_observations, n_assets, n_full_factors)
+            Lagged exposures before applying the family constraints.
+
+        lagged_basis : FamilyConstraintBasis or None
+            Lagged family-constraint basis. `None` without family constraints.
 
         asset_returns : ndarray of shape (n_observations, n_assets)
             Asset returns aligned with `lagged_exposures`.
@@ -2479,11 +2501,14 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
         )
 
         # First pass regression
-        self.cs_regressor_.fit(
-            X=lagged_exposures,
+        _fit_cs_regressor(
+            self.cs_regressor_,
+            exposures=lagged_exposures,
             y=asset_returns,
             cs_weights=weights_mcap,
-            **routed_params,
+            full_exposures=lagged_full_exposures,
+            basis=lagged_basis,
+            routed_params=routed_params,
         )
         idio_returns = asset_returns - self.cs_regressor_.predict(lagged_exposures)
 
@@ -2553,11 +2578,14 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
         regression_weights = np.where(regression_eligible_mask, regression_weights, 0.0)
 
         # Second-pass regression with blended weights
-        self.cs_regressor_.fit(
-            X=lagged_exposures,
+        _fit_cs_regressor(
+            self.cs_regressor_,
+            exposures=lagged_exposures,
             y=asset_returns,
             cs_weights=regression_weights,
-            **routed_params,
+            full_exposures=lagged_full_exposures,
+            basis=lagged_basis,
+            routed_params=routed_params,
         )
         idio_returns = asset_returns - self.cs_regressor_.predict(lagged_exposures)
 
@@ -3060,6 +3088,8 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
         self,
         alpha: FloatArray,
         exposure: FloatArray,
+        full_exposure: FloatArray,
+        basis: FamilyConstraintBasis | None,
         regression_weights: FloatArray,
         routed_params: dict,
     ) -> tuple[FloatArray, FloatArray]:
@@ -3079,6 +3109,12 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
 
         exposure : ndarray of shape (1, n_assets, n_factors)
             Latest factor exposures (single observation).
+
+        full_exposure : ndarray of shape (1, n_assets, n_full_factors)
+            Latest factor exposures before applying the family constraints.
+
+        basis : FamilyConstraintBasis or None
+            Latest family-constraint basis. `None` without family constraints.
 
         regression_weights : ndarray of shape (1, n_assets)
             Latest regression weights.
@@ -3113,11 +3149,14 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
             return np.zeros(n_factors), np.zeros(n_assets)
 
         reg = sk.clone(self.cs_regressor_)
-        reg.fit(
-            X=exposure,
+        _fit_cs_regressor(
+            reg,
+            exposures=exposure,
             y=alpha.reshape(1, -1),
             cs_weights=regression_weights,
-            **routed_params,
+            full_exposures=full_exposure,
+            basis=basis,
+            routed_params=routed_params,
         )
 
         factor_mu = reg.coef_[0]
@@ -3413,6 +3452,76 @@ def _assemble_asset_return_scenarios(
         sample_weight = sample_weight / total_weight
 
     return asset_return_scenarios, sample_weight
+
+
+def _fit_cs_regressor(
+    cs_regressor: BaseCSLinearModel,
+    exposures: FloatArray,
+    y: FloatArray,
+    cs_weights: FloatArray,
+    full_exposures: FloatArray,
+    basis: FamilyConstraintBasis | None,
+    routed_params: dict,
+) -> None:
+    """Fit the cross-sectional regressor with a zero return for empty factors.
+
+    A constrained factor is empty when no asset with a positive weight has exposure to
+    it, for example a country closed for a holiday. Only the family constraint involves
+    its return, so the regression alone cannot determine it. Setting it to zero makes
+    the constraint hold over the other factors of the family.
+
+    The directions that carry the empty factor returns are projected out of the
+    exposures and of the fitted coefficients. An artificial asset with a zero return
+    along each of them keeps the design at full rank.
+
+    Parameters
+    ----------
+    cs_regressor : BaseCSLinearModel
+        Cross-sectional linear regressor, fitted in-place.
+
+    exposures : ndarray of shape (n_observations, n_assets, n_factors)
+        Factor exposures in the reduced basis.
+
+    y : ndarray of shape (n_observations, n_assets)
+        Target values.
+
+    cs_weights : ndarray of shape (n_observations, n_assets)
+        Regression weights.
+
+    full_exposures : ndarray of shape (n_observations, n_assets, n_full_factors)
+        Factor exposures before applying the family constraints.
+
+    basis : FamilyConstraintBasis or None
+        Family-constraint basis. `None` without family constraints.
+
+    routed_params : dict
+        Metadata-routed parameters for the cross-sectional regressor. They do not cover
+        the artificial assets, so they cannot have one value per asset.
+    """
+    directions = (
+        basis._empty_factor_directions(full_exposures, mask=cs_weights > 0)
+        if basis is not None
+        else None
+    )
+    if directions is None or directions.shape[1] == 0:
+        cs_regressor.fit(X=exposures, y=y, cs_weights=cs_weights, **routed_params)
+        return
+
+    _, n_directions, n_factors = directions.shape
+    projector = np.eye(n_factors) - directions.transpose(0, 2, 1) @ directions
+    # The artificial assets have a tiny weight, because their zero residuals would
+    # otherwise affect estimators such as `HuberRegressor`, which fit a residual scale
+    mean_weight = cs_weights.mean(axis=1, keepdims=True)
+    artificial_weights = 1e-6 * mean_weight * directions.any(axis=2)
+
+    cs_regressor.fit(
+        X=np.concatenate([exposures @ projector, directions], axis=1),
+        y=np.pad(y, ((0, 0), (0, n_directions))),
+        cs_weights=np.concatenate([cs_weights, artificial_weights], axis=1),
+        **routed_params,
+    )
+    cs_regressor.coef_ = np.einsum("tij,tj->ti", projector, cs_regressor.coef_)
+    cs_regressor.n_valid_assets_ = np.sum(cs_weights > 0, axis=1)
 
 
 def _neutralize_exposures(
