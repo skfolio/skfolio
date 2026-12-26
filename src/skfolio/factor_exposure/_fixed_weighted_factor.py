@@ -298,7 +298,9 @@ class FixedWeightedFactor(BaseFactorExposure, BaseDescriptorComposition):
             np.add(weighted_scores, contribution, out=weighted_scores, where=valid)
 
         composite = safe_divide(weighted_scores, w_sum, fill_value=np.nan)
-        composite[w_sum < self.min_coverage] = np.nan
+        # The tolerance absorbs rounding errors in the sum of the valid weights
+        min_weight = (self.min_coverage - 1e-12) * self.descriptor_weights_.sum()
+        composite[w_sum < min_weight] = np.nan
         return composite
 
     def _reset(self) -> None:

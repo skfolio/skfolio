@@ -153,6 +153,38 @@ class TestFixedWeights:
         assert np.isnan(alphas[:, 0]).all()
         assert np.isfinite(alphas[:, 1:]).all()
 
+    @pytest.mark.parametrize(
+        ("weights", "missing", "min_coverage", "covered"),
+        [
+            ([0.1] * 10, None, 1.0, True),  # The running sum is less than 1
+            ([0.1, 0.2, 0.7], 1, 0.8, True),  # 0.1 + 0.7 < 0.8
+            ([1 - 1e-6, 1e-6], 1, 1.0, False),
+        ],
+    )
+    def test_min_coverage_at_threshold(
+        self, alpha_deterministic_panel, weights, missing, min_coverage, covered
+    ):
+        """Rounding errors in the weights do not mask covered cells."""
+        panel = alpha_deterministic_panel.copy(deep=True)
+        names = [f"signal_{i}" for i in range(len(weights))]
+        for i, name in enumerate(names):
+            panel[name] = panel["signal"].copy()
+            if i == missing:
+                panel[name][:] = np.nan
+        model = FixedWeightedAlpha(
+            descriptors=[(name, Passthrough(name)) for name in names],
+            weights=weights,
+            forecast_scale=1.0,
+            min_coverage=min_coverage,
+            outlier_transformer="passthrough",
+            scoring_transformer="passthrough",
+        )
+
+        alphas = model.fit_transform(panel)
+
+        expected = panel["signal"] if covered else np.full_like(alphas, np.nan)
+        np.testing.assert_allclose(alphas, expected)
+
     def test_scoring_transformer_applies_within_groups(self, alpha_deterministic_panel):
         """Composite scores can be standardized within categorical groups."""
         panel = alpha_deterministic_panel.copy(deep=True)

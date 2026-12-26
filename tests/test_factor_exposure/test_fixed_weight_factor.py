@@ -124,6 +124,38 @@ def test_min_coverage_masks_low_coverage_cells(simple_panel):
     )
 
 
+@pytest.mark.parametrize(
+    ("weights", "missing", "min_coverage", "covered"),
+    [
+        (None, None, 1.0, True),  # Six weights of 1/6 add up to less than 1
+        ([0.1, 0.2, 0.7], 1, 0.8, True),  # 0.1 + 0.7 < 0.8
+        ([0.333333, 0.333333, 0.333333], None, 1.0, True),
+        ([1 - 1e-6, 1e-6], 1, 1.0, False),
+    ],
+)
+def test_min_coverage_at_threshold(
+    simple_panel, weights, missing, min_coverage, covered
+):
+    """Rounding errors in the weights do not mask covered cells."""
+    names = [f"signal_{i}" for i in range(6 if weights is None else len(weights))]
+    for i, name in enumerate(names):
+        simple_panel[name] = simple_panel["market_cap"].copy()
+        if i == missing:
+            simple_panel[name][:] = np.nan
+    factor = FixedWeightedFactor(
+        descriptors=[(name, Passthrough(name)) for name in names],
+        weights=weights,
+        min_coverage=min_coverage,
+        outlier_transformer="passthrough",
+        scoring_transformer="passthrough",
+    )
+
+    result = factor.fit_transform(simple_panel)
+
+    expected = simple_panel["market_cap"] if covered else np.full_like(result, np.nan)
+    np.testing.assert_allclose(result, expected)
+
+
 def test_non_finite_descriptor_values_are_excluded(simple_panel):
     """Test that NaN and infinite descriptor values are excluded from composites."""
     simple_panel["market_cap"][0, 0] = np.inf
