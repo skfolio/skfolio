@@ -36,10 +36,12 @@ class SelectNonExpiring(skf.SelectorMixin, skb.BaseEstimator):
 
     Parameters
     ----------
-    expiration_dates : dict[str, dt.datetime | pd.Timestamp], optional
+    expiration_dates : dict[str, dt.datetime | pd.Timestamp | None], optional
         Dictionary with asset names as keys and expiration dates as values.
         Used to check if each asset expires within the date offset.
-        Assets with no expiration date will be retained by default.
+        Assets with no expiration date will be retained by default. This includes
+        assets that are not in the dictionary and assets whose date is missing
+        (`None` or `NaT`).
 
     expiration_lookahead : pd.offsets.BaseOffset | dt.timedelta, optional
         The lookahead period after the end of the dataset within which assets with
@@ -97,7 +99,7 @@ class SelectNonExpiring(skf.SelectorMixin, skb.BaseEstimator):
 
     def __init__(
         self,
-        expiration_dates: dict[str, dt.datetime | pd.Timestamp] | None = None,
+        expiration_dates: dict[str, dt.datetime | pd.Timestamp | None] | None = None,
         expiration_lookahead: pd.offsets.BaseOffset | dt.timedelta | None = None,
     ) -> None:
         self.expiration_dates = expiration_dates
@@ -139,8 +141,7 @@ class SelectNonExpiring(skf.SelectorMixin, skb.BaseEstimator):
         # Missing dates represent non-expiring assets and need no timezone comparison.
         self.to_keep_ = np.array(
             [
-                asset not in self.expiration_dates
-                or self.expiration_dates[asset] > cutoff_date
+                pd.isna(date := self.expiration_dates.get(asset)) or date > cutoff_date
                 for asset in X.columns
             ]
         )
