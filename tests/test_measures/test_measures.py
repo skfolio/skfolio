@@ -1138,6 +1138,20 @@ def test_entropic_risk_measure_tiny_relative_weight(two_dimensional):
     np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-15)
 
 
+def test_entropic_risk_measure_weight_normalization_underflow():
+    # The probability of the loss rounds to zero in float64, but its exponential
+    # term dominates the gain by a factor of exp(3000) * 1e-400.
+    returns = np.array([-0.02, 0.01])
+    weights = np.array([1e-200, 1e200])
+    theta, beta = 1e-5, 0.95
+    expected = 0.02 + theta * (-400 * np.log(10.0) - np.log1p(-beta))
+
+    actual = skm.entropic_risk_measure(
+        returns, theta=theta, beta=beta, sample_weight=weights
+    )
+    np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-15)
+
+
 @pytest.mark.parametrize("sample_weight", [None, [1.0, 2.0]])
 @pytest.mark.parametrize("two_dimensional", [False, True])
 def test_entropic_risk_measure_without_usable_returns(sample_weight, two_dimensional):
