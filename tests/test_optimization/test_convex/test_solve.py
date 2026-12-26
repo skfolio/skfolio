@@ -33,7 +33,7 @@ from skfolio.prior import ReturnDistribution
             False,
         ),
         (cp.SOLVER_ERROR, "Solver 'CLARABEL' failed", False),
-        (cp.USER_LIMIT, "Solver 'CLARABEL' failed", False),
+        (cp.USER_LIMIT, "reached its iteration or time limit", False),
         (None, "Solver 'CLARABEL' failed", False),
     ],
 )
@@ -81,6 +81,66 @@ def test_usable_nonoptimal_solution_warns(solve_kwargs, monkeypatch, status):
     with pytest.warns(UserWarning, match="Solution may be inaccurate"):
         weights, _ = _solve(**solve_kwargs)
     np.testing.assert_allclose(weights, [0.5, 0.5], atol=1e-8)
+
+
+@pytest.mark.parametrize("min_return", [None, [0.0, 1e-5]])
+@pytest.mark.parametrize(
+    "params",
+    [
+        # One of the weights is -0.23.
+        dict(
+            risk_measure=RiskMeasure.CVAR,
+            objective_function=ObjectiveFunction.MAXIMIZE_RATIO,
+            solver_params={"max_iter": 1},
+        ),
+        # One of the weights is -0.38, but the scaled constraint violations are small.
+        dict(
+            risk_measure=RiskMeasure.EVAR,
+            scale_constraints=1e-4,
+            solver_params={"max_iter": 2},
+        ),
+    ],
+)
+def test_solver_limit_with_violated_constraints_is_rejected(params, min_return):
+    returns = np.random.default_rng(0).normal(5e-4, 0.01, (100, 3))
+    model = MeanRisk(min_return=min_return, **params)
+    with pytest.raises(ConvexOptimizationError, match="iteration or time limit"):
+        model.fit(returns)
+
+
+@pytest.mark.parametrize("scale", [1e-2, 1e2])
+@pytest.mark.parametrize("factor", [1e-2, 1e2])
+@pytest.mark.parametrize("budget_error,is_usable", [(5e-4, True), (5e-2, False)])
+def test_solver_limit_tolerance_applies_to_final_weights(
+    monkeypatch, scale, factor, budget_error, is_usable
+):
+    w = cp.Variable(2)
+    problem = cp.Problem(
+        cp.Minimize(cp.sum_squares(w)), [cp.sum(w) * scale == factor * scale]
+    )
+    final_weights = np.array([0.5, 0.5 + budget_error])
+
+    def solve(**kwargs):
+        w.save_value(final_weights * factor)
+        problem._status = cp.USER_LIMIT
+
+    monkeypatch.setattr(problem, "solve", solve)
+    expectation = (
+        pytest.warns(UserWarning, match="Solution may be inaccurate")
+        if is_usable
+        else pytest.raises(ConvexOptimizationError, match="iteration or time limit")
+    )
+    with expectation:
+        weights, _ = _solve(
+            w=w,
+            factor=cp.Constant(factor),
+            reporting_expressions={},
+            problem=problem,
+            solver="CLARABEL",
+            solver_params={},
+            scale_constraints=scale,
+        )
+        np.testing.assert_allclose(weights, final_weights)
 
 
 @pytest.mark.parametrize(
