@@ -133,6 +133,7 @@ Functions
     :template: function.rst
 
     portfolio.dependency_exposure
+    portfolio.discrete_allocation
 
 
 .. _population_ref:
