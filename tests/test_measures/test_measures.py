@@ -10,6 +10,7 @@ import pytest
 
 import skfolio.measures as skm
 from skfolio.datasets import load_sp500_dataset
+from skfolio.measures import autocorrelation_adjusted_sharpe_ratio
 from skfolio.preprocessing import prices_to_returns
 
 WEIGHTED_RETURN_MEASURES = [
@@ -1900,3 +1901,190 @@ def test_invalid_beta_raises(measure, beta):
 def test_valid_beta_boundaries(measure, beta):
     values = np.random.default_rng(0).normal(0.0, 0.01, size=50)
     assert not np.isnan(measure(values, beta=beta))
+
+
+@pytest.mark.parametrize(
+    "returns",
+    [
+        [0.01, 0.02, 0.03, 0.02, -0.01, -0.02, -0.01, 0.0],
+        [0.02, -0.01, 0.03, -0.02, 0.04, -0.01, 0.03, -0.02],
+    ],
+)
+def test_autocorrelation_adjusted_sharpe_ratio(returns):
+    returns = np.asarray(returns)
+    q = 3
+    risk_free_rate = 0.001
+    n = len(returns)
+
+    centered = returns - returns.mean()
+    gamma_0 = np.dot(centered, centered) / (n - 1)
+
+    variance = q * gamma_0
+
+    for k in range(1, q):
+        gamma_k = np.dot(centered[k:], centered[:-k]) / (n - 1)
+        variance += 2 * (q - k) * gamma_k
+
+    expected = q * (returns.mean() - risk_free_rate) / np.sqrt(variance)
+
+    result = autocorrelation_adjusted_sharpe_ratio(
+        returns,
+        annualization_factor=q,
+        risk_free_rate=risk_free_rate,
+    )
+
+    assert isinstance(result, float)
+    np.testing.assert_allclose(result, expected)
+
+
+def test_autocorrelation_adjusted_sharpe_ratio_serial_dependence():
+    positive = np.array([0.01, 0.02, 0.03, 0.02, -0.01, -0.02, -0.01, 0.0])
+    negative = np.array([0.02, -0.01, 0.03, -0.02, 0.04, -0.01, 0.03, -0.02])
+
+    q = 3
+
+    positive_naive = np.sqrt(q) * positive.mean() / positive.std(ddof=1)
+    negative_naive = np.sqrt(q) * negative.mean() / negative.std(ddof=1)
+
+    assert autocorrelation_adjusted_sharpe_ratio(positive, q) < positive_naive
+    assert autocorrelation_adjusted_sharpe_ratio(negative, q) > negative_naive
+
+
+def test_autocorrelation_adjusted_sharpe_ratio_single_period():
+    returns = np.array([0.01, -0.02, 0.03, 0.04, -0.01])
+    risk_free_rate = 0.001
+
+    expected = (returns.mean() - risk_free_rate) / returns.std(ddof=1)
+
+    result = autocorrelation_adjusted_sharpe_ratio(
+        returns,
+        annualization_factor=1,
+        risk_free_rate=risk_free_rate,
+    )
+
+    np.testing.assert_allclose(result, expected)
+
+
+def test_autocorrelation_adjusted_sharpe_ratio_uncorrelated():
+    returns = np.array([0.03, 0.02, 0.01, 0.02])
+    q = 2
+
+    expected = np.sqrt(q) * returns.mean() / returns.std(ddof=1)
+
+    np.testing.assert_allclose(
+        autocorrelation_adjusted_sharpe_ratio(returns, q),
+        expected,
+    )
+
+
+def test_autocorrelation_adjusted_sharpe_ratio_2d():
+    returns = np.array(
+        [
+            [0.01, 0.02],
+            [0.02, -0.01],
+            [0.03, 0.03],
+            [0.02, -0.02],
+            [-0.01, 0.04],
+            [-0.02, -0.01],
+        ]
+    )
+
+    result = autocorrelation_adjusted_sharpe_ratio(
+        returns,
+        annualization_factor=3,
+    )
+
+    expected = np.array(
+        [
+            autocorrelation_adjusted_sharpe_ratio(
+                returns[:, i],
+                annualization_factor=3,
+            )
+            for i in range(returns.shape[1])
+        ]
+    )
+
+    assert isinstance(result, np.ndarray)
+    assert result.shape == (2,)
+    np.testing.assert_allclose(result, expected)
+
+
+@pytest.mark.parametrize(
+    "returns, annualization_factor",
+    [
+        ([], 1),
+        ([0.01], 1),
+        ([0.01, 0.02], 3),
+        ([0.01, 0.01, 0.01], 2),
+        ([0.0, 0.0, 0.0], 2),
+        ([0.01, np.nan, 0.03], 2),
+        ([0.01, np.inf, 0.03], 2),
+        ([0.01, -np.inf, 0.03], 2),
+    ],
+)
+def test_autocorrelation_adjusted_sharpe_ratio_edge_cases(
+    returns, annualization_factor
+):
+    result = autocorrelation_adjusted_sharpe_ratio(
+        returns,
+        annualization_factor=annualization_factor,
+    )
+
+    assert np.isnan(result)
+
+
+def test_autocorrelation_adjusted_sharpe_ratio_nan_columns():
+    returns = np.array(
+        [
+            [0.01, 0.01, 0.01],
+            [0.02, np.nan, 0.01],
+            [-0.01, 0.02, 0.01],
+            [0.03, 0.03, 0.01],
+        ]
+    )
+
+    result = autocorrelation_adjusted_sharpe_ratio(
+        returns,
+        annualization_factor=2,
+    )
+
+    assert np.isfinite(result[0])
+    assert np.isnan(result[1])
+    assert np.isnan(result[2])
+
+
+@pytest.mark.parametrize(
+    "annualization_factor",
+    [0, -1, 2.5, True, np.bool_(True)],
+)
+def test_autocorrelation_adjusted_sharpe_ratio_invalid_factor(
+    annualization_factor,
+):
+    with pytest.raises(ValueError, match="annualization_factor"):
+        autocorrelation_adjusted_sharpe_ratio(
+            [0.01, 0.02, 0.03],
+            annualization_factor=annualization_factor,
+        )
+
+
+@pytest.mark.parametrize("risk_free_rate", [np.nan, np.inf, -np.inf])
+def test_autocorrelation_adjusted_sharpe_ratio_invalid_risk_free_rate(
+    risk_free_rate,
+):
+    with pytest.raises(ValueError, match="risk_free_rate"):
+        autocorrelation_adjusted_sharpe_ratio(
+            [0.01, 0.02, 0.03],
+            annualization_factor=2,
+            risk_free_rate=risk_free_rate,
+        )
+
+
+@pytest.mark.parametrize("returns", [0.01, np.ones((3, 2, 2))])
+def test_autocorrelation_adjusted_sharpe_ratio_invalid_dimensions(
+    returns,
+):
+    with pytest.raises(ValueError, match="returns"):
+        autocorrelation_adjusted_sharpe_ratio(
+            returns,
+            annualization_factor=2,
+        )

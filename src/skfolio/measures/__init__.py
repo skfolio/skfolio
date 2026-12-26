@@ -12,6 +12,7 @@ from skfolio.measures._enums import (
     RiskMeasure,
 )
 from skfolio.measures._measures import (
+    autocorrelation_adjusted_sharpe_ratio,
     average_drawdown,
     cdar,
     correlation,
@@ -52,6 +53,7 @@ __all__ = [
     "PerfMeasure",
     "RatioMeasure",
     "RiskMeasure",
+    "autocorrelation_adjusted_sharpe_ratio",
     "average_drawdown",
     "cdar",
     "correlation",
