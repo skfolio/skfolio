@@ -98,3 +98,21 @@ def test_drop_high_correlation_after_selection():
     )
     pd.testing.assert_frame_equal(model.fit_transform(X), X[["varying"]])
     assert model.get_feature_names_out().tolist() == ["varying"]
+
+
+@pytest.mark.filterwarnings("ignore:invalid value encountered in divide")
+@pytest.mark.parametrize("absolute", [False, True])
+@pytest.mark.parametrize("order", [[0, 1, 2], [1, 0, 2], [2, 1, 0]])
+def test_drop_high_correlation_ignores_constant_asset(absolute, order):
+    """A constant asset does not change which correlated asset is removed."""
+    expected_corr = np.array([[1.0, 0.9, 0.1], [0.9, 1.0, 0.4], [0.1, 0.4, 1.0]])
+    corr_sqrt = np.linalg.cholesky(expected_corr).T
+    # Mirrored square-root rows are centered and reproduce the target correlation.
+    X = np.vstack((corr_sqrt, -corr_sqrt))[:, order]
+    # Asset 1 has the higher average correlation of the pair above the threshold.
+    expected = [asset != 1 for asset in order]
+
+    model = DropCorrelated(threshold=0.8, absolute=absolute)
+    assert model.fit(X).to_keep_.tolist() == expected
+    X = np.column_stack((X, np.zeros(len(X))))
+    assert model.fit(X).to_keep_.tolist() == [*expected, True]
