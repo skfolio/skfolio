@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v1.18.5 (2026-12-26)
+
+### Bug Fixes
+
+- **preprocessing**: Keep observations exactly at nan_threshold
+  ([#621](https://github.com/skfolio/skfolio/pull/621),
+  [`d01bb7e`](https://github.com/skfolio/skfolio/commit/d01bb7edde5156d0366fb9c246193204eeaa2067))
+
+
 ## v1.18.4 (2026-12-25)
 
 ### Bug Fixes
