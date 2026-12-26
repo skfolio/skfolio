@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 import random
+import sys
 import warnings
 from enum import auto
 from typing import overload
@@ -921,12 +922,21 @@ def sample_unique_subsets(
         )
 
     rng = random.Random(random_state)
-    ranks = rng.sample(range(total), k=n_subsets)
-    # random.sample has a special-case for range objects that avoids building a list of
-    # length M=C(n,k) and runs in O(n_subsets) time and space as opposed to
-    # `choice(total, size=n_subsets, replace=False)` which run in O(M) space and raises
-    # ArrayMemoryError for very big M.
     subsets = np.empty((n_subsets, k), dtype=int)
+    if total <= sys.maxsize:
+        ranks = rng.sample(range(total), k=n_subsets)
+    else:
+        # random.sample needs len(range(total)) to fit in a platform integer.
+        # Shuffle only the ranks we draw, moving the last remaining rank into
+        # the selected slot instead of allocating the entire population.
+        swaps: dict[int, int] = {}
+        ranks = []
+        for i in range(n_subsets):
+            last = total - i - 1
+            slot = rng.randrange(last + 1)
+            ranks.append(swaps.get(slot, slot))
+            swaps[slot] = swaps.get(last, last)
+
     for i, rank in enumerate(ranks):
         subsets[i, :] = combination_by_index(rank, n, k)
 
