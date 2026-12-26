@@ -256,3 +256,17 @@ def test_returns_nan_threshold_boundary(n_missing, dropped):
 
     expected = [0.0] if dropped else [-0.20, 0.25]
     np.testing.assert_allclose(X.iloc[:, -1], expected)
+
+
+def test_returns_nan_threshold_with_repeated_timestamps():
+    """Keep a valid quote when another quote at the same time is incomplete."""
+    index = pd.to_datetime(["09:30", "09:31", "09:31", "09:32"], format="%H:%M")
+    prices = pd.DataFrame(
+        {"A": [100.0, np.nan, 80.0, 100.0], "B": [50.0, 49.0, 50.0, 50.0]},
+        index=index,
+    )
+
+    X = prices_to_returns(X=prices, nan_threshold=0.4)
+
+    expected = pd.DataFrame({"A": [-0.20, 0.25], "B": [0.0, 0.0]}, index=index[2:])
+    pd.testing.assert_frame_equal(X, expected)
