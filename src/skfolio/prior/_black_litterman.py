@@ -240,6 +240,11 @@ class BlackLitterman(BasePrior):
                 ),
                 name="groups",
             )
+            if hasattr(self, "feature_names_in_") and not isinstance(self.groups, dict):
+                # Add the asset names as the first level, as for a dict.
+                names = self.feature_names_in_
+                is_names = np.all(self.groups_.astype(str) == names, axis=1)
+                self.groups_ = np.vstack([names, self.groups_[~is_names]])
         self.picking_matrix_, self.views_, a_ineq, _ = equations_to_matrix(
             groups=self.groups_,
             equations=views,
