@@ -50,7 +50,6 @@ import numpy.typing as npt
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
-import scipy.stats as st
 
 import skfolio.typing as skt
 from skfolio import measures as mt
@@ -62,7 +61,7 @@ from skfolio.measures import (
     RiskMeasure,
 )
 from skfolio.typing import AnyArray, FloatArray, IntArray
-from skfolio.utils.figure import format_period
+from skfolio.utils.figure import format_period, kde_curve
 from skfolio.utils.sorting import dominate
 from skfolio.utils.tools import (
     _validate_positive_integer,
@@ -1238,15 +1237,7 @@ class BasePortfolio:
         plot : Figure
             Returns the plot Figure object
         """
-        returns = self.returns
-        if percentile_cutoff is None:
-            lower, upper = returns.min(), returns.max()
-        else:
-            lower = np.percentile(returns, percentile_cutoff)
-            upper = np.percentile(returns, 100.0 - percentile_cutoff)
-
-        x = np.linspace(lower, upper, 500)
-        y = st.gaussian_kde(self.returns, weights=self.sample_weight)(x)
+        x, y = kde_curve(self.returns, self.sample_weight, percentile_cutoff)
 
         fig = go.Figure(
             go.Scatter(

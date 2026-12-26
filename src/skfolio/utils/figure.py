@@ -129,6 +129,53 @@ def plot_kde_distributions(
     return fig
 
 
+def kde_curve(
+    x: FloatArray,
+    sample_weight: FloatArray | None,
+    percentile_cutoff: float | None,
+) -> tuple[FloatArray, FloatArray]:
+    """
+    Evaluate a Gaussian kernel density estimate (KDE) on 500 evenly spaced points.
+
+    NaN values, such as the returns of failed periods, are skipped together with
+    their sample weights.
+
+    Parameters
+    ----------
+    x : ndarray of shape (n_observations,)
+        One-dimensional array of sample values for which the KDE is computed.
+
+    sample_weight : ndarray of shape (n_observations,), optional
+        Weights to apply to each observation when computing the KDE.
+        If None, equal weighting is used.
+
+    percentile_cutoff : float, default=None
+        Percentile cutoff for tail truncation (percentile), in percent.
+        If None, the points span the full min/max of `x`.
+
+    Returns
+    -------
+    xs, ys : tuple of ndarray
+        The points and their densities. Both are empty if `x` has no valid value.
+    """
+    observed = ~np.isnan(x)
+    if not observed.any():
+        return np.array([]), np.array([])
+    x = x[observed]
+    if sample_weight is not None:
+        sample_weight = sample_weight[observed]
+
+    if percentile_cutoff is None:
+        lower, upper = np.min(x), np.max(x)
+    else:
+        lower = np.percentile(x, percentile_cutoff)
+        upper = np.percentile(x, 100.0 - percentile_cutoff)
+
+    xs = np.linspace(lower, upper, 500)
+    ys = st.gaussian_kde(x, weights=sample_weight)(xs)
+    return xs, ys
+
+
 def kde_trace(
     x: FloatArray,
     sample_weight: FloatArray | None,
@@ -183,14 +230,7 @@ def kde_trace(
     go.Scatter
         A Plotly Scatter trace with the KDE line and shaded area under the curve.
     """
-    if percentile_cutoff is None:
-        lower, upper = np.min(x), np.max(x)
-    else:
-        lower = np.percentile(x, percentile_cutoff)
-        upper = np.percentile(x, 100.0 - percentile_cutoff)
-
-    xs = np.linspace(lower, upper, 500)
-    ys = st.gaussian_kde(x, weights=sample_weight)(xs)
+    xs, ys = kde_curve(x, sample_weight, percentile_cutoff)
 
     # build RGBA fill color from the line_color hex
     r, g, b = tuple(int(line_color.lstrip("#")[i : i + 2], 16) for i in (0, 2, 4))
