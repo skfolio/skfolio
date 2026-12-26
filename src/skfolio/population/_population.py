@@ -25,7 +25,11 @@ from skfolio.portfolio import BasePortfolio, FailedPortfolio, MultiPeriodPortfol
 from skfolio.typing import FloatArray, IntArray
 from skfolio.utils.figure import kde_trace
 from skfolio.utils.sorting import non_dominated_sort
-from skfolio.utils.tools import deduplicate_names, optimal_rounding_decimals
+from skfolio.utils.tools import (
+    _validate_sample_weight,
+    deduplicate_names,
+    optimal_rounding_decimals,
+)
 
 
 class Population(list):
@@ -89,6 +93,9 @@ class Population(list):
     def set_portfolio_params(self, **params: Any) -> Population:
         """Set the parameters of all the portfolios.
 
+        If `sample_weight` fails validation for any portfolio, no parameters
+        are changed.
+
         Parameters
         ----------
         **params : Any
@@ -113,6 +120,15 @@ class Population(list):
                 raise ValueError(
                     f"Invalid parameter {key!r} . "
                     f"Valid parameters are: {valid_params!r}."
+                )
+
+        sample_weight = params.get("sample_weight")
+        if sample_weight is not None:
+            for portfolio in self:
+                _validate_sample_weight(
+                    sample_weight,
+                    n_observations=portfolio.n_observations,
+                    ensure_normalized=True,
                 )
 
         for portfolio in self:

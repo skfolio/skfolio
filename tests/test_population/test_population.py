@@ -173,6 +173,48 @@ def test_set_portfolio_params_updates_population_and_returns_self(small_populati
     assert all(portfolio.compounded for portfolio in small_population)
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_rejected_sample_weight_preserves_population(reverse):
+    """A length error must precede all assignments, even when the first fit is valid."""
+    short = Portfolio([[-0.06], [0.10]], weights=[1.0], tag="short")
+    long = Portfolio([[-0.06], [0.10], [0.02]], weights=[1.0], tag="long")
+    population = Population([long, short] if reverse else [short, long])
+    # Both unweighted means are 0.02. Reweighting the short portfolio gives -0.044.
+    assert short.mean == pytest.approx(0.02)
+    assert long.mean == pytest.approx(0.02)
+
+    with pytest.raises(ValueError, match=r"expected shape \(3,\), got \(2,\)"):
+        population.set_portfolio_params(tag="new", sample_weight=[0.9, 0.1])
+
+    assert short.sample_weight is None
+    assert long.sample_weight is None
+    assert short.tag == "short"
+    assert long.tag == "long"
+    assert short.mean == pytest.approx(0.02)
+    assert long.mean == pytest.approx(0.02)
+
+
+def test_population_sample_weight_update_and_reset():
+    """A successful update overrides inherited probabilities until reset."""
+    child = Portfolio([[-0.06], [0.10]], weights=[1.0], sample_weight=[0.25, 0.75])
+    parent = MultiPeriodPortfolio([child])
+    plain = Portfolio([[-0.06], [0.10]], weights=[1.0])
+    population = Population([plain, parent])
+    assert plain.mean == pytest.approx(0.02)
+    assert parent.mean == pytest.approx(0.06)
+
+    assert population.set_portfolio_params(sample_weight=[0.9, 0.1]) is population
+    for portfolio in population:
+        np.testing.assert_array_equal(portfolio.sample_weight, [0.9, 0.1])
+        assert portfolio.mean == pytest.approx(-0.044)
+
+    population.set_portfolio_params(sample_weight=None)
+    assert plain.sample_weight is None
+    np.testing.assert_array_equal(parent.sample_weight, [0.25, 0.75])
+    assert plain.mean == pytest.approx(0.02)
+    assert parent.mean == pytest.approx(0.06)
+
+
 def test_population_compounded_validation(small_population):
     with pytest.raises(ValueError, match="population is empty"):
         Population([])._validate_compounded()
