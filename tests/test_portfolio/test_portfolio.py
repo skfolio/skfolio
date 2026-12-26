@@ -2015,7 +2015,9 @@ class TestPortfolioValidation:
 
     def test_get_weight_unknown_asset_raises(self, X, weights):
         portfolio = Portfolio(X=X, weights=weights)
-        with pytest.raises(IndexError, match="is not a valid asset name"):
+        with pytest.raises(
+            IndexError, match=r"^NOT_AN_ASSET is not a valid asset name\.$"
+        ):
             portfolio.get_weight("NOT_AN_ASSET")
 
 
