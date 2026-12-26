@@ -162,6 +162,23 @@ def _write_valid_gz(path: str) -> None:
 
 
 class TestDownloadDatasetCache:
+    def test_relative_data_home(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("SKFOLIO_DATA", "cache")
+        monkeypatch.setattr(
+            _base.ur, "urlretrieve", lambda url, filename: _write_valid_gz(filename)
+        )
+        downloaded = load_ftse100_dataset()
+        _assert_dataset_frame(downloaded, (2, 2))
+        assert (tmp_path / "cache" / "ftse100_dataset.csv.gz").is_file()
+
+        monkeypatch.setenv("SKFOLIO_DATA", "other")
+        monkeypatch.setattr(
+            _base.ur, "urlretrieve", lambda *args: pytest.fail("unexpected download")
+        )
+        cached = load_ftse100_dataset(data_home="cache", download_if_missing=False)
+        pd.testing.assert_frame_equal(cached, downloaded)
+
     #  A failed download leaves neither a destination file nor temporary residue,
     #  so the next call retries instead of reading a truncated cache entry.
     @pytest.mark.parametrize("error", [OSError, KeyboardInterrupt])
