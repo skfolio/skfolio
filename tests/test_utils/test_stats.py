@@ -3,7 +3,7 @@ from __future__ import annotations
 import itertools
 import math
 import warnings
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import cvxpy as cp
 import numpy as np
@@ -1095,6 +1095,27 @@ def test_sample_unique_subsets_big_comb():
     assert total > 1e9
     subs = sample_unique_subsets(n, k, 5, random_state=42)
     assert subs.shape == (5, 10)
+
+
+def test_sample_unique_subsets_beyond_platform_size():
+    # C(100, 20) exceeds the length limit of a Python range even on 64-bit.
+    subsets = sample_unique_subsets(100, 20, 5, random_state=42)
+    assert subsets.shape == (5, 20)
+    assert np.all((0 <= subsets) & (subsets < 100))
+    assert np.all(np.diff(subsets, axis=1) > 0)
+    assert len(np.unique(subsets, axis=0)) == 5
+    np.testing.assert_array_equal(
+        subsets, sample_unique_subsets(100, 20, 5, random_state=42)
+    )
+
+
+def test_sample_unique_subsets_reuses_swapped_slots():
+    total = math.comb(100, 20)
+    with patch("random.Random.randrange", side_effect=[total - 2, 0, 0]) as draw:
+        subsets = sample_unique_subsets(100, 20, 3, random_state=42)
+    assert draw.call_args_list == [call(total - i) for i in range(3)]
+    expected = [combination_by_index(i, 100, 20) for i in (total - 2, 0, total - 1)]
+    np.testing.assert_array_equal(subsets, expected)
 
 
 def test_sample_unique_subsets_errors():
