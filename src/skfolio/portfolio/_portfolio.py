@@ -1233,7 +1233,7 @@ class Portfolio(BasePortfolio):
         try:
             return self.weights[np.where(self.assets == asset)[0][0]]
         except IndexError:
-            raise IndexError("{asset} is not a valid asset name.") from None
+            raise IndexError(f"{asset} is not a valid asset name.") from None
 
     def plot_composition_treemap(self, groups: skt.Groups | None = None) -> go.Figure:
         r"""Plot the Portfolio composition as a treemap nested by asset groups.
