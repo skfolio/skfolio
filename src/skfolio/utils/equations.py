@@ -288,7 +288,8 @@ def _validate_groups(groups: ArrayLike, name: str = "groups") -> StrArray:
             f"`{name} must be a 2D array, got {groups.ndim}D array instead."
         )
     n = len(groups)
-    group_sets = [set(groups[i]) for i in range(n)]
+    # An empty label means that the asset has no group at that level.
+    group_sets = [set(groups[i]) - {""} for i in range(n)]
     for i in range(n - 1):
         for e in group_sets[i]:
             for j in range(i + 1, n):

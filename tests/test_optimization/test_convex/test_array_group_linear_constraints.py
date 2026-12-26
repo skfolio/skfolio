@@ -270,3 +270,38 @@ def test_overlapping_asset_and_factor_labels_raise(factor_data, groups, field):
             linear_constraints=["AAPL >= 0.30"],
             prior_estimator=prior,
         ).fit(X)
+
+
+def test_dict_groups_can_omit_assets(returns):
+    """An asset without groups is not matched by any group constraint."""
+    groups = {
+        "AAPL": ["Tech", "Growth"],
+        "MSFT": ["Tech", "Growth"],
+        "NVDA": ["Tech", "Growth"],
+        "XOM": ["Energy", "Value"],
+    }
+    constraints = ["Tech <= 0.2", "Value <= 0.1"]
+    weights = (
+        MeanRisk(groups=groups, linear_constraints=constraints).fit(returns).weights_
+    )
+    np.testing.assert_allclose([weights[:3].sum(), weights[3]], [0.2, 0.1], atol=1e-5)
+
+    array_groups = [
+        ["Tech", "Tech", "Tech", "Energy", ""],
+        ["Growth", "Growth", "Growth", "Value", ""],
+    ]
+    array_weights = (
+        MeanRisk(groups=array_groups, linear_constraints=constraints)
+        .fit(returns)
+        .weights_
+    )
+    np.testing.assert_allclose(array_weights, weights, atol=1e-6)
+
+
+def test_numeric_dict_groups_can_omit_assets(returns):
+    """Omitting an asset does not change the integer labels of the others."""
+    groups = {"AAPL": 1, "MSFT": 1, "NVDA": 1, "XOM": 2}
+    weights = (
+        MeanRisk(groups=groups, linear_constraints=["1 <= 0.2"]).fit(returns).weights_
+    )
+    np.testing.assert_allclose(weights[:3].sum(), 0.2, atol=1e-5)

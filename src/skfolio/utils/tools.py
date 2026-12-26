@@ -15,7 +15,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from enum import Enum
 from functools import wraps
 from inspect import currentframe, signature
-from itertools import compress
+from itertools import compress, zip_longest
 from numbers import Integral, Real
 from types import FunctionType, MethodType
 from typing import Any, Literal, TypeGuard
@@ -848,8 +848,9 @@ def input_to_array(
         count when `investable_mask` is provided).
 
     fill_value : float | str
-        When `items` is a dictionary, elements that are not in `asset_names` are filled
-        with `fill_value` in the converted array.
+        When `items` is a dictionary, assets without a value are filled with
+        `fill_value` in the converted array. When `dim=2`, this includes the missing
+        levels of assets that have fewer levels than others.
 
     dim : int
         Dimension of the final array.
@@ -885,19 +886,17 @@ def input_to_array(
         if dim == 1:
             arr = np.array([items.get(asset, fill_value) for asset in full_names])
         else:
-            # add assets and convert dict to ordered array
-            arr = {}
+            # Add the asset names as the first level and pad the missing levels.
+            levels = []
             for asset in full_names:
                 elem = items.get(asset)
                 if elem is None:
-                    elem = [asset]
+                    elem = []
                 elif np.isscalar(elem):
-                    elem = [asset, elem]
-                else:
-                    elem = [asset, *elem]
-                arr[asset] = elem
-            arr = (
-                pd.DataFrame.from_dict(arr, orient="index").loc[full_names].to_numpy().T
+                    elem = [elem]
+                levels.append([asset, *elem])
+            arr = np.array(
+                list(zip_longest(*levels, fillvalue=fill_value)), dtype=object
             )
         if investable_mask is not None:
             arr = arr[..., investable_mask]
