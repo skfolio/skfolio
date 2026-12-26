@@ -162,6 +162,25 @@ def test_mean_views_prior_estimator(X, solver):
     np.testing.assert_almost_equal(1.5 * mean[3] - (2 * mean[4] + 3 * mean[5]), 0, 5)
 
 
+@pytest.mark.parametrize(
+    "view", ["2 * AAPL == 0.06", "0.03 == AAPL", "2 * AAPL >= 0.06"]
+)
+def test_value_at_risk_view_coefficient(X, view):
+    model = EntropyPooling(value_at_risk_views=[view]).fit(X)
+    weights = model.return_distribution_.sample_weight
+    np.testing.assert_allclose(
+        weights[X["AAPL"] <= -0.03].sum(), 1 - model.value_at_risk_beta, atol=1e-5
+    )
+
+
+def test_value_at_risk_zero_upper_view(X):
+    model = EntropyPooling(value_at_risk_views=["AAPL <= 0"]).fit(X)
+    weights = model.return_distribution_.sample_weight
+    np.testing.assert_allclose(
+        weights[X["AAPL"] <= 0].sum(), 1 - model.value_at_risk_beta, atol=1e-5
+    )
+
+
 def test_value_at_risk_views(X, solver):
     model = EntropyPooling(
         solver=solver,
@@ -285,8 +304,17 @@ def test_prior_views_weighted_prior(X, measure):
     )
 
 
-def test_cvar_multiple_views(X, solver):
-    model = EntropyPooling(solver=solver, cvar_views=["AAPL == 0.05", "XOM == 0.06"])
+@pytest.mark.parametrize(
+    "views",
+    [
+        ["AAPL == 0.05", "XOM == 0.06"],
+        ["XOM == 0.06", "AAPL == 0.05"],
+        ["2 * AAPL == 0.10", "XOM == 0.06"],
+        ["0.05 == AAPL", "XOM == 0.06"],
+    ],
+)
+def test_cvar_multiple_views(X, solver, views):
+    model = EntropyPooling(solver=solver, cvar_views=views)
     model.fit(X)
 
     sw = model.return_distribution_.sample_weight
@@ -1259,7 +1287,7 @@ def test_value_at_risk_view_error(X, solver):
 
     model = EntropyPooling(solver=solver, value_at_risk_views=["AAPL >= 0.9"])
     with pytest.raises(
-        ValueError, match=r"The Value-at-Risk view of -90.000% is excessively extreme"
+        ValueError, match=r"The Value-at-Risk view of 90.000% is excessively extreme"
     ):
         model.fit(X)
 
@@ -1286,6 +1314,10 @@ def test_cvar_view_error(X, solver):
 
     model = EntropyPooling(solver=solver, cvar_views=["AAPL == -0.05"])
     with pytest.raises(ValueError, match="CVaR view must be strictly positive"):
+        model.fit(X)
+
+    model = EntropyPooling(solver=solver, cvar_views=["AAPL == 0.05", "AAPL == 0.06"])
+    with pytest.raises(ValueError, match="Only one CVaR view per asset"):
         model.fit(X)
 
     model = EntropyPooling(solver=solver, cvar_views=["AAPL == 0.9"])

@@ -250,7 +250,7 @@ class EntropyPooling(BasePrior):
 
     cvar_views : list[str], optional
         Views on asset Conditional Value-at-Risks (CVaR).
-        It only supports equalities.
+        Only one equality per asset is supported.
 
         For example:
 
@@ -770,23 +770,23 @@ class EntropyPooling(BasePrior):
                 "You cannot mix multiple assets in a single Value-at-Risk view."
             )
 
-        if np.any(b_eq < 0) | np.any(a_ineq * b_ineq[:, np.newaxis] < 0):
-            raise ValueError("Value-at-Risk views must be strictly positive.")
-
         n_observations, _ = self._returns.shape
 
         for a, b, name in [(a_eq, b_eq, "equality"), (a_ineq, b_ineq, "inequality")]:
             for ai, bi in zip(a, b, strict=True):
-                idx = np.where(self._returns[:, ai.astype(bool)].flatten() <= -abs(bi))[
-                    0
-                ]
+                asset = np.flatnonzero(ai)[0]
+                coefficient = ai[asset]
+                target = bi / coefficient
+                if target < 0:
+                    raise ValueError("Value-at-Risk views must be strictly positive.")
+                idx = np.flatnonzero(self._returns[:, asset] <= -target)
                 if idx.size == 0:
                     raise ValueError(
-                        f"The Value-at-Risk view of {bi:0.3%} is excessively extreme. "
+                        f"The Value-at-Risk view of {target:0.3%} is excessively extreme. "
                         "Consider lowering the view or adjusting your prior "
                         "distribution to include more extreme values."
                     )
-                sign = 1 if name == "equality" or bi > 0 else -1
+                sign = 1 if name == "equality" or coefficient > 0 else -1
                 ai = np.zeros(n_observations)
                 ai[idx] = 1.0
                 self._add_constraint(
@@ -897,12 +897,16 @@ class EntropyPooling(BasePrior):
         if np.any(np.count_nonzero(a_eq, axis=1) != 1):
             raise ValueError("You cannot mix multiple assets in a single CVaR view")
 
-        if np.any(b_eq < 0):
+        rows, assets = np.nonzero(a_eq)
+        views = b_eq / a_eq[rows, assets]
+        if np.any(views < 0):
             raise ValueError("CVaR view must be strictly positive")
 
+        if np.unique(assets).size != assets.size:
+            raise ValueError("Only one CVaR view per asset is supported.")
+
         n_observations, _ = self._returns.shape
-        asset_returns = self._returns[:, np.where(a_eq.sum(axis=0) != 0)[0]].T
-        views = b_eq
+        asset_returns = self._returns[:, assets].T
         n_views = len(views)
 
         min_ret = -np.min(asset_returns, axis=1)
