@@ -438,14 +438,47 @@ def _base_sample_scores(X: FloatArray, theta: float) -> FloatArray:
     if theta <= 0:
         raise ValueError("Theta must be greater than 1 for the Clayton copula.")
 
-    x, y = np.log(X).T
+    log_X = np.log(X)
+    log_smaller = np.min(log_X, axis=1)
+    log_larger = np.max(log_X, axis=1)
 
     log_density = (
         np.log1p(theta)
-        - (2.0 + 1.0 / theta) * np.log1p(np.expm1(-theta * x) + np.expm1(-theta * y))
-        - (1.0 + theta) * (x + y)
+        - theta * (log_larger - log_smaller)
+        - log_larger
+        - (2.0 + 1.0 / theta) * _log_scaled_sum(log_smaller, log_larger, theta=theta)
     )
     return log_density
+
+
+def _log_scaled_sum(
+    log_smaller: FloatArray, log_larger: FloatArray, theta: float
+) -> FloatArray:
+    r"""Compute :math:`\ln\bigl(m^{\theta}(u^{-\theta}+v^{-\theta}-1)\bigr)`, where
+    :math:`m=\min(u,v)`.
+
+    Factoring out the smaller margin avoids overflowing negative powers. expm1 and log1p
+    also preserve accuracy near independence (theta -> 0).
+
+    Parameters
+    ----------
+    log_smaller : ndarray of shape (n_observations,)
+        Logarithm of the smaller margin of each observation.
+
+    log_larger : ndarray of shape (n_observations,)
+        Logarithm of the larger margin of each observation.
+
+    theta : float
+        The dependence parameter (must be greater than 0).
+
+    Returns
+    -------
+    log_sum : ndarray of shape (n_observations,)
+        The logarithm of the scaled sum.
+    """
+    return np.log1p(
+        np.exp(theta * (log_smaller - log_larger)) * (-np.expm1(theta * log_larger))
+    )
 
 
 def _base_cdf(X: FloatArray, theta: float) -> FloatArray:
@@ -456,12 +489,8 @@ def _base_cdf(X: FloatArray, theta: float) -> FloatArray:
     """
     smaller = np.min(X, axis=1)
     larger = np.max(X, axis=1)
-    log_smaller = np.log(smaller)
-    log_larger = np.log(larger)
-    # Factor out the smaller margin to avoid overflowing negative powers.
-    # expm1 and log1p also preserve accuracy near independence (theta -> 0).
-    term = np.exp(theta * (log_smaller - log_larger)) * (-np.expm1(theta * log_larger))
-    return smaller * np.exp(-np.log1p(term) / theta)
+    log_sum = _log_scaled_sum(np.log(smaller), np.log(larger), theta=theta)
+    return smaller * np.exp(-log_sum / theta)
 
 
 def _base_partial_derivative(
@@ -498,9 +527,11 @@ def _base_partial_derivative(
          The computed h-function values.
     """
     X = _apply_margin_swap(X, first_margin=first_margin)
-    x = np.power(X[:, 0], -theta)
-    y = np.power(X[:, 1], theta)
-    p = np.power(1.0 + y * (x - 1.0), -(1.0 + 1.0 / theta))
+    log_u, log_v = np.log(X).T
+    # h(u|v) = (1 + v^theta * (u^-theta - 1))^-(1 + 1/theta). The logarithm of the
+    # second term stays finite when u^-theta overflows.
+    log_term = theta * (log_v - log_u) + np.log(-np.expm1(theta * log_u))
+    p = np.exp(-(1.0 + 1.0 / theta) * np.logaddexp(0.0, log_term))
     return p
 
 
@@ -539,7 +570,9 @@ def _base_inverse_partial_derivative(
          A 1D-array where each element is the solution u ∈ [0,1] such that h(u|v)=p.
     """
     X = _apply_margin_swap(X, first_margin=first_margin)
-    x = np.power(X[:, 0], -theta / (theta + 1.0))
-    y = np.power(X[:, 1], -theta)
-    u = np.power(1.0 + y * (x - 1.0), -1.0 / theta)
+    log_p, log_v = np.log(X).T
+    # u = (1 + v^-theta * (p^(-theta / (theta + 1)) - 1))^(-1/theta). The logarithm of
+    # the second term stays finite when v^-theta overflows.
+    log_term = np.log(np.expm1(-theta / (theta + 1.0) * log_p)) - theta * log_v
+    u = np.exp(-np.logaddexp(0.0, log_term) / theta)
     return u

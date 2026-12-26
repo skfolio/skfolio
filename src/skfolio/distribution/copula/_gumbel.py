@@ -439,16 +439,41 @@ def _base_sample_scores(X: FloatArray, theta: float) -> FloatArray:
     if theta <= 1:
         raise ValueError("Theta must be greater than 1 for the Gumbel copula.")
     Z = -np.log(X)
-    s = np.power(np.power(Z, theta).sum(axis=1), 1 / theta)
-    s = np.clip(s, a_min=1e-10, a_max=None)
+    s = _power_norm(Z, theta=theta)
+    # Taking the logarithm of each ratio to the norm avoids large terms in
+    # theta * log(s) that would cancel out near the upper corner.
     log_density = (
-        -s
+        Z.sum(axis=1)
+        - s
         + np.log(s + theta - 1)
-        + (1 - 2 * theta) * np.log(s)
-        + (theta - 1) * np.log(Z.prod(axis=1))
-        + Z.sum(axis=1)
+        - np.log(s)
+        + (theta - 1) * np.log(Z / s[:, np.newaxis]).sum(axis=1)
     )
     return log_density
+
+
+def _power_norm(Z: FloatArray, theta: float) -> FloatArray:
+    r"""Compute :math:`\bigl(x^{\theta}+y^{\theta}\bigr)^{1/\theta}` for each row (x, y).
+
+    Factoring out the larger term prevents both powers from underflowing near the upper
+    corner, where x and y are close to zero. The result is never below the larger term.
+
+    Parameters
+    ----------
+    Z : ndarray of shape (n_observations, 2)
+        Positive values :math:`(-\ln u, -\ln v)`.
+
+    theta : float
+        The dependence parameter (must be greater than 1).
+
+    Returns
+    -------
+    norm : ndarray of shape (n_observations,)
+        The norm of each row.
+    """
+    smaller = np.min(Z, axis=1)
+    larger = np.max(Z, axis=1)
+    return larger * np.exp(np.log1p(np.power(smaller / larger, theta)) / theta)
 
 
 def _base_cdf(X: FloatArray, theta: float) -> FloatArray:
@@ -457,12 +482,7 @@ def _base_cdf(X: FloatArray, theta: float) -> FloatArray:
     .. math::
         C(u,v) = \exp\Bigl(-\Bigl[(-\ln u)^{\theta}+(-\ln v)^{\theta}\Bigr]^{1/\theta}\Bigr).
     """
-    z = -np.log(X)
-    smaller = np.min(z, axis=1)
-    larger = np.max(z, axis=1)
-    # Scale the power sum so both terms cannot underflow near the upper corner.
-    norm = larger * np.exp(np.log1p(np.power(smaller / larger, theta)) / theta)
-    return np.exp(-norm)
+    return np.exp(-_power_norm(-np.log(X), theta=theta))
 
 
 def _base_partial_derivative(
@@ -501,13 +521,12 @@ def _base_partial_derivative(
          The computed h-function values.
     """
     X = _apply_margin_swap(X, first_margin=first_margin)
-    _, v = X.T
-    x, y = -np.log(X).T
-    p = (
-        np.exp(-np.power(np.power(x, theta) + np.power(y, theta), 1.0 / theta))
-        * np.power(np.power(x / y, theta) + 1.0, 1.0 / theta - 1.0)
-        / v
-    )
+    Z = -np.log(X)
+    y = Z[:, 1]
+    norm = _power_norm(Z, theta=theta)
+    # Both factors are at most 1 because y <= norm, so p cannot exceed 1. Dividing by v
+    # instead of adding y in the exponent would let rounding errors push it above 1.
+    p = np.exp(y - norm) * np.power(y / norm, theta - 1.0)
     return p
 
 
@@ -560,5 +579,7 @@ def _base_inverse_partial_derivative(
         x = x_new
         if diff < tol:
             break
-    u = np.exp(-np.power(np.power(x, theta) - np.power(v, theta), 1.0 / theta))
+    # Factor x out of (x^theta - v^theta)^(1/theta) so that the powers cannot underflow
+    # when v is close to zero.
+    u = np.exp(-x * np.power(-np.expm1(theta * np.log(v / x)), 1.0 / theta))
     return u

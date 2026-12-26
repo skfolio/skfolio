@@ -6,6 +6,7 @@ import tracemalloc
 import numpy as np
 import pandas as pd
 import pytest
+from scipy.stats import norm
 
 from skfolio.distribution import (
     ClaytonCopula,
@@ -13,6 +14,7 @@ from skfolio.distribution import (
     DependenceMethod,
     Gaussian,
     GaussianCopula,
+    GumbelCopula,
     IndependentCopula,
     StudentTCopula,
     VineCopula,
@@ -1638,6 +1640,29 @@ def small_model(small_returns):
         random_state=0,
     )
     return model.fit(small_returns)
+
+
+@pytest.mark.parametrize("rotation", [CopulaRotation.R0, CopulaRotation.R180])
+def test_vine_score_samples_when_similar_assets_diverge(rotation):
+    """A day on which two similar assets diverge has a low but finite density."""
+    copula = GumbelCopula(random_state=0)
+    copula.theta_, copula.rotation_ = 12.0, rotation
+    pair = norm.ppf(copula.sample(500))
+    other = np.random.default_rng(0).standard_normal((500, 1))
+    model = VineCopula(
+        marginal_candidates=[Gaussian()],
+        copula_candidates=[GumbelCopula()],
+        random_state=0,
+    )
+    model.fit(0.01 * np.hstack([pair, other]))
+
+    z = np.linspace(-3, 3, 13)
+    X = np.array(np.meshgrid(z, z, [0.0])).reshape(3, -1).T
+    scores = model.score_samples(0.01 * X)
+    assert np.all(np.isfinite(scores))
+    # The density along the diagonal exceeds the density of divergent moves.
+    diverging = np.abs(X[:, 0] - X[:, 1]) > 1
+    assert scores[X[:, 0] == X[:, 1]].min() > scores[diverging].max()
 
 
 def test_vine_score_samples_log_transform(small_returns):

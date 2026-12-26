@@ -379,3 +379,40 @@ def test_clayton_tail_dependence_rotated(fitted_model):
     fitted_model.rotation_ = CopulaRotation.R90
     assert fitted_model.lower_tail_dependence == 0
     assert fitted_model.upper_tail_dependence == 0
+
+
+@pytest.mark.parametrize(
+    "theta,x,derivative,score",
+    [
+        (35.0, [1e-9, 1e-9], 0.4901953049698867, 22.900686209123776),
+        (50.0, [1e-7, 1.02e-7], 0.26390189356928767, 18.401818062665296),
+        (50.0, [1e-3, 1e-7], 1.0, -449.67743768710267),
+        (50.0, [1e-7, 1e-3], 0.0, -449.67743768710267),
+    ],
+)
+def test_clayton_strong_dependence_lower_tail(
+    fitted_model, theta, x, derivative, score
+):
+    """The powers u^-theta overflow here. Expected values use 120-digit arithmetic."""
+    fitted_model.theta_ = theta
+    np.testing.assert_allclose(
+        fitted_model.partial_derivative([x]), [derivative], rtol=1e-12, atol=1e-15
+    )
+    np.testing.assert_allclose(fitted_model.score_samples([x]), [score], rtol=1e-12)
+
+
+@pytest.mark.parametrize(
+    "theta,x,expected",
+    [
+        (35.0, [0.3, 1e-9], 9.77425238648209e-10),
+        (50.0, [0.3, 1.02e-7], 1.0035408815069312e-07),
+        (50.0, [0.5, 1e-7], 1.00054754002607e-07),
+        (50.0, [0.5, 1e-3], 0.00100054754002607),
+    ],
+)
+def test_clayton_strong_dependence_inverse(fitted_model, theta, x, expected):
+    """The powers v^-theta overflow here. Expected values use 120-digit arithmetic."""
+    fitted_model.theta_ = theta
+    np.testing.assert_allclose(
+        fitted_model.inverse_partial_derivative([x]), [expected], rtol=1e-12
+    )

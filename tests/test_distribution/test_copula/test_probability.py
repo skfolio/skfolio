@@ -1,4 +1,4 @@
-"""Shared contracts for copula CDFs and joint survival probabilities."""
+"""Shared contracts for copula CDFs, survival probabilities and h-functions."""
 
 from __future__ import annotations
 
@@ -275,3 +275,37 @@ def test_archimedean_probability_extreme_parameters(cls, theta, rotation):
         concentration = model.tail_concentration(q)
         assert np.all(np.isfinite(concentration))
         assert np.all((concentration >= 0) & (concentration <= 1))
+
+
+@pytest.mark.parametrize(
+    "cls,theta",
+    [
+        (ClaytonCopula, 1e-4),
+        (ClaytonCopula, 2.0),
+        (ClaytonCopula, 50.0),
+        (GumbelCopula, 1.0001),
+        (GumbelCopula, 3.0),
+        (GumbelCopula, 80.0),
+        (JoeCopula, 1.005),
+        (JoeCopula, 3.0),
+        (JoeCopula, 20.0),
+    ],
+)
+@pytest.mark.parametrize("rotation", list(CopulaRotation))
+@pytest.mark.parametrize("first_margin", [True, False])
+def test_archimedean_partial_derivatives_are_probabilities(
+    cls, theta, rotation, first_margin
+):
+    """A vine copula passes these values to its next tree as uniform margins."""
+    model = cls()
+    model.theta_, model.rotation_ = theta, rotation
+    q = np.array([0.0, 1e-9, 1e-7, 1e-5, 1e-3, 0.02])
+    q = np.concatenate([q, np.linspace(0.05, 0.95, 37), 1 - q[::-1]])
+    X = np.array(np.meshgrid(q, q)).reshape(2, -1).T
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        for method in ("partial_derivative", "inverse_partial_derivative"):
+            values = getattr(model, method)(X, first_margin=first_margin)
+            assert np.all(np.isfinite(values))
+            assert np.all((values >= 0) & (values <= 1))
+        assert np.all(np.isfinite(model.score_samples(X)))
