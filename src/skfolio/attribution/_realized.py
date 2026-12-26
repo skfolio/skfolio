@@ -11,6 +11,7 @@ from dataclasses import fields
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
+import scipy.linalg as sla
 
 from skfolio._constants import _CURRENCY
 from skfolio.attribution._model import (
@@ -23,7 +24,7 @@ from skfolio.attribution._model import (
 )
 from skfolio.attribution._utils import _cov_with_centered, _validate_no_nan
 from skfolio.typing import ArrayLike, BoolArray, FloatArray, StrArray
-from skfolio.utils.stats import safe_divide
+from skfolio.utils.stats import is_cholesky_dec, safe_divide
 
 if TYPE_CHECKING:
     from skfolio.prior._model._family_constraint_basis import FamilyConstraintBasis
@@ -1258,11 +1259,11 @@ def _compute_attribution_uncertainty(
 
     where :math:`W_t = \operatorname{diag}(q_{i,t})` and
     :math:`\Omega_{\varepsilon,t} =
-    \operatorname{diag}(\sigma^2_{\varepsilon,i,t})`.
+    \operatorname{diag}(\sigma^2_{\varepsilon,i,t})`. If the Gram matrix
+    :math:`B_t^\top W_t B_t` is singular, the pseudo-inverse replaces its inverse.
 
-    When `family_constraint_basis` is provided, the sandwich covariance is computed in
-    the reduced full-rank basis and mapped back to the full factor basis for per-factor
-    and per-family reporting.
+    With `family_constraint_basis`, contribution exposures are projected into the
+    reduced basis before computing their variances.
 
     The systematic mean return standard error is
 
@@ -1317,183 +1318,168 @@ def _compute_attribution_uncertainty(
             "`idio_variances` must have the same shape as `regression_weights`."
         )
 
-    exposure_is_static = exposures.ndim == 2
-    full_exposures = exposures
+    n_factors = exposures.shape[-1]
 
-    full_portfolio_exposure = ptf_factor
-    if full_portfolio_exposure.ndim == 1:
-        full_portfolio_exposure = np.broadcast_to(
-            full_portfolio_exposure[np.newaxis],
-            (n_observations, full_portfolio_exposure.shape[0]),
-        )
-
-    n_factors = full_exposures.shape[-1]
-    if factor_families is None:
-        factor_is_currency = np.zeros(n_factors, dtype=bool)
-    else:
-        factor_is_currency = factor_families == _CURRENCY
-
-    reg_weights = regression_weights
-    idio_var = idio_variances
-
-    # When a family-constraint basis is present, work in the reduced (full-rank) space
-    # to avoid the singular Gram matrix caused by collinear constrained families
-    if family_constraint_basis is not None:
-        if exposure_is_static:
-            full_exposures_for_basis = np.broadcast_to(
-                full_exposures[np.newaxis],
-                (n_observations, n_assets, full_exposures.shape[1]),
-            )
-        else:
-            full_exposures_for_basis = full_exposures
-        regression_exposures = family_constraint_basis.reduce_exposures(
-            full_exposures_for_basis
-        )
-        regression_portfolio_exposure = (
-            family_constraint_basis.project_factor_coordinates(full_portfolio_exposure)
-        )
-        reduced_factor_families = (
-            family_constraint_basis.reduced_factor_names(factor_families)
-            if factor_families is not None
-            else None
-        )
-        reduced_factor_is_currency = (
-            reduced_factor_families == _CURRENCY
-            if reduced_factor_families is not None
-            else np.zeros(regression_exposures.shape[2], dtype=bool)
-        )
-        regression_factor_mask = ~reduced_factor_is_currency
-    else:
-        regression_exposures = full_exposures
-        regression_portfolio_exposure = full_portfolio_exposure
-        regression_factor_mask = ~factor_is_currency
-
-    if not np.all(regression_factor_mask):
-        if regression_exposures.ndim == 2:
-            regression_exposures = regression_exposures[:, regression_factor_mask]
-        else:
-            regression_exposures = regression_exposures[:, :, regression_factor_mask]
-        regression_portfolio_exposure = regression_portfolio_exposure[
-            :, regression_factor_mask
-        ]
-
-    # Gram matrix
-    if regression_exposures.ndim == 2:
-        gram = np.einsum(
-            "tn,nk,nl->tkl",
-            reg_weights,
-            regression_exposures,
-            regression_exposures,
-            optimize=True,
-        )
-    else:
-        gram = np.einsum(
-            "tn,tnk,tnl->tkl",
-            reg_weights,
-            regression_exposures,
-            regression_exposures,
-            optimize=True,
-        )
-
-    # Middle term
-    sandwich_weights = reg_weights * reg_weights * idio_var
-    if regression_exposures.ndim == 2:
-        sandwich_middle_term = np.einsum(
-            "tn,nk,nl->tkl",
-            sandwich_weights,
-            regression_exposures,
-            regression_exposures,
-            optimize=True,
-        )
-    else:
-        sandwich_middle_term = np.einsum(
-            "tn,tnk,tnl->tkl",
-            sandwich_weights,
-            regression_exposures,
-            regression_exposures,
-            optimize=True,
-        )
-
-    # Covariance via solve (avoids explicit inverse):
-    try:
-        left_solved_term = np.linalg.solve(gram, sandwich_middle_term)
-        factor_covariance_regression = np.linalg.solve(
-            gram, left_solved_term.transpose(0, 2, 1)
-        ).transpose(0, 2, 1)
-    except np.linalg.LinAlgError:
-        gram_inv = np.linalg.pinv(gram)
-        factor_covariance_regression = gram_inv @ sandwich_middle_term @ gram_inv
-
-    scale = annualization_factor / n_observations
-
-    # Total systematic SE (invariant under basis change: g' Var g is the same
-    # in full or reduced basis)
-    covariance_times_exposure = (
-        factor_covariance_regression @ regression_portfolio_exposure[:, :, np.newaxis]
-    )
-    per_observation_variance = (
-        regression_portfolio_exposure[:, np.newaxis, :] @ covariance_times_exposure
-    ).ravel()
-    systematic_uncertainty = scale * math.sqrt(
-        max(0.0, float(np.sum(per_observation_variance)))
-    )
-
-    # Map covariance back to full basis for per-factor and per-family SEs. Currency
-    # factors are direct factor returns, so their regression-estimation uncertainty is
-    # reported as NaN.
-    if family_constraint_basis is not None:
-        n_reduced = family_constraint_basis.n_reduced_factors
-        factor_covariance_reduced = np.zeros(
-            (n_observations, n_reduced, n_reduced), dtype=float
-        )
-        regression_idx = np.flatnonzero(regression_factor_mask)
-        factor_covariance_reduced[:, regression_idx[:, np.newaxis], regression_idx] = (
-            factor_covariance_regression
-        )
-        factor_covariance = family_constraint_basis.expand_factor_covariance(
-            factor_covariance_reduced
-        )
-    else:
-        factor_covariance = np.zeros(
-            (n_observations, n_factors, n_factors), dtype=float
-        )
-        regression_idx = np.flatnonzero(regression_factor_mask)
-        factor_covariance[:, regression_idx[:, np.newaxis], regression_idx] = (
-            factor_covariance_regression
-        )
-
-    # Per-factor SE (diagonal elements only)
-    factor_variances = np.diagonal(factor_covariance, axis1=1, axis2=2)
-    per_factor_uncertainty = scale * np.sqrt(
-        np.maximum(0.0, np.sum(full_portfolio_exposure**2 * factor_variances, axis=0))
-    )
-    per_factor_uncertainty[factor_is_currency] = np.nan
-
-    # Per-family SE (full covariance sub-block per family)
+    # The first row corresponds to the systematic contribution, followed by one row per
+    # factor and then one per family.
+    contribution_masks = np.vstack((np.ones(n_factors), np.eye(n_factors)))
     if factor_families is not None:
         unique_families = np.unique(factor_families)
-        n_families = len(unique_families)
-        per_family_uncertainty = np.empty(n_families)
-        for i, fam in enumerate(unique_families):
-            family_idx = np.where(factor_families == fam)[0]
-            if fam == _CURRENCY:
-                per_family_uncertainty[i] = np.nan
-            else:
-                family_exposure = full_portfolio_exposure[:, family_idx]
-                family_covariance = factor_covariance[:, family_idx][:, :, family_idx]
-                family_cov_exposure = (
-                    family_covariance @ family_exposure[:, :, np.newaxis]
-                )
-                family_variance = (
-                    family_exposure[:, np.newaxis, :] @ family_cov_exposure
-                ).ravel()
-                per_family_uncertainty[i] = scale * math.sqrt(
-                    max(0.0, float(np.sum(family_variance)))
-                )
-    else:
-        per_family_uncertainty = None
+        family_masks = unique_families[:, np.newaxis] == factor_families
+        contribution_masks = np.vstack((contribution_masks, family_masks))
+    contribution_exposures = np.broadcast_to(
+        ptf_factor[..., np.newaxis, :] * contribution_masks,
+        (n_observations, *contribution_masks.shape),
+    )
 
-    return systematic_uncertainty, per_factor_uncertainty, per_family_uncertainty
+    if family_constraint_basis is not None:
+        exposures = family_constraint_basis.reduce_exposures(
+            np.broadcast_to(exposures, (n_observations, n_assets, n_factors))
+        )
+        contribution_exposures = family_constraint_basis.reduce_exposures(
+            contribution_exposures
+        )
+
+    # We exclude currency factors from the regression because we observe their returns
+    # directly.
+    if factor_families is not None and np.any(factor_families == _CURRENCY):
+        regression_factor_mask = factor_families != _CURRENCY
+        if family_constraint_basis is not None:
+            regression_factor_mask = regression_factor_mask[
+                family_constraint_basis.retained_full_indices
+            ]
+        exposures = exposures[..., regression_factor_mask]
+        contribution_exposures = contribution_exposures[..., regression_factor_mask]
+
+    gram_subscripts = "tn,nk,nl->tkl" if exposures.ndim == 2 else "tn,tnk,tnl->tkl"
+    gram_matrices = np.einsum(
+        gram_subscripts, regression_weights, exposures, exposures, optimize=True
+    )
+
+    # Roundoff can leave a positive pivot for collinear exposures. We reduce the
+    # diagonal only for this check so the margin is relative to each factor's scale.
+    shifted_gram = gram_matrices.copy()
+    diagonal_idx = np.arange(gram_matrices.shape[-1])
+    shifted_gram[:, diagonal_idx, diagonal_idx] *= 1.0 - np.sqrt(np.finfo(float).eps)
+    try:
+        np.linalg.cholesky(shifted_gram)
+    except np.linalg.LinAlgError:
+        # A batched Cholesky failure does not tell us which observations failed.
+        use_svd = np.array([not is_cholesky_dec(matrix) for matrix in shifted_gram])
+    else:
+        use_svd = np.zeros(n_observations, dtype=bool)
+
+    # We release the copy before allocating the sandwich middle term.
+    del shifted_gram
+
+    contribution_variances = np.zeros(len(contribution_masks))
+    for observation_idx in np.flatnonzero(use_svd):
+        available_assets = regression_weights[observation_idx] > 0
+        if not available_assets.any():
+            continue
+        asset_exposures = (
+            exposures if exposures.ndim == 2 else exposures[observation_idx]
+        )
+        contribution_variances += _compute_contribution_variances_via_svd(
+            exposures=asset_exposures[available_assets],
+            regression_weights=regression_weights[observation_idx, available_assets],
+            idio_variances=idio_variances[observation_idx, available_assets],
+            contribution_exposures=contribution_exposures[observation_idx],
+        )
+
+    if not use_svd.all():
+        sandwich_middle_term = np.einsum(
+            gram_subscripts,
+            regression_weights**2 * idio_variances,
+            exposures,
+            exposures,
+            optimize=True,
+        )
+        if use_svd.any():
+            gram_matrices = gram_matrices[~use_svd]
+            sandwich_middle_term = sandwich_middle_term[~use_svd]
+            contribution_exposures = contribution_exposures[~use_svd]
+
+        # We apply the inverse Gram matrix to each exposure once and use the result on
+        # both sides of the sandwich middle term.
+        solved_exposures = np.linalg.solve(
+            gram_matrices, contribution_exposures.transpose(0, 2, 1)
+        )
+        contribution_variances += np.einsum(
+            "tki,tki->i", solved_exposures, sandwich_middle_term @ solved_exposures
+        )
+
+    standard_errors = np.sqrt(np.maximum(contribution_variances, 0.0))
+    standard_errors *= annualization_factor / n_observations
+    per_factor_uncertainty = standard_errors[1 : n_factors + 1]
+    per_family_uncertainty = None
+    if factor_families is not None:
+        per_factor_uncertainty[factor_families == _CURRENCY] = np.nan
+        per_family_uncertainty = standard_errors[n_factors + 1 :]
+        per_family_uncertainty[unique_families == _CURRENCY] = np.nan
+    return float(standard_errors[0]), per_factor_uncertainty, per_family_uncertainty
+
+
+def _compute_contribution_variances_via_svd(
+    exposures: FloatArray,
+    regression_weights: FloatArray,
+    idio_variances: FloatArray,
+    contribution_exposures: FloatArray,
+) -> FloatArray:
+    """Compute contribution variances from the SVD of one weighted regression.
+
+    Parameters
+    ----------
+    exposures : ndarray of shape (n_assets, n_factors)
+        Regression exposures of assets with positive effective weights.
+
+    regression_weights : ndarray of shape (n_assets,)
+        Positive cross-sectional regression weights.
+
+    idio_variances : ndarray of shape (n_assets,)
+        Idiosyncratic return variances of the available assets.
+
+    contribution_exposures : ndarray of shape (n_contributions, n_factors)
+        Portfolio, factor and family exposures in the regression basis.
+
+    Returns
+    -------
+    variances : ndarray of shape (n_contributions,)
+        Estimation variance of each return contribution for this observation.
+    """
+    weighted_exposures = np.sqrt(regression_weights)[:, np.newaxis] * exposures
+    factor_norms = np.linalg.norm(weighted_exposures, axis=0)
+    factor_norms[factor_norms == 0.0] = 1.0
+
+    # We need the full SVD to recover the entire null space when there are fewer assets
+    # than factors.
+    n_assets, n_factors = weighted_exposures.shape
+    left_vectors, singular_values, right_vectors_transposed = sla.svd(
+        weighted_exposures / factor_norms,
+        full_matrices=n_assets < n_factors,
+        lapack_driver="gesvd",
+    )
+    tolerance = max(n_assets, n_factors) * np.finfo(float).eps * singular_values[0]
+    rank = int(np.sum(singular_values > tolerance))
+    if rank < n_factors:
+        # We determine rank in scaled units but take the minimum-norm solution in the
+        # original units. Small factor norms can amplify roundoff in zero entries.
+        null_space = right_vectors_transposed[rank:].copy()
+        null_space[np.abs(null_space) < n_factors * np.finfo(float).eps] = 0.0
+        null_space /= factor_norms
+        null_space /= np.linalg.norm(null_space, axis=1, keepdims=True)
+        null_component = (contribution_exposures @ null_space.T) @ np.linalg.pinv(
+            null_space.T
+        )
+        contribution_exposures = contribution_exposures - null_component
+
+    # Applying the exposures before squaring avoids cancellation between large
+    # covariance entries for nearly collinear factors.
+    scaled_exposures = contribution_exposures / factor_norms
+    projected_exposures = scaled_exposures @ right_vectors_transposed[:rank].T
+    projected_exposures /= singular_values[:rank]
+    return_weights = projected_exposures @ left_vectors[:, :rank].T
+    return return_weights**2 @ (regression_weights * idio_variances)
 
 
 def _stack_dataclass(items: list) -> Any:  # noqa: ANN401  # same type as items
