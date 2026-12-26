@@ -1318,17 +1318,18 @@ def _compute_attribution_uncertainty(
             "`idio_variances` must have the same shape as `regression_weights`."
         )
 
-    # The first row selects all factors for the systematic contribution. The remaining
-    # rows select individual factors and then families.
     n_factors = exposures.shape[-1]
-    factor_selectors = np.vstack((np.ones(n_factors), np.eye(n_factors)))
+
+    # The first row corresponds to the systematic contribution, followed by one row per
+    # factor and then one per family.
+    contribution_masks = np.vstack((np.ones(n_factors), np.eye(n_factors)))
     if factor_families is not None:
         unique_families = np.unique(factor_families)
         family_masks = unique_families[:, np.newaxis] == factor_families
-        factor_selectors = np.vstack((factor_selectors, family_masks))
+        contribution_masks = np.vstack((contribution_masks, family_masks))
     contribution_exposures = np.broadcast_to(
-        ptf_factor[..., np.newaxis, :] * factor_selectors,
-        (n_observations, *factor_selectors.shape),
+        ptf_factor[..., np.newaxis, :] * contribution_masks,
+        (n_observations, *contribution_masks.shape),
     )
 
     if family_constraint_basis is not None:
@@ -1371,7 +1372,7 @@ def _compute_attribution_uncertainty(
     # We release the copy before allocating the sandwich middle term.
     del shifted_gram
 
-    contribution_variances = np.zeros(len(factor_selectors))
+    contribution_variances = np.zeros(len(contribution_masks))
     for observation_idx in np.flatnonzero(use_svd):
         available_assets = regression_weights[observation_idx] > 0
         if not available_assets.any():
