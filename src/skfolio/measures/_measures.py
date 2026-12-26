@@ -727,7 +727,7 @@ def entropic_risk_measure(
             sample_weight, n_observations=returns.shape[0]
         )
     returns, sample_weight = _prepare_weighted_returns(
-        returns, sample_weight=sample_weight
+        returns, sample_weight=sample_weight, normalize=False
     )
     if returns.shape[0] == 0:
         return np.full(returns.shape[1:], np.nan)[()]
@@ -738,6 +738,10 @@ def entropic_risk_measure(
         out=np.full_like(sample_weight, -np.inf),
         where=sample_weight != 0,
     )
+    # Normalize in log space: a probability too small to represent can still
+    # dominate the exponential average for a large loss or small theta.
+    log_total = scs.logsumexp(log_sample_weight, axis=0)
+    log_sample_weight -= np.where(np.isneginf(log_total), np.nan, log_total)
     log_mean = scs.logsumexp(-returns / theta + log_sample_weight, axis=0)
     return theta * (log_mean - np.log1p(-beta))
 
@@ -1586,7 +1590,7 @@ def deflated_sharpe_ratio(
 
 
 def _prepare_weighted_returns(
-    returns: FloatArray, *, sample_weight: FloatArray
+    returns: FloatArray, *, sample_weight: FloatArray, normalize: bool = True
 ) -> tuple[FloatArray, FloatArray]:
     """Prepare returns and weights for calculations that exclude NaNs.
 
@@ -1600,6 +1604,9 @@ def _prepare_weighted_returns(
     sample_weight : ndarray of shape (n_observations,)
         Observation weights already checked to be finite and nonnegative.
 
+    normalize : bool, default=True
+        Rescale the remaining weights to sum to one in each column.
+
     Returns
     -------
     returns : ndarray
@@ -1608,11 +1615,10 @@ def _prepare_weighted_returns(
         to the calculation. If all input weights are zero, no rows remain.
 
     sample_weight : ndarray of shape (n_observations,) or (n_observations, n_assets)
-        Missing returns receive zero weight, and the remaining weights are
-        rescaled to sum to one. A nonempty column with no remaining positive
-        weight produces NaN weights.
+        Missing returns receive zero weight. With normalization, a nonempty
+        column with no remaining positive weight produces NaN weights.
         Weights stay 1D for 1D returns or inputs without NaNs. For 2D returns
-        containing NaNs, each column gets its own normalized weight vector.
+        containing NaNs, each column gets its own weight vector.
     """
     positive = sample_weight > 0
     if not positive.all():
@@ -1623,7 +1629,9 @@ def _prepare_weighted_returns(
             missing, 0.0, sample_weight[:, None] if returns.ndim == 2 else sample_weight
         )
         returns = np.where(missing, 0.0, returns)
-    return returns, _normalize_sample_weight(sample_weight)
+    if normalize:
+        sample_weight = _normalize_sample_weight(sample_weight)
+    return returns, sample_weight
 
 
 def _prepare_deviations(
