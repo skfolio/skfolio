@@ -39,7 +39,7 @@ from skfolio.portfolio._base import (
     _normalize_annualization_factor_alias,
 )
 from skfolio.typing import ArrayLike, FloatArray, IntArray
-from skfolio.utils.tools import _unwrap_frozen_estimator, fit_and_predict, safe_split
+from skfolio.utils.tools import _unwrap_frozen_estimator, fit_and_predict, safe_indexing
 
 if TYPE_CHECKING:
     from skfolio.optimization._base import BaseOptimization
@@ -257,7 +257,7 @@ def cross_val_predict(
             evaluation_params.update(name=name, tag=name)
         evaluations.append((est, evaluation_params, explicit_measure_params))
 
-    X, y = safe_split(X, y, indices=column_indices, axis=1)
+    X = safe_indexing(X, indices=column_indices, axis=1)
     X, y = sku.indexable(X, y)
     cv = sks.check_cv(cv, y)
     routed_params = _route_params(
