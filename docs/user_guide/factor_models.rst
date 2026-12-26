@@ -1188,10 +1188,10 @@ wrapped estimator separately to each observation.
     Unlike factor exposures, which are typically winsorized and standardized by
     the exposure estimators, asset returns enter the cross-sectional regression
     unadjusted. Cleaning return data errors is an upstream responsibility, since
-    the same returns drive benchmark weights, realized performance and downstream
-    optimization. Winsorizing legitimate extreme returns would break the
-    reconciliation of :math:`R = B\,f + \epsilon` and understate idiosyncratic
-    risk for heavy-tailed assets. Extreme observations are already moderated by
+    the same returns drive realized performance and downstream optimization.
+    Winsorizing legitimate extreme returns would break the reconciliation of
+    :math:`R = B\,f + \epsilon` and understate idiosyncratic risk for heavy-tailed
+    assets. Extreme observations are already moderated by
     regression weights (`regression_mcap_power` and `inv_idio_variance_weight_shrinkage`). 
     When the factor-return regression needs to further reduce the influence of extreme 
     asset returns, use a robust regressor such as `HuberRegressor` through 
@@ -1375,6 +1375,13 @@ At each date, an asset participates in the regression when it belongs to the
 estimation universe and its lagged exposures and return are finite. All other pairs
 receive zero regression weight. Assets outside the estimation universe still receive 
 exposures, idiosyncratic returns and forecasts where computable.
+
+A missing return alone does not change the benchmark weight of an asset. It therefore
+shifts neither the benchmark-weighted centering of the exposures nor the
+:ref:`zero-sum constraints <factor_model_zero_sum_constraints>`. When no asset with a
+positive regression weight has exposure to a constrained factor, for example when a
+whole country is on holiday, the return of that factor is set to zero at that date and
+the constraint applies to the other factors of the family.
 
 As a guard against underspecified regressions, `min_regression_assets` sets the
 minimum number of participating assets required at every observation after the

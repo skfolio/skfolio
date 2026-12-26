@@ -12,7 +12,8 @@ from functools import cached_property
 
 import numpy as np
 
-from skfolio.typing import FloatArray, IntArray, StrArray
+from skfolio.typing import BoolArray, FloatArray, IntArray, StrArray
+from skfolio.utils.stats import safe_divide
 from skfolio.utils.tools import (
     _validate_non_negative_integer,
     _validate_positive_integer,
@@ -727,6 +728,57 @@ class FamilyConstraintBasis:
                 observation_index, ratio_slice
             ]
         return weights
+
+    def _empty_factor_directions(
+        self, exposures: FloatArray, mask: BoolArray
+    ) -> FloatArray:
+        """Return the reduced-basis directions that carry empty factor returns.
+
+        A constrained factor is empty at an observation when no asset in `mask` has
+        exposure to it, for example a country closed for a holiday. All empty factors
+        have a zero return if and only if the reduced factor returns are orthogonal to
+        these directions.
+
+        Parameters
+        ----------
+        exposures : ndarray of shape (n_observations, n_assets, n_full_factors)
+            Full-basis exposures. The time axis must match the basis.
+
+        mask : ndarray of shape (n_observations, n_assets)
+            Assets to consider at each observation.
+
+        Returns
+        -------
+        directions : ndarray of shape (n_observations, n_directions, n_reduced_factors)
+            One row for each constrained factor that is empty at some observation. At
+            each observation, the nonzero rows are orthonormal.
+        """
+        is_empty_full = ~np.any(exposures, axis=1, where=mask[:, :, np.newaxis])
+
+        family_directions = []
+        for family, reduced_indices, ratio_slice in self._iter_families():
+            is_empty = is_empty_full[:, family.full_factor_indices]
+            is_empty_retained = is_empty[:, family.retained_local_indices]
+            is_empty_dropped = is_empty[:, [family.dropped_index_in_family]]
+
+            directions = np.zeros((*is_empty.shape, self.n_reduced_factors))
+            directions[:, family.retained_local_indices, reduced_indices] = (
+                is_empty_retained
+            )
+            # The dropped factor return is minus the ratio-weighted sum of the retained
+            # factor returns, of which the empty ones are already zero.
+            ratios = np.where(
+                is_empty_dropped & ~is_empty_retained,
+                self.constraint_ratios[:, ratio_slice],
+                0.0,
+            )
+            directions[:, family.dropped_index_in_family, reduced_indices] = (
+                safe_divide(ratios, np.linalg.norm(ratios, axis=1, keepdims=True))
+            )
+            family_directions.append(directions)
+
+        directions = np.concatenate(family_directions, axis=1)
+        return directions[:, directions.any(axis=(0, 2))]
 
 
 @dataclass(frozen=True)
