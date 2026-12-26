@@ -69,6 +69,10 @@ _MIN_HOMOGENIZATION_FACTOR = 1e-12
 # This matches the cutoff Portfolio uses to count invested assets.
 _POSITION_WEIGHT_TOLERANCE = 1e-5
 
+# A solver that stops at its iteration or time limit can return a point that is far
+# from feasible. We allow 10 basis points on the constraints of the returned weights.
+_SOLVER_LIMIT_TOLERANCE = 1e-3
+
 _BOUND_TO_FACTOR_WARNING_RATIO = 100_000
 
 _ResultT = TypeVar("_ResultT")
@@ -1628,6 +1632,7 @@ class ConvexOptimization(BaseOptimization, ABC):
                     solver=self.solver,
                     solver_params=self._solver_params,
                     ratio_bounds=ratio_bounds,
+                    scale_constraints=self._scale_constraints,
                 )
                 self.weights_ = self._expand_weights_to_full_universe(weights=weights)
             else:
@@ -1650,6 +1655,7 @@ class ConvexOptimization(BaseOptimization, ABC):
                                 solver_params=self._solver_params,
                                 ratio_bounds=ratio_bounds,
                                 index=i,
+                                scale_constraints=self._scale_constraints,
                             )
                             error = None
                         except OptimizationError as optimization_error:
@@ -3118,6 +3124,13 @@ def _solve_error_message(solver: str, status: str | None, params_string: str) ->
             " between the two. Try another solver, or set"
             " solver_params=dict(verbose=True) for diagnostic output"
         )
+    if status == cp.USER_LIMIT:
+        return (
+            f"Solver '{solver}' reached its iteration or time limit{params_string}"
+            " without satisfying all constraints. The problem may be infeasible."
+            " Review the constraints, raise the limit in `solver_params`, or try"
+            " another solver"
+        )
     return (
         f"Solver '{solver}' failed{params_string}. Try another solver, or set"
         " solver_params=dict(verbose=True) for diagnostic output"
@@ -3133,6 +3146,7 @@ def _solve(
     solver_params: dict,
     ratio_bounds: _RatioBounds | None = None,
     index: int = 0,
+    scale_constraints: cp.Constant | float = 1.0,
 ) -> tuple[FloatArray, dict[str, float]]:
     """Solve `problem` and return normalized weights and reported values.
 
@@ -3163,6 +3177,9 @@ def _solve(
     index : int, default=0
         Optimization index in a parameter sweep.
 
+    scale_constraints : cvxpy Constant | float, default=1.0
+        Positive factor used to scale the constraints for the solver.
+
     Returns
     -------
     weights : ndarray of shape (n_assets,)
@@ -3173,7 +3190,8 @@ def _solve(
     Raises
     ------
     ConvexOptimizationError
-        If solving fails, weights are unavailable, the factor is invalid, the
+        If solving fails, weights are unavailable, the solver stops at its iteration
+        or time limit without satisfying the constraints, the factor is invalid, the
         normalized weights violate position limits, Boolean values are inconsistent,
         or results are non-finite.
 
@@ -3217,6 +3235,12 @@ def _solve(
 
         if w.value is None:
             raise cp.SolverError("No solution found")
+
+        if status == cp.USER_LIMIT:
+            tolerance = _SOLVER_LIMIT_TOLERANCE * factor * scale_constraints
+            tolerance = np.asarray(tolerance.value, dtype=float).item()
+            if not all(c.value(tolerance) for c in problem.constraints):
+                raise cp.SolverError("The solution violates the constraints")
 
     except (cp.SolverError, sla.ArpackNoConvergence) as solver_error:
         params_string = " ".join(
