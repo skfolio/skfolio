@@ -173,12 +173,88 @@ def test_value_at_risk_view_coefficient(X, view):
     )
 
 
-def test_value_at_risk_zero_upper_view(X):
-    model = EntropyPooling(value_at_risk_views=["AAPL <= 0"]).fit(X)
+def test_value_at_risk_zero_upper_view(X, solver):
+    model = EntropyPooling(solver=solver, value_at_risk_views=["AAPL <= 0"]).fit(X)
     weights = model.return_distribution_.sample_weight
     np.testing.assert_allclose(
-        weights[X["AAPL"] <= 0].sum(), 1 - model.value_at_risk_beta, atol=1e-5
+        weights[X["AAPL"] < 0].sum(), 1 - model.value_at_risk_beta, atol=1e-5
     )
+
+
+def test_value_at_risk_upper_bound_with_fixed_mean(solver):
+    # The mean fixes the probability of a loss at exactly 5%, which satisfies the cap.
+    X = np.zeros((20, 1))
+    X[0, 0] = -0.10
+    model = EntropyPooling(
+        solver=solver, mean_views=["x0 == -0.005"], value_at_risk_views=["x0 <= 0"]
+    ).fit(X)
+    weights = model.return_distribution_.sample_weight
+    np.testing.assert_allclose(weights, 1 / len(X), atol=1e-6)
+
+
+@pytest.mark.parametrize("n_above, n_equal", [(1, 2), (4, 3), (8, 3), (5, 0)])
+def test_value_at_risk_quantile_coverage(solver, n_above, n_equal):
+    """Check both tail probabilities when the target is a loss or lies between losses.
+
+    Parameters
+    ----------
+    solver : str
+        Entropy pooling solver.
+
+    n_above : int
+        Number of losses strictly above the target.
+
+    n_equal : int
+        Number of losses equal to the target.
+    """
+    losses = np.zeros(100)
+    losses[:n_above] = 0.09
+    losses[n_above : n_above + n_equal] = 0.05
+    model = EntropyPooling(solver=solver, value_at_risk_views=["x0 == 0.05"])
+    model.fit(-losses[:, np.newaxis])
+
+    weights = model.return_distribution_.sample_weight
+    tail_probability = 1 - model.value_at_risk_beta
+    assert weights[losses > 0.05].sum() <= tail_probability + 1e-5
+    assert weights[losses >= 0.05].sum() >= tail_probability - 1e-5
+
+    # A valid prior quantile needs no reweighting, even when it lies between losses.
+    if n_above <= 5 <= n_above + n_equal:
+        np.testing.assert_allclose(weights, 1 / len(losses), atol=1e-5)
+
+
+@pytest.mark.parametrize(
+    "view, loss",
+    [
+        ("x0 <= 0", 0.0),
+        ("x0 <= 0.10", 0.0),
+        ("3 * x0 <= 0.15", 0.05),
+        ("3 * x0 == 0.15", 0.05),
+        ("x0 == prior(x0)", 1 - 99.9 / 100),
+    ],
+)
+def test_value_at_risk_satisfied_view(solver, view, loss):
+    X = np.full((100, 1), -loss)
+    X[0, 0] = -0.09
+    model = EntropyPooling(solver=solver, value_at_risk_views=[view]).fit(X)
+    weights = model.return_distribution_.sample_weight
+    np.testing.assert_allclose(weights, 1 / len(X), atol=1e-5)
+    assert sm.value_at_risk(X[:, 0], sample_weight=weights) == loss
+
+
+@pytest.mark.parametrize("op", ["==", ">="])
+def test_value_at_risk_view_roundoff(solver, op):
+    X = np.zeros((100, 1))
+    X[0, 0] = -0.09
+    reference = EntropyPooling(
+        solver=solver, value_at_risk_views=[f"x0 {op} 0.09"]
+    ).fit(X)
+    model = EntropyPooling(
+        solver=solver, value_at_risk_views=[f"3 * x0 {op} 0.27"]
+    ).fit(X)
+    weights = model.return_distribution_.sample_weight
+    np.testing.assert_allclose(weights, reference.return_distribution_.sample_weight)
+    np.testing.assert_allclose(weights[0], 1 - model.value_at_risk_beta, atol=1e-5)
 
 
 def test_value_at_risk_views(X, solver):
@@ -216,7 +292,10 @@ def test_value_at_risk_views_prior(X, solver):
     x = np.array(X)
     value_at_risk_prior = sm.value_at_risk(x)
     value_at_risk = sm.value_at_risk(x, sample_weight=sw)
-    np.testing.assert_almost_equal(model.relative_entropy_, 0.014598, 5)
+    # Only losses strictly above AMD's prior VaR count toward the 5% cap.
+    above = x[:, 1] < -value_at_risk_prior[1]
+    np.testing.assert_allclose(sw[above].sum(), 1 - model.value_at_risk_beta, atol=1e-5)
+    np.testing.assert_almost_equal(model.relative_entropy_, 0.014577, 5)
     assert np.all(sw >= 0)
     np.testing.assert_almost_equal(np.sum(sw), 1, 8)
     np.testing.assert_almost_equal(value_at_risk[0], value_at_risk_prior[0] * 1.2, 3)
@@ -1045,7 +1124,7 @@ def test_replace_prior_views(views):
 
     assert res == [
         "AAPL>= -16.25",
-        "AAPL >=495.7923749999999927",
+        "AAPL >=495.792375",
         "AAPL >= 7",
         "AAPL >=5.25",
         "AAPL ==2.8000000000000003",
@@ -1267,23 +1346,10 @@ def test_value_at_risk_view_error(X, solver):
     with pytest.raises(ValueError, match="You cannot mix multiple assets"):
         model.fit(X)
 
-    model = EntropyPooling(solver=solver, value_at_risk_views=["AAPL >= -0.5"])
-    with pytest.raises(
-        ValueError, match="Value-at-Risk views must be strictly positive"
-    ):
-        model.fit(X)
-
-    model = EntropyPooling(solver=solver, value_at_risk_views=["AAPL == -0.5"])
-    with pytest.raises(
-        ValueError, match="Value-at-Risk views must be strictly positive"
-    ):
-        model.fit(X)
-
-    model = EntropyPooling(solver=solver, value_at_risk_views=["AAPL <= -0.5"])
-    with pytest.raises(
-        ValueError, match="Value-at-Risk views must be strictly positive"
-    ):
-        model.fit(X)
+    for view in ["AAPL >= -0.5", "AAPL == -0.5", "AAPL <= -0.5"]:
+        model = EntropyPooling(solver=solver, value_at_risk_views=[view])
+        with pytest.raises(ValueError, match="views must be non-negative"):
+            model.fit(X)
 
     model = EntropyPooling(solver=solver, value_at_risk_views=["AAPL >= 0.9"])
     with pytest.raises(
