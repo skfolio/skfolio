@@ -1188,7 +1188,7 @@ wrapped estimator separately to each observation.
     Unlike factor exposures, which are typically winsorized and standardized by
     the exposure estimators, asset returns enter the cross-sectional regression
     unadjusted. Cleaning return data errors is an upstream responsibility, since
-    the same returns drive benchmark weights, realized performance and downstream
+    the same returns drive factor estimates, realized performance and downstream
     optimization. Winsorizing legitimate extreme returns would break the
     reconciliation of :math:`R = B\,f + \epsilon` and understate idiosyncratic
     risk for heavy-tailed assets. Extreme observations are already moderated by
@@ -1375,6 +1375,19 @@ At each date, an asset participates in the regression when it belongs to the
 estimation universe and its lagged exposures and return are finite. All other pairs
 receive zero regression weight. Assets outside the estimation universe still receive 
 exposures, idiosyncratic returns and forecasts where computable.
+
+A stock with a missing return keeps its benchmark weight and receives zero regression
+weight for the day. For example, if one Japanese stock's return is missing, the model
+can still estimate Japan's factor return from the other Japanese stocks.
+
+With a zero-sum constraint on country factors, the model also handles local market
+holidays automatically. When the Japanese market is closed, the model sets Japan's
+factor return to zero for the day and applies the benchmark-weighted zero-sum constraint
+to the remaining countries. This lets the model use returns from open markets without
+attributing any of their movements to Japan.
+
+The same rule applies to any constrained factor, such as an industry, when all assets
+exposed to it have zero regression weight.
 
 As a guard against underspecified regressions, `min_regression_assets` sets the
 minimum number of participating assets required at every observation after the

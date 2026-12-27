@@ -626,6 +626,34 @@ class TestAlphaWarmupEdgeCases:
         assert np.isfinite(mu[~np.isnan(alpha)]).all()
         assert np.isfinite(model.factor_model_.factor_mu).all()
 
+    def test_industry_without_alpha_estimates(self):
+        """Alpha availability can differ from return availability on the last date."""
+        rng = np.random.default_rng(42)
+        returns = rng.normal(scale=0.01, size=(self.N_OBS, self.N_ASSETS))
+        industry = np.repeat(np.arange(3), self.N_ASSETS // 3)
+        names = ["banks", "energy", "tech"]
+        panel, _ = make_panel(
+            returns,
+            extra_fields={
+                name: np.tile(industry == idx, (self.N_OBS, 1)).astype(float)
+                for idx, name in enumerate(names)
+            },
+        )
+        alpha = np.array([np.nan, 0.002, 0.004])[industry]
+        model = CharacteristicsFactorModel(
+            factors=[("market", GlobalFactor())]
+            + [(name, passthrough_factor(name, family="industry")) for name in names],
+            constrained_families=[("industry", "banks")],
+            alpha_estimator=_VectorAlpha(alpha),
+            spanned_alpha_shrinkage=0.0,
+            min_regression_assets=12,
+        )
+        model.fit(characteristics=panel)
+
+        np.testing.assert_allclose(
+            model.factor_model_.factor_mu, [0.003, 0, -0.001, 0.001], atol=1e-14
+        )
+
     def test_alpha_all_nan_returns_spanned_only(self):
         panel, X = self._make_data(seed=2027)
         model = self._make_model(_VectorAlpha(np.full(self.N_ASSETS, np.nan)))
