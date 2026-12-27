@@ -66,7 +66,8 @@ def _as_observation_array(values: ArrayLike) -> AnyArray:
     - timezone-aware dates retain their timezone as an object array of pandas timestamps.
       Dates with different timezones, or a mix of dates with and without a timezone,
       are rejected.
-    - object-dtype dates without a timezone are converted with NumPy datetime parsing.
+    - object-dtype dates without a timezone retain nanosecond precision for pandas
+      timestamps. Other dates use NumPy datetime parsing.
     - mixed string/non-string object arrays and custom object labels are rejected to
       avoid silently changing sample-axis semantics through string conversion.
 
@@ -103,8 +104,11 @@ def _as_observation_array(values: ArrayLike) -> AnyArray:
 
     if not any(_is_string_like(value) for value in flat):
         dates = np.where(missing, None, arr)
+        # NumPy treats Timestamp as a Python datetime, losing sub-microsecond digits.
         if any(
-            isinstance(value, datetime) and value.tzinfo is not None for value in flat
+            (isinstance(value, datetime) and value.tzinfo is not None)
+            or (isinstance(value, pd.Timestamp) and value.nanosecond != 0)
+            for value in flat
         ):
             try:
                 return pd.DatetimeIndex(dates.ravel()).to_numpy().reshape(arr.shape)

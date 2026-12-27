@@ -87,6 +87,12 @@ def test_naive_datetime_units_unchanged(unit):
     assert _as_observation_array(dates) is dates
 
 
+def test_naive_timestamp_observations_preserve_nanoseconds(make_container):
+    dates = pd.date_range("2024-01-01 09:00:00.123456789", periods=2, freq="ns")
+    container = make_container(list(dates))
+    np.testing.assert_array_equal(container.observations, dates.to_numpy())
+
+
 @pytest.mark.parametrize(
     "other", [pd.Timestamp("2024-01-02"), pd.Timestamp("2024-01-02", tz="UTC")]
 )
