@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v1.18.6 (2026-12-26)
+
+### Bug Fixes
+
+- **attribution**: Use a selective SVD fallback for ill-conditioned regressions
+  ([#640](https://github.com/skfolio/skfolio/pull/640),
+  [`7bc1219`](https://github.com/skfolio/skfolio/commit/7bc1219deabb87d038513c3ae3c4598ed445574c))
+
+
 ## v1.18.5 (2026-12-26)
 
 ### Bug Fixes
