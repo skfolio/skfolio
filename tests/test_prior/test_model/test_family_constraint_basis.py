@@ -141,6 +141,45 @@ class TestFamilyConstraintBasisProperties:
         np.testing.assert_array_equal(basis.retained_full_indices, [0, 1, 2, 4])
         np.testing.assert_array_equal(basis.full_to_reduced_index, [0, 1, 2, -1, 3])
 
+    def test_compute_restricted_bases(self, basis):
+        """Only empty constrained factors restrict the allowed factor returns."""
+        empty = np.zeros((basis.n_observations, basis.n_full_factors), dtype=bool)
+        empty[0, 4] = True  # The style factor is unconstrained.
+        empty[1, 3] = True  # The family constraint dropped this industry.
+        empty[2, [1, 3]] = True
+        empty[3, 1:4] = True  # The family constraint is redundant if all are empty.
+
+        restricted = basis.compute_restricted_bases(empty_factors=empty)
+
+        assert set(restricted) == {1, 2, 3}
+        for idx, n_free in [(1, 3), (2, 2), (3, 2)]:
+            transform = restricted[idx]
+            np.testing.assert_allclose(
+                transform.T @ transform, np.eye(n_free), atol=1e-14
+            )
+            full = _contract_matrix_from_public_state(basis, idx) @ transform
+            np.testing.assert_allclose(full[empty[idx]], 0.0, atol=1e-14)
+
+    @pytest.mark.parametrize("ratios", [[1e8, 1.0], [1.0, 1e-16]])
+    def test_compute_restricted_bases_extreme_ratios(self, basis, ratios):
+        """The only open industry must have zero return regardless of its weight."""
+        basis = basis.with_constraint_ratios(np.array([ratios]))
+        empty = np.array([[False, True, False, True, False]])
+
+        transform = basis.compute_restricted_bases(empty_factors=empty)[0]
+
+        # Only the market and style factors can have nonzero returns.
+        np.testing.assert_allclose(
+            transform @ transform.T, np.diag([1, 0, 0, 1]), atol=1e-14
+        )
+
+    def test_compute_restricted_bases_validate_masks(self, basis):
+        empty = np.zeros((basis.n_observations, basis.n_full_factors), dtype=bool)
+        with pytest.raises(ValueError, match="empty_factors"):
+            basis.compute_restricted_bases(empty_factors=empty[:-1])
+        with pytest.raises(ValueError, match="factor_mask"):
+            basis.compute_restricted_bases(empty_factors=empty, factor_mask=empty[0])
+
     def test_with_constraint_ratios(self, basis, rng):
         ratios = rng.standard_normal((12, basis.constraint_ratios.shape[1]))
         updated = basis.with_constraint_ratios(ratios)
@@ -192,8 +231,9 @@ class TestBasisTransforms:
         )
         return exposures, factor_names, basis
 
-    def test_reduce_exposures_shape_and_formula(self, setup):
+    def test_reduce_exposures_shape_and_formula(self, setup, rng):
         exposures, _, basis = setup
+        basis = basis.with_constraint_ratios(rng.random(basis.constraint_ratios.shape))
         reduced = basis.reduce_exposures(exposures)
         assert reduced.shape == (50, 30, basis.n_reduced_factors)
 
@@ -766,43 +806,3 @@ def test_stack_family_full_indices_returns_empty_array_without_families():
     stacked = _stack_family_full_indices(())
     assert stacked.dtype == int
     assert stacked.shape == (0,)
-
-
-class TestEmptyFactorDirections:
-    """Directions of the reduced basis that carry the returns of empty factors."""
-
-    @staticmethod
-    def _directions(mask):
-        """Three assets, one per country, with C dropped and ratios 3 and 4."""
-        mask = np.array(mask, dtype=bool)
-        basis = FamilyConstraintBasis(
-            n_full_factors=4,
-            family_constraints=(FamilyConstraint("country", np.array([1, 2, 3]), 2),),
-            constraint_ratios=np.tile([3.0, 4.0], (len(mask), 1)),
-        )
-        exposures = np.column_stack([np.ones(3), np.eye(3)])
-        return basis._empty_factor_directions(
-            np.tile(exposures, (len(mask), 1, 1)), mask
-        )
-
-    def test_directions(self):
-        directions = self._directions(
-            [[1, 1, 1], [0, 1, 1], [1, 1, 0], [0, 1, 0], [0, 0, 0]]
-        )
-
-        # One row per country. Columns are the market, A and B.
-        none, only_a, only_b = [0, 0, 0], [0, 1, 0], [0, 0, 1]
-        expected = [
-            [none, none, none],
-            [only_a, none, none],
-            # The return of C is -(3 * A + 4 * B)
-            [none, none, [0, 0.6, 0.8]],
-            # The return of A is zero, so C only depends on B
-            [only_a, none, only_b],
-            # The returns of A and B are zero, so C is zero as well
-            [only_a, only_b, none],
-        ]
-        np.testing.assert_allclose(directions, expected)
-
-    def test_no_direction_without_empty_factor(self):
-        assert self._directions([[1, 1, 1], [1, 1, 1]]).shape == (2, 0, 3)

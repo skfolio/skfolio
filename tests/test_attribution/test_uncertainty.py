@@ -1202,6 +1202,53 @@ class TestAttributionUncertaintyBasketNeutral:
             result.systematic.mu_uncertainty, expected.systematic.mu_uncertainty
         )
 
+    @pytest.mark.parametrize("dropped", ["A", "B", "C"])
+    @pytest.mark.parametrize("n_closed", [1, 2])
+    @pytest.mark.parametrize("with_market", [True, False])
+    def test_empty_countries(self, dropped, n_closed, with_market):
+        """The choice of dropped country must not affect uncertainty on a holiday."""
+        countries = np.repeat(np.eye(3), 2, axis=0)
+        names = ["A", "B", "C"]
+        families = ["country"] * 3
+        exposures = countries
+        if with_market:
+            names = ["Market", *names, "USD"]
+            families = ["market", *families, "currency"]
+            exposures = np.column_stack([np.ones(6), countries, countries[:, 0]])
+
+        model = _create_uncertainty_model(
+            n_obs=3, n_assets=6, n_factors=len(names), static_exposures=False
+        )
+        model["factor_names"] = np.array(names)
+        model["factor_families"] = np.array(families)
+        model["exposures"][:] = exposures
+        model["weights"] = np.array([1, 0, 0, 0, 0, 0])
+        model["regression_weights"][:] = 1
+        n_open_assets = 6 - 2 * n_closed
+        model["regression_weights"][-1, n_open_assets:] = 0
+        model["idio_variances"][:] = 1
+        model["family_constraint_basis"], _ = compute_family_constraint_basis(
+            constrained_families=[("country", dropped)],
+            factor_exposures=model["exposures"],
+            benchmark_weights=np.ones((3, 6)) / 6,
+            factor_names=model["factor_names"],
+            factor_families=model["factor_families"],
+        )
+
+        # A's return is its two-asset mean minus the mean across all trading assets.
+        # When only A trades, its country return is therefore zero.
+        country_se = np.sqrt((1 / 2 - 1 / 6) + (1 / 2 - 1 / n_open_assets)) / 2
+        expected = [country_se, 0, 0]
+        if with_market:
+            expected = [np.sqrt(1 / 6 + 1 / n_open_assets) / 2, *expected, np.nan]
+
+        result = realized_factor_attribution(**model, annualization_factor=1)
+        rolling = rolling_realized_factor_attribution(
+            **model, observations=np.arange(3), window_size=2, annualization_factor=1
+        )
+        np.testing.assert_allclose(result.factors.mu_contrib_uncertainty, expected)
+        np.testing.assert_allclose(rolling.factors.mu_contrib_uncertainty[0], expected)
+
     def test_partial_industry_warmup(self):
         """A single window can contain full, partial and missing variance coverage."""
         model = _create_uncertainty_model(

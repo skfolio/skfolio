@@ -11,9 +11,9 @@ from dataclasses import dataclass
 from functools import cached_property
 
 import numpy as np
+import scipy.linalg as sla
 
 from skfolio.typing import BoolArray, FloatArray, IntArray, StrArray
-from skfolio.utils.stats import safe_divide
 from skfolio.utils.tools import (
     _validate_non_negative_integer,
     _validate_positive_integer,
@@ -297,20 +297,18 @@ class FamilyConstraintBasis:
                 "(n_observations, n_assets, n_full_factors)."
             )
 
-        n_observations = exposures.shape[0]
+        n_observations, n_assets, n_factors = exposures.shape
         self._validate_observation_count(n_observations, "exposures")
-        _validate_factor_dimension(exposures.shape[2], self.n_full_factors, "exposures")
+        _validate_factor_dimension(n_factors, self.n_full_factors, "exposures")
 
-        exposures_reduced = exposures[:, :, self.retained_full_indices].astype(
-            float, copy=True
+        # Reducing one observation at a time avoids temporary arrays spanning the full
+        # history and keeps each reduced loading matrix contiguous in memory.
+        exposures_reduced = np.empty(
+            (n_observations, n_assets, self.n_reduced_factors), dtype=float
         )
-
-        for family, reduced_indices, ratio_slice in self._iter_families():
-            family_ratios = self.constraint_ratios[:, ratio_slice]
-            retained = exposures[:, :, family.retained_full_indices]
-            dropped = exposures[:, :, family.dropped_full_slice]
-            exposures_reduced[:, :, reduced_indices] = (
-                retained - dropped * family_ratios[:, np.newaxis, :]
+        for idx, loading_matrix in enumerate(exposures):
+            exposures_reduced[idx] = self.reduce_loading_matrix(
+                loading_matrix=loading_matrix, observation_index=idx
             )
 
         return exposures_reduced
@@ -358,6 +356,66 @@ class FamilyConstraintBasis:
             )
 
         return loading_reduced
+
+    def compute_restricted_bases(
+        self, empty_factors: BoolArray, factor_mask: BoolArray | None = None
+    ) -> dict[int, FloatArray]:
+        """Restrict the reduced basis to zero returns for empty constrained factors.
+
+        Parameters
+        ----------
+        empty_factors : ndarray of shape (n_observations, n_full_factors)
+            Boolean mask of factors with no exposure among assets with positive
+            regression weights. Factors outside constrained families are ignored.
+
+        factor_mask : ndarray of shape (n_reduced_factors,), optional
+            Boolean mask selecting the reduced factors included in the regression.
+            By default, all reduced factors are included.
+
+        Returns
+        -------
+        restricted_bases : dict of int to ndarray
+            Each affected observation maps to a matrix whose orthonormal columns span
+            the permitted factor returns in the selected reduced coordinates.
+
+        Raises
+        ------
+        ValueError
+            If either mask has an incompatible shape.
+        """
+        empty_factors = np.asarray(empty_factors, dtype=bool)
+        if empty_factors.shape != (self.n_observations, self.n_full_factors):
+            raise ValueError(
+                "empty_factors must have shape (n_observations, n_full_factors)."
+            )
+        if factor_mask is not None:
+            factor_mask = np.asarray(factor_mask, dtype=bool)
+            if factor_mask.shape != (self.n_reduced_factors,):
+                raise ValueError("factor_mask must have shape (n_reduced_factors,).")
+
+        constrained_indices = _stack_family_full_indices(self.family_constraints)
+        empty_factors = empty_factors[:, constrained_indices]
+        restricted_bases = {}
+        for idx in np.flatnonzero(empty_factors.any(axis=1)):
+            # Each unit vector selects an empty factor's return, even when the family
+            # constraint dropped that factor from the reduced basis.
+            indices = constrained_indices[empty_factors[idx]]
+            rows = indices[:, np.newaxis] == np.arange(self.n_full_factors)
+            constraints = self.reduce_loading_matrix(rows, observation_index=int(idx))
+
+            # Empty retained factors already have zero returns. Keeping their weights in
+            # the dropped factors' rows can make independent constraints nearly parallel.
+            reduced_indices = self.full_to_reduced_index[indices]
+            dropped = reduced_indices == -1
+            constraints[np.ix_(dropped, reduced_indices[~dropped])] = 0.0
+            if factor_mask is not None:
+                constraints = constraints[:, factor_mask]
+
+            # Row scaling keeps small but nonzero constraints visible to the SVD.
+            scale = np.max(np.abs(constraints), axis=1, keepdims=True, initial=0.0)
+            np.divide(constraints, scale, out=constraints, where=scale != 0)
+            restricted_bases[int(idx)] = sla.null_space(constraints)
+        return restricted_bases
 
     def reduce_factor_returns(self, factor_returns: FloatArray) -> FloatArray:
         """Reduce full-basis factor returns to reduced-basis factor returns.
@@ -728,57 +786,6 @@ class FamilyConstraintBasis:
                 observation_index, ratio_slice
             ]
         return weights
-
-    def _empty_factor_directions(
-        self, exposures: FloatArray, mask: BoolArray
-    ) -> FloatArray:
-        """Return the reduced-basis directions that carry empty factor returns.
-
-        A constrained factor is empty at an observation when no asset in `mask` has
-        exposure to it, for example a country closed for a holiday. All empty factors
-        have a zero return if and only if the reduced factor returns are orthogonal to
-        these directions.
-
-        Parameters
-        ----------
-        exposures : ndarray of shape (n_observations, n_assets, n_full_factors)
-            Full-basis exposures. The time axis must match the basis.
-
-        mask : ndarray of shape (n_observations, n_assets)
-            Assets to consider at each observation.
-
-        Returns
-        -------
-        directions : ndarray of shape (n_observations, n_directions, n_reduced_factors)
-            One row for each constrained factor that is empty at some observation. At
-            each observation, the nonzero rows are orthonormal.
-        """
-        is_empty_full = ~np.any(exposures, axis=1, where=mask[:, :, np.newaxis])
-
-        family_directions = []
-        for family, reduced_indices, ratio_slice in self._iter_families():
-            is_empty = is_empty_full[:, family.full_factor_indices]
-            is_empty_retained = is_empty[:, family.retained_local_indices]
-            is_empty_dropped = is_empty[:, [family.dropped_index_in_family]]
-
-            directions = np.zeros((*is_empty.shape, self.n_reduced_factors))
-            directions[:, family.retained_local_indices, reduced_indices] = (
-                is_empty_retained
-            )
-            # The dropped factor return is minus the ratio-weighted sum of the retained
-            # factor returns, of which the empty ones are already zero.
-            ratios = np.where(
-                is_empty_dropped & ~is_empty_retained,
-                self.constraint_ratios[:, ratio_slice],
-                0.0,
-            )
-            directions[:, family.dropped_index_in_family, reduced_indices] = (
-                safe_divide(ratios, np.linalg.norm(ratios, axis=1, keepdims=True))
-            )
-            family_directions.append(directions)
-
-        directions = np.concatenate(family_directions, axis=1)
-        return directions[:, directions.any(axis=(0, 2))]
 
 
 @dataclass(frozen=True)

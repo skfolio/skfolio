@@ -125,9 +125,15 @@ from typing import ClassVar
 import numpy as np
 import pandas as pd
 import pytest
+from sklearn.linear_model import HuberRegressor
 
 from skfolio.descriptor import EWMarketBeta, Passthrough
-from skfolio.factor_exposure import FixedWeightedFactor
+from skfolio.factor_exposure import (
+    FixedWeightedFactor,
+    GlobalFactor,
+    OneHotCategoricalFactors,
+)
+from skfolio.linear_model import CSLinearRegressorWrapper
 from skfolio.moments import BlockDiagonalEWCovariance
 from skfolio.moments.variance import EWVariance
 from skfolio.prior import CharacteristicsFactorModel, EmpiricalPrior
@@ -1219,6 +1225,61 @@ class TestBasketNeutralConstraints:
             reconstructed,
             rtol=1e-10,
         )
+
+
+@pytest.mark.parametrize(
+    "cs_regressor, expected_market",
+    [
+        (None, 0.02),
+        (CSLinearRegressorWrapper(HuberRegressor(fit_intercept=False, alpha=0)), 0.01),
+    ],
+    ids=["least_squares", "huber"],
+)
+def test_empty_country_and_industry(cs_regressor, expected_market):
+    """Simultaneous closures affect only the factor returns on the holiday."""
+    holiday = 30
+    returns = np.random.default_rng(42).normal(0, 0.01, (60, 36))
+    country = np.repeat(np.arange(3), 12)
+    industry = np.tile(np.repeat(np.arange(3), 4), 3)
+    # The two outliers in each country-industry pair raise the mean by one percentage
+    # point. Huber clips their influence symmetrically, leaving the market return at 1%.
+    returns[holiday] = (
+        0.01
+        + np.array([0, 0.002, -0.002])[country]
+        + np.array([0, 0.004, -0.004])[industry]
+        + np.tile([-0.02, -0.001, 0.001, 0.06], 9)
+    )
+    panel, _ = make_panel(returns)
+    panel.add_categorical_field(
+        "country", np.tile(country, (60, 1)), levels=["DE", "JP", "US"]
+    )
+    panel.add_categorical_field(
+        "industry", np.tile(industry, (60, 1)), levels=["A", "B", "C"]
+    )
+    model = CharacteristicsFactorModel(
+        factors=[
+            ("market", GlobalFactor()),
+            ("country", OneHotCategoricalFactors("country", family="country")),
+            ("industry", OneHotCategoricalFactors("industry", family="industry")),
+        ],
+        constrained_families=[("country", "DE"), ("industry", "C")],
+        cs_regressor=cs_regressor,
+        min_regression_assets=10,
+    )
+    reference = model.fit(characteristics=panel).factor_model_
+    panel["returns"][holiday, (country == 0) | (industry == 0)] = np.nan
+    fm = model.fit(characteristics=panel).factor_model_
+
+    idx = np.flatnonzero(fm.observations == holiday)[0]
+    expected = [expected_market, 0, 0.002, -0.002, 0, 0.004, -0.004]
+    np.testing.assert_allclose(fm.factor_returns[idx], expected, atol=1e-6)
+    np.testing.assert_array_equal(fm.exposures, reference.exposures)
+    other_dates = fm.observations != holiday
+    np.testing.assert_allclose(
+        fm.factor_returns[other_dates],
+        reference.factor_returns[other_dates],
+        atol=1e-14,
+    )
 
 
 class TestFamilyConstraintBasisMode:

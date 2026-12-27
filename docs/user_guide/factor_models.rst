@@ -1188,10 +1188,10 @@ wrapped estimator separately to each observation.
     Unlike factor exposures, which are typically winsorized and standardized by
     the exposure estimators, asset returns enter the cross-sectional regression
     unadjusted. Cleaning return data errors is an upstream responsibility, since
-    the same returns drive realized performance and downstream optimization.
-    Winsorizing legitimate extreme returns would break the reconciliation of
-    :math:`R = B\,f + \epsilon` and understate idiosyncratic risk for heavy-tailed
-    assets. Extreme observations are already moderated by
+    the same returns drive factor estimates, realized performance and downstream
+    optimization. Winsorizing legitimate extreme returns would break the
+    reconciliation of :math:`R = B\,f + \epsilon` and understate idiosyncratic
+    risk for heavy-tailed assets. Extreme observations are already moderated by
     regression weights (`regression_mcap_power` and `inv_idio_variance_weight_shrinkage`). 
     When the factor-return regression needs to further reduce the influence of extreme 
     asset returns, use a robust regressor such as `HuberRegressor` through 
@@ -1376,12 +1376,18 @@ estimation universe and its lagged exposures and return are finite. All other pa
 receive zero regression weight. Assets outside the estimation universe still receive 
 exposures, idiosyncratic returns and forecasts where computable.
 
-A missing return alone does not change the benchmark weight of an asset. It therefore
-shifts neither the benchmark-weighted centering of the exposures nor the
-:ref:`zero-sum constraints <factor_model_zero_sum_constraints>`. When no asset with a
-positive regression weight has exposure to a constrained factor, for example when a
-whole country is on holiday, the return of that factor is set to zero at that date and
-the constraint applies to the other factors of the family.
+A stock with a missing return keeps its benchmark weight and receives zero regression
+weight for the day. For example, if one Japanese stock's return is missing, the model
+can still estimate Japan's factor return from the other Japanese stocks.
+
+With a zero-sum constraint on country factors, the model also handles local market
+holidays automatically. When the Japanese market is closed, the model sets Japan's
+factor return to zero for the day and applies the benchmark-weighted zero-sum constraint
+to the remaining countries. This lets the model use returns from open markets without
+attributing any of their movements to Japan.
+
+The same rule applies to any constrained factor, such as an industry, when all assets
+exposed to it have zero regression weight.
 
 As a guard against underspecified regressions, `min_regression_assets` sets the
 minimum number of participating assets required at every observation after the

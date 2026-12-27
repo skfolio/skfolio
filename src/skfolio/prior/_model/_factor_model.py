@@ -1452,10 +1452,10 @@ class FactorModel:
             + k \ln(n_t)
 
         Here :math:`n_t` is the number of valid samples at observation :math:`t` and
-        :math:`k = \text{n\_regressors}` is the effective number of regressors (reduced
-        dimension when family constraints are active). Lower AIC/BIC indicate a better
-        fit-complexity trade-off; BIC penalises complexity more heavily than AIC for
-        large cross-sections.
+        :math:`k` is the number of independent regressors at that observation after
+        accounting for family constraints and empty factors. Lower AIC/BIC indicate a
+        better fit-complexity trade-off. BIC penalises complexity more heavily than AIC
+        for large cross-sections.
 
         Returns
         -------
@@ -1472,16 +1472,13 @@ class FactorModel:
         lagged_exposures = regression_data.exposures
         factor_returns = regression_data.factor_returns
         idio_returns = regression_data.idio_returns
-        regression_weights = regression_data.regression_weights
+        estimation_mask = regression_data.estimation_mask
+        estimation_weights = regression_data.estimation_weights
 
         systematic_returns = (
             lagged_exposures @ factor_returns[:, :, np.newaxis]
         ).squeeze(-1)
         asset_returns = systematic_returns + idio_returns
-        finite_mask = np.isfinite(asset_returns)
-        estimation_mask, estimation_weights = self._estimation_mask_and_weights(
-            finite_mask, regression_weights
-        )
         n_valid = estimation_mask.sum(axis=1)
         weight_sum = estimation_weights.sum(axis=1)
         normalized_weights = safe_divide(
@@ -1494,8 +1491,8 @@ class FactorModel:
         tss = (normalized_weights * (asset_returns - mean[:, None]) ** 2).sum(axis=1)
         r2 = 1.0 - safe_divide(rss, tss, fill_value=np.nan)
 
-        k = self._n_regressors
-        valid_aic = n_valid > k
+        k = regression_data.n_regressors
+        valid_aic = (n_valid > k) & np.all(np.isfinite(factor_returns), axis=1)
         valid_adj = n_valid > k + 1
         with np.errstate(divide="ignore", invalid="ignore"):
             log_msr = np.where(valid_aic, np.log(rss), np.nan)
@@ -1530,7 +1527,8 @@ class FactorModel:
 
         When :attr:`family_constraint_basis` is set, the design matrix and factor
         returns are projected into the reduced (full-rank) basis, so the columns are the
-        reduced-basis factor names rather than the full `factor_names`.
+        reduced-basis factor names rather than the full `factor_names`. Factors whose
+        returns are fixed at zero have no t-statistic for that observation.
 
         Returns
         -------
@@ -1884,7 +1882,8 @@ class FactorModel:
         multicollinearity.
 
         When :attr:`family_constraint_basis` is set, VIFs are computed in the reduced
-        (full-rank) basis.
+        basis. On dates with empty factors, each VIF refers to the factor's direction
+        projected into the restricted basis. Factors fixed at zero have no VIF.
 
         Returns
         -------
@@ -2652,34 +2651,71 @@ class FactorModel:
             regression_weights = regression_weights[lag:]
 
         family_basis = self.family_constraint_basis
+        exposure_basis = None
+        exposures_reduced = lagged_exposures
         if family_basis is not None:
             exposure_basis = family_basis[:-lag] if lag > 0 else family_basis
-            lagged_exposures = exposure_basis.reduce_exposures(lagged_exposures)
+            exposures_reduced = exposure_basis.reduce_exposures(lagged_exposures)
             factor_returns = family_basis.reduce_factor_returns(factor_returns)
-            factor_names = self._reduced_factor_names
-            regression_factor_mask = ~self._reduced_factor_is_currency
-        else:
-            factor_names = self.factor_names
-            regression_factor_mask = ~self._factor_is_currency
 
+        regression_factor_mask = ~self._reduced_factor_is_currency
         if not np.all(regression_factor_mask):
-            lagged_exposures = lagged_exposures[:, :, regression_factor_mask]
+            exposures_reduced = exposures_reduced[:, :, regression_factor_mask]
             factor_returns = factor_returns[:, regression_factor_mask]
-            factor_names = factor_names[regression_factor_mask]
 
-        if len(factor_names) == 0:
+        n_observations, _, n_factors = exposures_reduced.shape
+        if n_factors == 0:
             raise ValueError(
                 "No cross-sectional regression factors are available. Currency factors "
                 "are direct factors and do not have regression diagnostics."
             )
 
+        finite_mask = np.isfinite(idio_returns) & np.all(
+            np.isfinite(exposures_reduced), axis=2
+        )
+        estimation_mask, estimation_weights = self._estimation_mask_and_weights(
+            finite_mask, regression_weights
+        )
+        n_regressors = np.full(n_observations, n_factors, dtype=int)
+        restricted_svd = {}
+        if exposure_basis is not None:
+            # An empty factor may be the one dropped by the family constraint, so we
+            # check the full exposures before applying the restriction in reduced space.
+            empty_factors = ~np.any(
+                lagged_exposures, axis=1, where=estimation_mask[:, :, np.newaxis]
+            )
+            restricted_bases = exposure_basis.compute_restricted_bases(
+                empty_factors=empty_factors, factor_mask=regression_factor_mask
+            )
+            for idx, restricted_basis in restricted_bases.items():
+                # Other exposures may still be collinear. Scores and standard errors
+                # depend on the rank of the fitted design.
+                mask = estimation_mask[idx]
+                design = exposures_reduced[idx, mask] @ restricted_basis
+                design *= np.sqrt(estimation_weights[idx, mask, None])
+                _, singular_values, right_vectors_transposed = np.linalg.svd(
+                    design, full_matrices=False
+                )
+                tolerance = max(design.shape) * np.finfo(design.dtype).eps
+                cutoff = tolerance * singular_values.max(initial=0.0)
+                singular_values[singular_values <= cutoff] = 0.0
+                n_regressors[idx] = np.count_nonzero(singular_values)
+
+                # Each row expresses a reported coefficient in the regression basis. A
+                # zero row means the constraint fixed that coefficient at zero.
+                directions = restricted_basis @ right_vectors_transposed.T
+                directions[np.linalg.norm(directions, axis=1) <= tolerance] = np.nan
+                restricted_svd[idx] = singular_values, directions
+
         return _RegressionData(
             observations=self.observations[lag:],
-            exposures=lagged_exposures,
+            exposures=exposures_reduced,
             factor_returns=factor_returns,
             idio_returns=idio_returns,
-            regression_weights=regression_weights,
-            factor_names=factor_names,
+            estimation_mask=estimation_mask,
+            estimation_weights=estimation_weights,
+            restricted_svd=restricted_svd,
+            n_regressors=n_regressors,
         )
 
     @cached_property
@@ -2703,16 +2739,10 @@ class FactorModel:
         lagged_exposures = regression_data.exposures
         factor_returns = regression_data.factor_returns
         idio_returns = regression_data.idio_returns
-        regression_weights = regression_data.regression_weights
+        estimation_mask = regression_data.estimation_mask
+        estimation_weights = regression_data.estimation_weights
 
         n_observations, _, n_factors = lagged_exposures.shape
-
-        finite_mask = np.isfinite(idio_returns) & np.all(
-            np.isfinite(lagged_exposures), axis=2
-        )
-        estimation_mask, estimation_weights = self._estimation_mask_and_weights(
-            finite_mask, regression_weights
-        )
 
         n_valid = estimation_mask.sum(axis=1)
         idio_returns = np.where(estimation_mask, idio_returns, 0.0)
@@ -2722,16 +2752,35 @@ class FactorModel:
         weighted_exposures *= np.sqrt(estimation_weights)[..., None]
         gram_matrices = weighted_exposures.transpose(0, 2, 1) @ weighted_exposures
 
-        degrees_of_freedom = (n_valid - n_factors).astype(float)
-        valid_design = degrees_of_freedom > 0
-        valid_t_stats = valid_design & np.all(np.isfinite(factor_returns), axis=1)
+        degrees_of_freedom = n_valid - regression_data.n_regressors
+        use_batched_solve = degrees_of_freedom > 0
 
-        t_stats = np.full((n_observations, n_factors), np.nan)
+        gram_inverse_diagonal = np.full((n_observations, n_factors), np.nan)
         vif = np.full((n_observations, n_factors), np.nan)
         condition_numbers = np.full(n_observations, np.nan)
 
-        if np.any(valid_design):
-            gram_matrices = gram_matrices[valid_design]
+        # Empty factors can leave a different number of independent regressors on each
+        # date. We handle those dates separately from the batched solve.
+        restricted_svd = regression_data.restricted_svd
+        for idx, (singular_values, directions) in restricted_svd.items():
+            use_batched_solve[idx] = False
+            if degrees_of_freedom[idx] <= 0 or not singular_values.size:
+                continue
+            condition_numbers[idx] = (
+                (singular_values[0] / singular_values[-1]) ** 2
+                if singular_values[-1] > 0
+                else np.inf
+            )
+            squared_directions = directions**2
+            inverse_singular_values = safe_divide(1.0, singular_values)
+            gram_inverse_diagonal[idx] = squared_directions @ inverse_singular_values**2
+            # VIF uses a unit direction for both the Gram matrix and its inverse.
+            gram_diagonal = squared_directions @ singular_values**2
+            squared_norms = squared_directions.sum(axis=1)
+            vif[idx] = gram_diagonal * gram_inverse_diagonal[idx] / squared_norms**2
+
+        if np.any(use_batched_solve):
+            gram_matrices = gram_matrices[use_batched_solve]
             identity = np.broadcast_to(np.eye(n_factors), gram_matrices.shape).copy()
             try:
                 gram_inverse = np.linalg.solve(gram_matrices, identity)
@@ -2739,28 +2788,20 @@ class FactorModel:
                 gram_inverse = np.linalg.pinv(gram_matrices)
 
             gram_diagonal = np.einsum("tii->ti", gram_matrices, optimize=True)
-            gram_inverse_diagonal = np.einsum("tii->ti", gram_inverse, optimize=True)
-            vif[valid_design] = gram_diagonal * gram_inverse_diagonal
-            condition_numbers[valid_design] = np.linalg.cond(gram_matrices)
+            gram_inverse_diagonal[use_batched_solve] = np.einsum(
+                "tii->ti", gram_inverse, optimize=True
+            )
+            vif[use_batched_solve] = (
+                gram_diagonal * gram_inverse_diagonal[use_batched_solve]
+            )
+            condition_numbers[use_batched_solve] = np.linalg.cond(gram_matrices)
 
-            if np.any(valid_t_stats):
-                t_stats_mask = valid_t_stats[valid_design]
-                residual_variance = (
-                    rss[valid_t_stats] / degrees_of_freedom[valid_t_stats]
-                )
-                standard_error = np.sqrt(
-                    np.maximum(
-                        residual_variance[:, None]
-                        * gram_inverse_diagonal[t_stats_mask],
-                        0.0,
-                    )
-                )
-                with np.errstate(divide="ignore", invalid="ignore"):
-                    t_stats[valid_t_stats] = np.where(
-                        standard_error > 0,
-                        factor_returns[valid_t_stats] / standard_error,
-                        np.nan,
-                    )
+        residual_variance = safe_divide(rss, degrees_of_freedom, fill_value=np.nan)
+        standard_error = np.sqrt(
+            np.maximum(residual_variance[:, None] * gram_inverse_diagonal, 0.0)
+        )
+        t_stats = safe_divide(factor_returns, standard_error, fill_value=np.nan)
+        t_stats[~np.all(np.isfinite(factor_returns), axis=1)] = np.nan
 
         return _GramDiagnostics(
             t_stats=t_stats, vif=vif, condition_number=condition_numbers
@@ -2807,11 +2848,6 @@ class FactorModel:
     def _reduced_regression_factor_names(self) -> StrArray:
         """Reduced-basis factor names estimated by cross-sectional regression."""
         return self._reduced_factor_names[~self._reduced_factor_is_currency]
-
-    @property
-    def _n_regressors(self) -> int:
-        """Effective number of independent regressors."""
-        return len(self._reduced_regression_factor_names)
 
     def _resolve_cs_weighting(
         self,
@@ -3193,8 +3229,10 @@ class _RegressionData(NamedTuple):
     exposures: FloatArray
     factor_returns: FloatArray
     idio_returns: FloatArray
-    regression_weights: FloatArray | None
-    factor_names: StrArray
+    estimation_mask: BoolArray
+    estimation_weights: FloatArray
+    restricted_svd: dict[int, tuple[FloatArray, FloatArray]]
+    n_regressors: IntArray
 
 
 def _multi_line_plot(df: pd.DataFrame, title: str, yaxis_title: str) -> go.Figure:

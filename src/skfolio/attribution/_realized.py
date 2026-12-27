@@ -24,7 +24,7 @@ from skfolio.attribution._model import (
 )
 from skfolio.attribution._utils import _cov_with_centered, _validate_no_nan
 from skfolio.typing import ArrayLike, BoolArray, FloatArray, StrArray
-from skfolio.utils.stats import is_cholesky_dec, safe_divide
+from skfolio.utils.stats import _ill_conditioned_gram_mask, safe_divide
 
 if TYPE_CHECKING:
     from skfolio.prior._model._family_constraint_basis import FamilyConstraintBasis
@@ -347,12 +347,8 @@ def realized_factor_attribution(
         exposures, idio_returns, exposure_is_static
     )
 
-    if idio_variances is not None:
-        regression_weights, idio_variances = _prepare_uncertainty_inputs(
-            regression_weights=regression_weights,  # ty: ignore[invalid-argument-type]
-            idio_variances=idio_variances,
-            inactive_mask=inactive_mask,
-        )
+    if regression_weights is not None and inactive_mask.any():
+        regression_weights = np.where(inactive_mask, 0.0, regression_weights)
 
     return _realized_factor_attribution_core(
         factor_returns=factor_returns,
@@ -612,12 +608,8 @@ def rolling_realized_factor_attribution(
         exposures, idio_returns, exposure_is_static
     )
 
-    if idio_variances is not None:
-        regression_weights, idio_variances = _prepare_uncertainty_inputs(
-            regression_weights=regression_weights,  # ty: ignore[invalid-argument-type]
-            idio_variances=idio_variances,
-            inactive_mask=inactive_mask,
-        )
+    if regression_weights is not None and inactive_mask.any():
+        regression_weights = np.where(inactive_mask, 0.0, regression_weights)
 
     # Masking inactive asset-observation pairs can expand exposures from 2D to 3D.
     # The resulting shape determines whether exposures are sliced for each window.
@@ -848,18 +840,6 @@ def _zero_inactive_entries(
         exposures = np.where(exposure_inactive, 0.0, exposures)
 
     return exposures, idio_returns, inactive_mask
-
-
-def _prepare_uncertainty_inputs(
-    regression_weights: FloatArray,
-    idio_variances: FloatArray,
-    inactive_mask: BoolArray,
-) -> tuple[FloatArray, FloatArray]:
-    """Zero unavailable asset-observation pairs in uncertainty inputs."""
-    unavailable_mask = inactive_mask | np.isnan(idio_variances)
-    regression_weights = np.where(unavailable_mask, 0.0, regression_weights)
-    idio_variances = np.where(unavailable_mask, 0.0, idio_variances)
-    return regression_weights, idio_variances
 
 
 def _realized_factor_attribution_core(
@@ -1262,8 +1242,8 @@ def _compute_attribution_uncertainty(
     \operatorname{diag}(\sigma^2_{\varepsilon,i,t})`. If the Gram matrix
     :math:`B_t^\top W_t B_t` is singular, the pseudo-inverse replaces its inverse.
 
-    With `family_constraint_basis`, contribution exposures are projected into the
-    reduced basis before computing their variances.
+    With `family_constraint_basis`, asset and contribution exposures use the same
+    reduced basis and restrictions on empty factors as the regression.
 
     The systematic mean return standard error is
 
@@ -1332,45 +1312,48 @@ def _compute_attribution_uncertainty(
         (n_observations, *contribution_masks.shape),
     )
 
-    if family_constraint_basis is not None:
-        exposures = family_constraint_basis.reduce_exposures(
-            np.broadcast_to(exposures, (n_observations, n_assets, n_factors))
-        )
-        contribution_exposures = family_constraint_basis.reduce_exposures(
-            contribution_exposures
-        )
-
-    # We exclude currency factors from the regression because we observe their returns
-    # directly.
+    # Currency returns are observed directly, so we exclude them from the regression.
+    regression_factor_mask = None
     if factor_families is not None and np.any(factor_families == _CURRENCY):
         regression_factor_mask = factor_families != _CURRENCY
         if family_constraint_basis is not None:
             regression_factor_mask = regression_factor_mask[
                 family_constraint_basis.retained_full_indices
             ]
+
+    restricted_bases = {}
+    if family_constraint_basis is not None:
+        exposures = np.broadcast_to(exposures, (n_observations, n_assets, n_factors))
+        # An asset can participate in the regression before its variance estimate is
+        # available. Only the regression weights determine which factors were empty.
+        empty_factors = ~np.any(
+            exposures, axis=1, where=(regression_weights > 0)[:, :, np.newaxis]
+        )
+        restricted_bases = family_constraint_basis.compute_restricted_bases(
+            empty_factors=empty_factors, factor_mask=regression_factor_mask
+        )
+        exposures = family_constraint_basis.reduce_exposures(exposures)
+        contribution_exposures = family_constraint_basis.reduce_exposures(
+            contribution_exposures
+        )
+
+    if regression_factor_mask is not None:
         exposures = exposures[..., regression_factor_mask]
         contribution_exposures = contribution_exposures[..., regression_factor_mask]
+
+    missing_variances = np.isnan(idio_variances)
+    if missing_variances.any():
+        regression_weights = np.where(missing_variances, 0.0, regression_weights)
+        idio_variances = np.where(missing_variances, 0.0, idio_variances)
 
     gram_subscripts = "tn,nk,nl->tkl" if exposures.ndim == 2 else "tn,tnk,tnl->tkl"
     gram_matrices = np.einsum(
         gram_subscripts, regression_weights, exposures, exposures, optimize=True
     )
 
-    # Roundoff can leave a positive pivot for collinear exposures. We reduce the
-    # diagonal only for this check so the margin is relative to each factor's scale.
-    shifted_gram = gram_matrices.copy()
-    diagonal_idx = np.arange(gram_matrices.shape[-1])
-    shifted_gram[:, diagonal_idx, diagonal_idx] *= 1.0 - np.sqrt(np.finfo(float).eps)
-    try:
-        np.linalg.cholesky(shifted_gram)
-    except np.linalg.LinAlgError:
-        # A batched Cholesky failure does not tell us which observations failed.
-        use_svd = np.array([not is_cholesky_dec(matrix) for matrix in shifted_gram])
-    else:
-        use_svd = np.zeros(n_observations, dtype=bool)
-
-    # We release the copy before allocating the sandwich middle term.
-    del shifted_gram
+    use_svd = _ill_conditioned_gram_mask(gram_matrices)
+    # Restricted observations can have different numbers of regression factors.
+    use_svd[list(restricted_bases)] = True
 
     contribution_variances = np.zeros(len(contribution_masks))
     for observation_idx in np.flatnonzero(use_svd):
@@ -1379,12 +1362,19 @@ def _compute_attribution_uncertainty(
             continue
         asset_exposures = (
             exposures if exposures.ndim == 2 else exposures[observation_idx]
-        )
+        )[available_assets]
+        observation_contributions = contribution_exposures[observation_idx]
+        restricted_basis = restricted_bases.get(int(observation_idx))
+        if restricted_basis is not None:
+            if restricted_basis.shape[1] == 0:
+                continue
+            asset_exposures = asset_exposures @ restricted_basis
+            observation_contributions = observation_contributions @ restricted_basis
         contribution_variances += _compute_contribution_variances_via_svd(
-            exposures=asset_exposures[available_assets],
+            exposures=asset_exposures,
             regression_weights=regression_weights[observation_idx, available_assets],
             idio_variances=idio_variances[observation_idx, available_assets],
-            contribution_exposures=contribution_exposures[observation_idx],
+            contribution_exposures=observation_contributions,
         )
 
     if not use_svd.all():
