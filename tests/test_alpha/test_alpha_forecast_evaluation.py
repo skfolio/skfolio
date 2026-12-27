@@ -403,6 +403,155 @@ class TestAlphaForecastEvaluation:
             2.0 * period_quantile["annualized_ir"],
         )
 
+    @pytest.mark.parametrize("holding_period", [1, 4, 5])
+    @pytest.mark.parametrize("evaluation_step", [None, 1])
+    def test_return_summaries_scale_by_holding_period(
+        self, alpha_deterministic_panel, holding_period, evaluation_step
+    ):
+        """Portfolio and quantile volatility and IR account for holding_period."""
+        annualization_factor = 252.0
+        evaluation = alpha_forecast_evaluation(
+            _fixed_signal_alpha(),
+            alpha_deterministic_panel,
+            holding_period=holding_period,
+            signal_lag=1,
+            evaluation_step=evaluation_step,
+            n_forward_periods=1,
+            quantiles=(0.25,),
+            annualization_factor=annualization_factor,
+        )
+
+        portfolio_summary = evaluation.portfolio_summary()
+        for row_name, returns in (
+            ("rank_weighted_portfolio", evaluation.rank_weighted_portfolio_return),
+            ("zscore_weighted_portfolio", evaluation.zscore_weighted_portfolio_return),
+        ):
+            expected_mean = np.nanmean(returns) * annualization_factor
+            expected_vol = np.nanstd(returns, ddof=1) * np.sqrt(
+                annualization_factor * holding_period
+            )
+            assert portfolio_summary.loc[row_name, "annualized_mean"] == pytest.approx(
+                expected_mean
+            )
+            assert portfolio_summary.loc[row_name, "annualized_vol"] == pytest.approx(
+                expected_vol
+            )
+            assert portfolio_summary.loc[row_name, "annualized_ir"] == pytest.approx(
+                expected_mean / expected_vol
+            )
+
+        quantile_summary = evaluation.quantile_summary()
+        spread = evaluation.quantile_spread[:, 0]
+        expected_q_mean = np.nanmean(spread) * annualization_factor
+        expected_q_vol = np.nanstd(spread, ddof=1) * np.sqrt(
+            annualization_factor * holding_period
+        )
+        assert quantile_summary.loc[0.25, "annualized_mean"] == pytest.approx(
+            expected_q_mean
+        )
+        assert quantile_summary.loc[0.25, "annualized_vol"] == pytest.approx(
+            expected_q_vol
+        )
+        assert quantile_summary.loc[0.25, "annualized_ir"] == pytest.approx(
+            expected_q_mean / expected_q_vol
+        )
+
+        # Changing holding_period on identical returns scales vol by sqrt(h) and
+        # IR by 1 / sqrt(h), leaving mean, hit_rate and turnover unchanged.
+        unit_evaluation = replace(evaluation, holding_period=1)
+        scale = np.sqrt(holding_period)
+        unit_portfolio = unit_evaluation.portfolio_summary()
+        np.testing.assert_allclose(
+            portfolio_summary["annualized_mean"], unit_portfolio["annualized_mean"]
+        )
+        np.testing.assert_allclose(
+            portfolio_summary["annualized_vol"],
+            scale * unit_portfolio["annualized_vol"],
+        )
+        np.testing.assert_allclose(
+            portfolio_summary["annualized_ir"],
+            unit_portfolio["annualized_ir"] / scale,
+        )
+        np.testing.assert_allclose(
+            portfolio_summary["hit_rate"], unit_portfolio["hit_rate"]
+        )
+        np.testing.assert_allclose(
+            portfolio_summary["mean_turnover"], unit_portfolio["mean_turnover"]
+        )
+
+        unit_quantile = unit_evaluation.quantile_summary()
+        np.testing.assert_allclose(
+            quantile_summary["annualized_mean"], unit_quantile["annualized_mean"]
+        )
+        np.testing.assert_allclose(
+            quantile_summary["annualized_vol"],
+            scale * unit_quantile["annualized_vol"],
+        )
+        np.testing.assert_allclose(
+            quantile_summary["annualized_ir"],
+            unit_quantile["annualized_ir"] / scale,
+        )
+        np.testing.assert_allclose(
+            quantile_summary["hit_rate"], unit_quantile["hit_rate"]
+        )
+
+    def test_constant_forecast_summaries_are_invariant_to_holding_period(self):
+        """A never-trading constant forecast has holding-period-invariant stats."""
+        rng = np.random.default_rng(0)
+        n_obs, n_assets = 252 * 20, 20
+        drift = np.linspace(-2e-4, 2e-4, n_assets)
+        returns = drift + rng.normal(scale=0.01, size=(n_obs, n_assets))
+        signal = np.tile(np.arange(n_assets, dtype=float), (n_obs, 1))
+        panel = AssetPanel(
+            fields={_IDIO_RETURNS: returns, "signal": signal},
+            observations=np.arange(n_obs),
+            asset_names=np.array([f"asset_{i}" for i in range(n_assets)]),
+        )
+
+        weights = np.arange(n_assets, dtype=float) - np.arange(n_assets).mean()
+        weights *= 2.0 / np.abs(weights).sum()
+        daily_portfolio = returns @ weights
+        expected_mean = daily_portfolio.mean() * 252.0
+        expected_vol = daily_portfolio.std(ddof=1) * np.sqrt(252.0)
+        expected_ir = expected_mean / expected_vol
+
+        base_quantile = alpha_forecast_evaluation(
+            _fixed_signal_alpha(),
+            panel,
+            holding_period=1,
+            n_forward_periods=1,
+        ).quantile_summary()
+
+        for holding_period in (1, 5, 21):
+            evaluation = alpha_forecast_evaluation(
+                _fixed_signal_alpha(),
+                panel,
+                holding_period=holding_period,
+                n_forward_periods=1,
+            )
+            portfolio = evaluation.portfolio_summary()
+            for row_name in ("rank_weighted_portfolio", "zscore_weighted_portfolio"):
+                assert portfolio.loc[row_name, "annualized_mean"] == pytest.approx(
+                    expected_mean, rel=0.05
+                )
+                assert portfolio.loc[row_name, "annualized_vol"] == pytest.approx(
+                    expected_vol, rel=0.08
+                )
+                assert portfolio.loc[row_name, "annualized_ir"] == pytest.approx(
+                    expected_ir, rel=0.08
+                )
+
+            quantile = evaluation.quantile_summary()
+            assert quantile.loc[0.1, "annualized_mean"] == pytest.approx(
+                base_quantile.loc[0.1, "annualized_mean"], rel=0.05
+            )
+            assert quantile.loc[0.1, "annualized_vol"] == pytest.approx(
+                base_quantile.loc[0.1, "annualized_vol"], rel=0.08
+            )
+            assert quantile.loc[0.1, "annualized_ir"] == pytest.approx(
+                base_quantile.loc[0.1, "annualized_ir"], rel=0.08
+            )
+
     def test_simple_portfolios_use_200_percent_gross(self):
         """Simple alpha portfolio returns use 100% long and 100% short exposure."""
         panel = _perfect_forecast_panel()
