@@ -272,6 +272,14 @@ class TestPlots:
         )
         assert isinstance(fig, go.Figure)
 
+    def test_plot_exceedance_target_labels(self, evaluation_full):
+        fig = evaluation_full.plot_exceedance(confidence_levels=(0.95, 0.975, 0.999))
+        assert [annotation.text for annotation in fig.layout.annotations] == [
+            "target=5%",
+            "target=2.5%",
+            "target=0.1%",
+        ]
+
     def test_plot_exceedance_preserves_nan_rows(self):
         ev = CovarianceForecastEvaluation(
             observations=np.arange(3),

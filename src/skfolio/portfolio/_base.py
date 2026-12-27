@@ -1086,7 +1086,7 @@ class BasePortfolio:
                 else:
                     base_measure = e
                 beta = getattr(self, f"{base_measure.value}_beta")
-                key = f"{e!s} at {beta:.0%}"
+                key = f"{e!s} at {beta * 100:g}%"
             except AttributeError:
                 key = str(e)
             if e.is_ratio or e in [

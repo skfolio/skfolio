@@ -507,7 +507,7 @@ class CovarianceForecastEvaluation:
                 line_width=1,
                 line_dash="dash",
                 line_color=color,
-                annotation_text=f"target={(1 - confidence_level):.0%}",
+                annotation_text=f"target={(1 - confidence_level) * 100:g}%",
                 annotation_position=("top left" if i == 0 else "bottom left"),
             )
         fig.update_yaxes(tickformat=".0%", rangemode="tozero")
