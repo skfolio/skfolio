@@ -141,6 +141,45 @@ class TestFamilyConstraintBasisProperties:
         np.testing.assert_array_equal(basis.retained_full_indices, [0, 1, 2, 4])
         np.testing.assert_array_equal(basis.full_to_reduced_index, [0, 1, 2, -1, 3])
 
+    def test_compute_restricted_bases(self, basis):
+        """Only empty constrained factors restrict the allowed factor returns."""
+        empty = np.zeros((basis.n_observations, basis.n_full_factors), dtype=bool)
+        empty[0, 4] = True  # The style factor is unconstrained.
+        empty[1, 3] = True  # The family constraint dropped this industry.
+        empty[2, [1, 3]] = True
+        empty[3, 1:4] = True  # The family constraint is redundant if all are empty.
+
+        restricted = basis.compute_restricted_bases(empty_factors=empty)
+
+        assert set(restricted) == {1, 2, 3}
+        for idx, n_free in [(1, 3), (2, 2), (3, 2)]:
+            transform = restricted[idx]
+            np.testing.assert_allclose(
+                transform.T @ transform, np.eye(n_free), atol=1e-14
+            )
+            full = _contract_matrix_from_public_state(basis, idx) @ transform
+            np.testing.assert_allclose(full[empty[idx]], 0.0, atol=1e-14)
+
+    @pytest.mark.parametrize("ratios", [[1e8, 1.0], [1.0, 1e-16]])
+    def test_compute_restricted_bases_extreme_ratios(self, basis, ratios):
+        """The only open industry must have zero return regardless of its weight."""
+        basis = basis.with_constraint_ratios(np.array([ratios]))
+        empty = np.array([[False, True, False, True, False]])
+
+        transform = basis.compute_restricted_bases(empty_factors=empty)[0]
+
+        # Only the market and style factors can have nonzero returns.
+        np.testing.assert_allclose(
+            transform @ transform.T, np.diag([1, 0, 0, 1]), atol=1e-14
+        )
+
+    def test_compute_restricted_bases_validate_masks(self, basis):
+        empty = np.zeros((basis.n_observations, basis.n_full_factors), dtype=bool)
+        with pytest.raises(ValueError, match="empty_factors"):
+            basis.compute_restricted_bases(empty_factors=empty[:-1])
+        with pytest.raises(ValueError, match="factor_mask"):
+            basis.compute_restricted_bases(empty_factors=empty, factor_mask=empty[0])
+
     def test_with_constraint_ratios(self, basis, rng):
         ratios = rng.standard_normal((12, basis.constraint_ratios.shape[1]))
         updated = basis.with_constraint_ratios(ratios)
@@ -192,8 +231,9 @@ class TestBasisTransforms:
         )
         return exposures, factor_names, basis
 
-    def test_reduce_exposures_shape_and_formula(self, setup):
+    def test_reduce_exposures_shape_and_formula(self, setup, rng):
         exposures, _, basis = setup
+        basis = basis.with_constraint_ratios(rng.random(basis.constraint_ratios.shape))
         reduced = basis.reduce_exposures(exposures)
         assert reduced.shape == (50, 30, basis.n_reduced_factors)
 

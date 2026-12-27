@@ -340,6 +340,35 @@ def is_cholesky_dec(x: FloatArray, *, overwrite_input: bool = False) -> bool:
         return False
 
 
+def _ill_conditioned_gram_mask(gram_matrices: FloatArray) -> BoolArray:
+    """Identify observations where solving the normal equations is unreliable.
+
+    Parameters
+    ----------
+    gram_matrices : ndarray of shape (n_observations, n_features, n_features)
+        Weighted Gram matrix for each observation.
+
+    Returns
+    -------
+    mask : ndarray of shape (n_observations,)
+        True where the Gram matrix fails the Cholesky check after a small relative
+        reduction of its diagonal.
+    """
+    # Roundoff can leave a positive pivot for collinear exposures. We scale the diagonal
+    # only for this check so the margin is relative to each factor's scale.
+    shifted_gram = gram_matrices.copy()
+    diagonal_idx = np.arange(gram_matrices.shape[-1])
+    tolerance = np.sqrt(np.finfo(gram_matrices.dtype).eps)
+    shifted_gram[:, diagonal_idx, diagonal_idx] *= 1.0 - tolerance
+    try:
+        np.linalg.cholesky(shifted_gram)
+    except np.linalg.LinAlgError:
+        # Check each observation individually because batched Cholesky only reports
+        # failure.
+        return np.array([not is_cholesky_dec(matrix) for matrix in shifted_gram])
+    return np.zeros(len(gram_matrices), dtype=bool)
+
+
 def is_positive_definite(x: FloatArray) -> bool:
     """Returns True if the matrix is positive definite.
 
