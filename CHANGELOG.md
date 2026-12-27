@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v1.18.8 (2026-12-27)
+
+### Bug Fixes
+
+- **prior**: Improve handling of CVaR and VaR views in EntropyPooling
+  ([#619](https://github.com/skfolio/skfolio/pull/619),
+  [`f8fc0d5`](https://github.com/skfolio/skfolio/commit/f8fc0d5b76d07523d86283146d8f5dd5aa916d66))
+
+
 ## v1.18.7 (2026-12-27)
 
 ### Bug Fixes
