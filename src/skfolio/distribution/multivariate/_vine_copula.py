@@ -1091,11 +1091,7 @@ class VineCopula(BaseMultivariateDist):
             name="subset",
         )
         if X is not None:
-            X = np.asarray(X)
-            if X.ndim != 2:
-                raise ValueError("X should be an 2D array")
-            if X.shape[1] != n_assets:
-                raise ValueError(f"X should have {n_assets} columns")
+            X = skv.validate_data(self, X, reset=False)
             if X.shape[0] > n_samples:
                 # We subsample for improved graph readability
                 rng = sku.check_random_state(self.random_state)

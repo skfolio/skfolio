@@ -252,6 +252,42 @@ class TestFields:
 
         np.testing.assert_array_equal(decoded, [["A", "MISSING"]])
 
+    @pytest.mark.parametrize("missing_label", [None, MISSING_CATEGORY_CODE])
+    def test_categorical_decode_distinguishes_missing_from_string_labels(
+        self, missing_label
+    ):
+        field = FieldCategorical(
+            np.array([[0, 1, MISSING_CATEGORY_CODE]]), levels=["None", "-1"]
+        )
+
+        decoded = field.decode(missing_label=missing_label)
+
+        assert decoded.dtype == object
+        assert decoded.tolist() == [["None", "-1", missing_label]]
+
+    def test_categorical_decode_numeric_levels(self):
+        field = FieldCategorical(np.array([[0, MISSING_CATEGORY_CODE]]), levels=[42])
+
+        np.testing.assert_array_equal(field.decode(missing_label="?"), [["42", "?"]])
+        assert field.decode(missing_label=None).tolist() == [[42, None]]
+
+    def test_categorical_decode_unsigned_codes(self):
+        field = FieldCategorical(np.array([[1, 0]], dtype=np.uint64), levels=["A", "B"])
+
+        np.testing.assert_array_equal(field.decode(), [["B", "A"]])
+
+    def test_categorical_decode_empty_levels(self):
+        field = FieldCategorical(np.full((1, 2), MISSING_CATEGORY_CODE), levels=[])
+
+        assert field.decode(missing_label=None).tolist() == [[None, None]]
+
+    def test_categorical_decode_out_of_bounds_preserves_codes(self):
+        field = FieldCategorical(np.array([[0, 1, 0]]), levels=["A", "B"])
+        field.values[0, :2] = [-2, 2]
+
+        assert field.decode(missing_label=None).tolist() == [[None, None, "A"]]
+        np.testing.assert_array_equal(field.values, [[-2, 2, 0]])
+
     def test_categorical_decode_empty_array_preserves_shape(self):
         field = FieldCategorical(
             np.empty((0, 2), dtype=np.int32),
@@ -902,6 +938,17 @@ class TestPanelAccessAndMutation:
         assert panel.fields["industry"].inactive_policy == InactivePolicy.IGNORE
         np.testing.assert_array_equal(panel["industry"], codes)
         np.testing.assert_array_equal(panel.fields["industry"].levels, ["energy"])
+
+    @pytest.mark.parametrize("missing_label", [None, MISSING_CATEGORY_CODE])
+    def test_decode_categorical_field_preserves_missing_label(self, missing_label):
+        panel = _make_full_panel()
+
+        for data in (panel, panel[:2]):
+            decoded = data.decode_categorical_field(
+                "sector", missing_label=missing_label
+            )
+            assert decoded[0, 0] == missing_label
+            assert decoded[0, 3] in ("Tech", "Health", "Finance")
 
     def test_add_3d_field_convenience(self):
         panel = _make_panel()
@@ -1839,6 +1886,64 @@ class TestFill:
         assert np.isnan(panel["x"][2, 1])
         assert np.isnan(panel["x"][3, 1])
 
+    @pytest.mark.parametrize(
+        ("method", "expected"),
+        [
+            ("ffill", [[np.inf, -np.inf], [np.inf, np.nan], [np.inf, np.nan]]),
+            ("bfill", [[-np.inf, np.nan], [-np.inf, np.nan], [-np.inf, np.inf]]),
+        ],
+    )
+    @pytest.mark.parametrize("dtype", [np.float16, np.float64, np.dtype(">f8")])
+    def test_fill_carries_infinite_values_until_inactive_observation(
+        self, method, expected, dtype
+    ):
+        values = np.full((5, 2), np.nan, dtype=dtype)
+        values[0] = [np.inf, -np.inf]
+        values[-1] = [-np.inf, np.inf]
+        active_mask = np.ones(values.shape, dtype=bool)
+        active_mask[2, 1] = False
+        panel = _make_panel(
+            fields={"x": values},
+            observations=np.arange(5),
+            assets=np.array(["A", "B"]),
+            active_mask=active_mask,
+        )
+
+        getattr(panel, method)("x")
+
+        np.testing.assert_array_equal(panel["x"][1:-1], expected)
+        assert panel["x"].dtype == values.dtype
+
+    @pytest.mark.parametrize("method", ["ffill", "bfill"])
+    @pytest.mark.parametrize("limit", [None, 1, 2, 5])
+    def test_fill_with_default_mask_matches_pandas(self, method, limit):
+        values = np.array(
+            [
+                [1.0, np.nan],
+                [np.inf, np.nan],
+                [np.nan, np.nan],
+                [np.nan, np.nan],
+                [3.0, -np.inf],
+            ]
+        )
+        panel = _make_panel(
+            fields={"x": values.copy()},
+            observations=np.arange(5),
+            assets=np.array(["A", "B"]),
+        )
+
+        getattr(panel, method)("x", limit=limit)
+
+        expected = getattr(pd.DataFrame(values), method)(limit=limit)
+        np.testing.assert_array_equal(panel["x"], expected.to_numpy())
+
+    @pytest.mark.parametrize("method", ["ffill", "bfill"])
+    @pytest.mark.parametrize("limit", [0, -1, 1.5, True])
+    def test_fill_rejects_invalid_limit(self, method, limit):
+        panel = _make_panel()
+        with pytest.raises(ValueError, match="limit must be a positive integer"):
+            getattr(panel, method)("x", limit=limit)
+
     def test_ffill_treats_inactive_gap_as_barrier(self):
         active_mask = np.array(
             [[True, True], [False, True], [False, True], [True, True]]
@@ -1858,17 +1963,23 @@ class TestFill:
         assert np.isnan(panel["x"][1, 0])
         assert np.isnan(panel["x"][2, 0])
 
-    def test_ffill_respects_limit(self):
+    @pytest.mark.parametrize(
+        ("method", "expected"),
+        [
+            ("ffill", [1.0, 1.0, np.nan, np.nan, 5.0]),
+            ("bfill", [1.0, np.nan, np.nan, 5.0, 5.0]),
+        ],
+    )
+    def test_fill_respects_numpy_integer_limit(self, method, expected):
         panel = _make_panel(
             fields={"x": np.array([[1.0], [np.nan], [np.nan], [np.nan], [5.0]])},
             observations=np.arange(5),
             assets=np.array(["A"]),
         )
 
-        panel.ffill("x", limit=1)
+        getattr(panel, method)("x", limit=np.int64(1))
 
-        assert panel["x"][1, 0] == 1.0
-        assert np.isnan(panel["x"][2, 0])
+        np.testing.assert_array_equal(panel["x"][:, 0], expected)
 
 
 class TestDataFrameDescribeInfo:
@@ -1951,6 +2062,45 @@ class TestDataFrameDescribeInfo:
 
         with pytest.raises(ValueError, match="output_format"):
             panel.to_dataframe(output_format="invalid")
+
+    @pytest.mark.parametrize(
+        ("output_format", "name"),
+        [
+            ("long", "estimation_mask"),
+            ("wide", "estimation_mask"),
+            ("wide", "active_mask"),
+        ],
+    )
+    def test_to_dataframe_rejects_mask_field_collision(self, output_format, name):
+        panel = _make_panel()
+        panel[name] = panel["x"] + 42
+        with pytest.raises(ValueError, match=name):
+            panel.to_dataframe(output_format=output_format)
+
+        # The single-field export has no generated mask columns.
+        np.testing.assert_array_equal(panel.to_dataframe(fields=name), panel["x"] + 42)
+
+    def test_to_dataframe_view_mask_namespace(self):
+        panel = _make_panel()
+        view = panel[1:4]
+        view["active_mask"] = view["x"] + 42
+        assets = ASSETS[[2, 0]]
+        long = view.to_dataframe(fields=["active_mask"], assets=assets)
+        expected = pd.DataFrame(
+            {
+                "active_mask": (panel["x"][1:4, [2, 0]] + 42).ravel(),
+                "estimation_mask": True,
+            },
+            index=pd.MultiIndex.from_product(
+                [OBSERVATIONS[1:4], assets], names=["observation", "asset"]
+            ),
+        )
+        pd.testing.assert_frame_equal(long, expected)
+        with pytest.raises(ValueError, match="active_mask"):
+            view.to_dataframe(
+                fields=iter(["active_mask"]), assets=assets, output_format="wide"
+            )
+        assert view.to_dataframe(assets=[], output_format="wide").shape == (3, 0)
 
     def test_to_dataframe_unknown_field_and_asset_raise(self):
         panel = _make_panel()

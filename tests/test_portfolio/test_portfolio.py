@@ -250,6 +250,22 @@ def test_portfolio_annualized_ratios_with_risk_free_rate(X, weights, risk_free_r
         )
 
 
+def test_portfolio_zero_risk_ratios():
+    returns = np.array([0.0, 0.01, 0.0, 0.02, 0.0])
+    portfolio = Portfolio(returns[:, None], weights=[1.0])
+
+    with np.errstate(divide="ignore"):
+        assert portfolio.calmar_ratio == np.inf
+        assert portfolio.cdar_ratio == np.inf
+        assert portfolio.edar_ratio == np.inf
+        assert portfolio.average_drawdown_ratio == np.inf
+        assert portfolio.drawdown_at_risk_ratio == np.inf
+        assert portfolio.value_at_risk_ratio == np.inf
+        assert portfolio.cvar_ratio == np.inf
+        assert portfolio.evar_ratio == np.inf
+        assert portfolio.worst_realization_ratio == np.inf
+
+
 def test_portfolio_deprecated_annualized_factor(X, weights):
     with pytest.warns(FutureWarning, match="annualized_factor"):
         portfolio = Portfolio(X=X, weights=weights, annualized_factor=12)
@@ -340,6 +356,20 @@ def test_portfolio_methods(X, weights):
     assert isinstance(portfolio.summary(), pd.Series)
     assert isinstance(portfolio.weights_dict, dict)
     assert isinstance(portfolio.previous_weights_dict, dict)
+
+
+def test_portfolio_summary_with_infinite_measures():
+    # Positive returns have no drawdown, so the drawdown ratios divide by zero.
+    returns = np.array([[0.01], [0.02], [0.005], [0.015]])
+    portfolio = Portfolio(returns, weights=[1.0])
+    raw = portfolio.summary(formatted=False)
+    non_finite = ~np.isfinite(raw.to_numpy(dtype=float))
+    assert non_finite.any()
+
+    formatted = portfolio.summary()
+    assert formatted.index.equals(raw.index)
+    for value, text in zip(raw[non_finite], formatted[non_finite], strict=True):
+        assert text == str(float(value))
 
 
 @pytest.mark.filterwarnings("error:The inplace keyword")
@@ -1960,6 +1990,18 @@ class TestPortfolioValidation:
             match=r"Portfolio.__init__\(\) got an unexpected keyword argument 'foo'",
         ):
             Portfolio(X=X, weights=weights, foo=1)
+
+    def test_scalar_previous_weights(self, X, weights):
+        portfolio = Portfolio(X=X, weights=weights, previous_weights=0.05)
+        np.testing.assert_array_equal(
+            portfolio.previous_weights, np.full(len(weights), 0.05)
+        )
+        assert portfolio.turnover == pytest.approx(np.abs(weights - 0.05).sum())
+
+    @pytest.mark.parametrize("value", [np.nan, np.inf])
+    def test_non_finite_scalar_previous_weights(self, X, weights, value):
+        with pytest.raises(ValueError, match="previous_weights must be finite"):
+            Portfolio(X=X, weights=weights, previous_weights=value)
 
     def test_management_fees_from_dict(self, X, weights):
         portfolio = Portfolio(X=X, weights=weights, management_fees={"AAPL": 0.001})

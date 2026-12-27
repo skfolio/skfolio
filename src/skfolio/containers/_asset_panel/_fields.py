@@ -250,31 +250,33 @@ class FieldCategorical(Field2D):
         """
         return self.values == MISSING_CATEGORY_CODE
 
-    def decode(self, *, missing_label: str = "MISSING") -> StrArray:
+    def decode(self, *, missing_label: str | int | None = "MISSING") -> AnyArray:
         """Decode integer codes to level labels.
 
         Parameters
         ----------
-        missing_label : str, default="MISSING"
-            Label assigned to missing or out-of-bound codes.
+        missing_label : str, int or None, default="MISSING"
+            Label assigned to missing or out-of-bound codes. For example, use `-1` to
+            distinguish missing values from a category named `"-1"`.
 
         Returns
         -------
-        decoded : ndarray
-            Decoded labels with the same shape as `values`.
+        decoded : ndarray of shape (n_observations, n_assets)
+            Decoded labels. If `missing_label` is an integer or `None`, the result has
+            object dtype to preserve the label types.
         """
         codes = self.values
         levels = self.levels
+        if not isinstance(missing_label, str):
+            levels = levels.astype(object)
 
         if codes.size == 0:
-            return np.asarray([], dtype=levels.dtype).reshape(codes.shape)
+            return np.empty(codes.shape, dtype=levels.dtype)
 
-        dtype = np.result_type(levels.dtype, np.asarray(missing_label).dtype)
-        decoded = np.empty(codes.shape, dtype=dtype)
-        valid = (codes >= 0) & (codes < len(levels))
-        decoded[valid] = levels[codes[valid]]
-        decoded[~valid] = str(missing_label)
-        return decoded
+        # Both -1 and len(levels) index the appended missing label.
+        labels = np.append(levels, missing_label)
+        indices = np.clip(codes, MISSING_CATEGORY_CODE, len(levels), dtype=np.intp)
+        return labels[indices]
 
 
 @dataclass(slots=True)

@@ -22,6 +22,7 @@ import sklearn.utils.metadata_routing as skm
 import sklearn.utils.validation as skv
 
 import skfolio.measures as sm
+import skfolio.typing as skt
 from skfolio.prior._base import BasePrior
 from skfolio.prior._empirical import EmpiricalPrior
 from skfolio.prior._model import FactorModel, ReturnDistribution
@@ -130,8 +131,8 @@ class TimeSeriesFactorModel(BasePrior):
        has feature names that are all strings.
     """
 
-    factor_prior_estimator_: BasePrior
-    loading_matrix_estimator_: BaseLoadingMatrix
+    factor_prior_estimator_: skt.Estimator[BasePrior]
+    loading_matrix_estimator_: skt.Estimator[BaseLoadingMatrix]
     n_features_in_: int
     feature_names_in_: StrArray
 
@@ -141,8 +142,8 @@ class TimeSeriesFactorModel(BasePrior):
 
     def __init__(
         self,
-        loading_matrix_estimator: BaseLoadingMatrix | None = None,
-        factor_prior_estimator: BasePrior | None = None,
+        loading_matrix_estimator: skt.Estimator[BaseLoadingMatrix] | None = None,
+        factor_prior_estimator: skt.Estimator[BasePrior] | None = None,
         factor_families: ArrayLike | None = None,
         higham: bool = False,
         max_iteration: int = 100,
@@ -237,7 +238,7 @@ class TimeSeriesFactorModel(BasePrior):
 
         # Fitting prior estimator
         self.factor_prior_estimator_.fit(
-            factors, **routed_params.factor_prior_estimator.fit
+            factors, None, **routed_params.factor_prior_estimator.fit
         )
         factor_return_dist = self.factor_prior_estimator_.return_distribution_
 
@@ -456,6 +457,7 @@ class LoadingMatrixRegression(BaseLoadingMatrix):
             self.linear_regressor,
             default=skl.LassoCV(fit_intercept=False),
             check_type=skb.BaseEstimator,
+            allow_frozen=False,
         )
 
         self.multi_output_regressor_ = skmo.MultiOutputRegressor(

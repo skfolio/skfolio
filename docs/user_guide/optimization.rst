@@ -123,6 +123,11 @@ With :math:`risk_{i}` a risk measure among:
     * Ulcer Index
     * Gini Mean Difference
 
+When `target_weights` is set, risk measures apply to active returns, while
+`transaction_costs` and `management_fees` apply to the asset weights. Tail and
+drawdown measures (CVaR, EVaR, worst realization, and drawdowns) include
+transaction costs and management fees.
+
 It supports the following parameters:
 
     * Weight Constraints
@@ -364,6 +369,35 @@ estimators use a lifted semidefinite formulation, while
 :class:`~skfolio.uncertainty_set.OrthogonalCovarianceUncertaintySet` uses a compact
 representation in the factor model's orthogonal space.
 
+.. _custom_portfolio_constraints:
+
+Custom Constraints
+==================
+
+With `add_constraints`, you can define custom constraints on the asset weights.
+The function takes the weights `w` and returns a CVXPY constraint or a list of
+constraints. It can also take the estimator as a second argument to access
+fitted attributes.
+
+In this example, we limit the combined weight of the three largest positions
+in a minimum variance portfolio to 30%.
+
+.. code-block:: python
+
+    import cvxpy as cp
+
+    from skfolio.datasets import load_sp500_dataset
+    from skfolio.optimization import MeanRisk
+    from skfolio.preprocessing import prices_to_returns
+
+    X = prices_to_returns(load_sp500_dataset())
+    model = MeanRisk(add_constraints=lambda w: cp.sum_largest(w, 3) <= 0.30)
+    model.fit(X)
+    print(sum(sorted(model.weights_)[-3:]))
+
+The :ref:`Custom Constraint <sphx_glr_auto_examples_mean_risk_plot_custom_constraint.py>`
+tutorial shows how to apply the UCITS 5/10/40 rule.
+
 
 Going Further
 =============
@@ -487,15 +521,28 @@ ratio of the weighted volatilities over the total volatility.
 Distributionally Robust CVaR
 ****************************
 
-The :class:`DistributionallyRobustCVaR` constructs a Wasserstein ball in the space of
-multivariate and non-discrete probability distributions centered at the uniform
-distribution on the training samples and finds the allocation that minimizes the CVaR
-of the worst-case distribution within this Wasserstein ball.
-Esfahani and Kuhn proved that for piecewise linear objective functions,
-which is the case of CVaR, the distributionally robust optimization problem
-over a Wasserstein ball can be reformulated as finite convex programs.
+:class:`DistributionallyRobustCVaR` maximizes the worst-case value of expected return
+minus `risk_aversion` times CVaR. Both quantities are evaluated under the same
+distribution.
 
-A solver like `Mosek` that can handle a high number of constraints is preferred.
+The model considers a Wasserstein ball centered on the joint distribution of asset
+returns from the fitted prior. Each scenario has the same probability unless the prior
+provides `sample_weight`. The worst-case distribution can include returns that were
+never observed in the sample.
+
+The radius of the Wasserstein ball is controlled by `wasserstein_ball_radius`. A radius
+of zero means that only the fitted distribution is considered. Increasing the radius
+allows for more uncertainty about the distribution of returns. In the
+:ref:`S&P 500 example <distributionally_robust_examples>`, this brings the weights
+closer to those of the equally weighted portfolio.
+
+Mohajerin Esfahani and Kuhn (2018) showed how to reformulate this optimization over
+distributions as a finite convex program. With the piecewise linear representation of
+CVaR by Rockafellar and Uryasev (2000), the problem is a linear program.
+
+As in :class:`MeanRisk`, transaction costs and management fees reduce expected return
+and increase CVaR by the same amount. The L1 and L2 penalties apply only to the
+optimization objective. Adding L2 regularization makes the objective quadratic.
 
 **Example:**
 

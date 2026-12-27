@@ -7,12 +7,13 @@ import pandas as pd
 import plotly.graph_objects as go
 import pytest
 
+from skfolio.metrics import portfolio_variance_qlike_loss
 from skfolio.model_selection import (
     CovarianceForecastComparison,
     CovarianceForecastEvaluation,
     covariance_forecast_evaluation,
 )
-from skfolio.moments import EWCovariance, LedoitWolf
+from skfolio.moments import EWCovariance, EmpiricalCovariance, LedoitWolf
 
 
 @pytest.fixture()
@@ -572,6 +573,15 @@ class TestBatchCovarianceForecastEvaluation:
             == (ev_expand.mahalanobis_calibration_ratio.shape[0])
         )
 
+    def test_non_finite_weights(self, X_array):
+        with pytest.raises(ValueError, match=r"portfolio_weights.*finite"):
+            covariance_forecast_evaluation(
+                LedoitWolf(),
+                X_array[:, :2],
+                train_size=100,
+                portfolio_weights=[[1.0, 0.0], [0.0, np.nan]],
+            )
+
     def test_custom_weights_1d(self, X_array):
         w = np.array([0.5, 0.2, 0.1, 0.1, 0.1])
         ev = covariance_forecast_evaluation(
@@ -698,4 +708,89 @@ def test_covariance_forecast_evaluation_skips_fully_inactive_test_window(X_array
     )
     np.testing.assert_allclose(
         ev.mahalanobis_calibration_ratio, ev_clean.mahalanobis_calibration_ratio[:-1]
+    )
+
+
+def test_covariance_forecast_evaluation_long_short_weights(X_array):
+    """Diagnostics match portfolio returns computed at unit gross exposure."""
+    train_size, test_size = 100, 5
+    W = np.array(
+        [
+            [0.5, -0.5, 0.0, 0.0, 0.0],
+            [0.2, 0.1, -0.5, -0.4, -0.4],
+            [1.3000013, -1.2999987, 0.0, 0.0, 0.0],
+        ]
+    )
+    ev = covariance_forecast_evaluation(
+        EmpiricalCovariance(),
+        X_array,
+        train_size=train_size,
+        test_size=test_size,
+        portfolio_weights=W,
+    )
+    returns = (X_array @ W.T) / np.abs(W).sum(axis=1)
+    starts = np.arange(train_size, len(X_array) - test_size + 1, test_size)
+    variance = test_size * np.array(
+        [returns[i - train_size : i].var(axis=0, ddof=1) for i in starts]
+    )
+    test_returns = np.array([returns[i : i + test_size] for i in starts])
+    standardized_return = test_returns.sum(axis=1) / np.sqrt(variance)
+    np.testing.assert_allclose(ev.portfolio_standardized_return, standardized_return)
+    np.testing.assert_allclose(
+        ev.portfolio_variance_qlike_loss,
+        np.log(variance) + (test_returns**2).sum(axis=1) / variance,
+    )
+    np.testing.assert_allclose(
+        ev.bias_statistic, standardized_return.std(axis=0, ddof=1)
+    )
+    est = EmpiricalCovariance().fit(X_array[:train_size])
+    loss = portfolio_variance_qlike_loss(
+        est, X_array[train_size : train_size + test_size], portfolio_weights=W
+    )
+    assert ev.portfolio_variance_qlike_loss[0].mean() == pytest.approx(loss)
+
+
+def test_covariance_forecast_evaluation_no_active_holdings(X_array):
+    """A missing portfolio affects only its own diagnostics for that window."""
+    X = X_array[:115].copy()
+    X[110:, :2] = np.nan
+    ev = covariance_forecast_evaluation(
+        EmpiricalCovariance(),
+        X,
+        train_size=100,
+        test_size=5,
+        portfolio_weights=[[0.5, -0.5, 0, 0, 0], [0, 0, 1, 0, 0]],
+    )
+    returns = ev.portfolio_standardized_return
+    losses = ev.portfolio_variance_qlike_loss
+    for values in (returns, losses):
+        assert np.isnan(values[-1, 0])
+        assert np.isfinite(values[:-1, 0]).all()
+        assert np.isfinite(values[:, 1]).all()
+    assert ev.bias_statistic[0] == pytest.approx(returns[:-1, 0].std(ddof=1))
+    summary = ev.summary()
+    assert summary.loc["Portfolio QLIKE", "mean"] == pytest.approx(
+        np.median([losses[:-1, 0].mean(), losses[:, 1].mean()])
+    )
+
+
+def test_covariance_forecast_evaluation_zero_gross_exposure(X_array):
+    """A portfolio with zero gross exposure contributes no observations to summaries."""
+    ev = covariance_forecast_evaluation(
+        EmpiricalCovariance(),
+        X_array[:110, :2],
+        train_size=100,
+        test_size=5,
+        portfolio_weights=[[0, 0], [1, -1]],
+    )
+    assert np.isnan(ev.portfolio_standardized_return[:, 0]).all()
+    assert np.isnan(ev.portfolio_variance_qlike_loss[:, 0]).all()
+    assert np.isnan(ev.bias_statistic[0])
+    assert ev.bias_statistic_summary()["median"] == pytest.approx(ev.bias_statistic[1])
+    summary = ev.summary()
+    assert summary.loc["Portfolio standardized returns", "std"] == pytest.approx(
+        ev.bias_statistic[1]
+    )
+    assert summary.loc["Portfolio QLIKE", "mean"] == pytest.approx(
+        ev.portfolio_variance_qlike_loss[:, 1].mean()
     )

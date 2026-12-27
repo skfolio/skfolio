@@ -150,11 +150,11 @@ class BenchmarkTracker(MeanRisk):
         See :class:`~skfolio.optimization.MeanRisk` for details.
 
     scale_objective : float, optional
-        Scale each objective element by this value.
+        Positive scaling factor for the objective.
         See :class:`~skfolio.optimization.MeanRisk` for details.
 
     scale_constraints : float, optional
-        Scale each constraint element by this value.
+        Positive scaling factor for the built-in constraints.
         See :class:`~skfolio.optimization.MeanRisk` for details.
 
     save_problem : bool, default=False
@@ -165,8 +165,8 @@ class BenchmarkTracker(MeanRisk):
         Add a custom objective to the existing objective expression.
         See :class:`~skfolio.optimization.MeanRisk` for details.
 
-    add_constraints : Callable[[cp.Variable], cp.Expression | list[cp.Expression]], optional
-        Add a custom constraint or a list of constraints to the existing constraints.
+    add_constraints : Callable[[cp.Variable], cp.Constraint | list[cp.Constraint]], optional
+        Add custom constraints on the asset weights.
         See :class:`~skfolio.optimization.MeanRisk` for details.
 
     portfolio_params : dict, optional
@@ -234,7 +234,7 @@ class BenchmarkTracker(MeanRisk):
     def __init__(
         self,
         risk_measure: RiskMeasure = RiskMeasure.STANDARD_DEVIATION,
-        prior_estimator: BasePrior | None = None,
+        prior_estimator: skt.Estimator[BasePrior] | None = None,
         min_weights: skt.MultiInput | None = 0.0,
         max_weights: skt.MultiInput | None = 1.0,
         max_short: float | None = None,

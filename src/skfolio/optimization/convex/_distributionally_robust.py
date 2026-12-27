@@ -15,38 +15,38 @@ import sklearn.utils.validation as skv
 
 import skfolio.typing as skt
 from skfolio.measures import RiskMeasure
-from skfolio.optimization.convex._base import ConvexOptimization
+from skfolio.optimization.convex._base import ConvexOptimization, _scaled
 from skfolio.prior import BasePrior, EmpiricalPrior
 from skfolio.typing import ArrayLike
-from skfolio.utils.tools import check_estimator
+from skfolio.utils.tools import _validate_non_negative_real, check_estimator
 
 
 class DistributionallyRobustCVaR(ConvexOptimization):
     r"""Distributionally Robust CVaR.
 
-    The Distributionally Robust CVaR model constructs a Wasserstein ball in the space of
-    multivariate and non-discrete probability distributions centered at the uniform
-    distribution on the training samples and finds the allocation that minimizes the
-    CVaR of the worst-case distribution within this Wasserstein ball.
-    Esfahani and Kuhn [1]_ proved that for piecewise linear objective functions,
-    which is the case of CVaR [2]_, the distributionally robust optimization problem
-    over a Wasserstein ball can be reformulated as finite convex programs.
+    The model maximizes the worst-case value of expected return minus `risk_aversion`
+    times CVaR over all distributions in a Wasserstein ball. The ball is centered on the
+    joint distribution of asset returns from the fitted prior. Observations have equal
+    probability unless the prior provides `sample_weight`.
 
-    Only piecewise linear functions are supported, which means that transaction costs
-    and regularization are not permitted.
-
-    A solver like `Mosek` that can handle a high number of constraints is preferred.
+    Mohajerin Esfahani and Kuhn [1]_ showed how to reformulate the worst-case
+    optimization over a Wasserstein ball as a finite convex program. With the piecewise
+    linear representation of CVaR by Rockafellar and Uryasev [2]_, the problem is a
+    linear program. Adding L2 regularization makes the objective quadratic.
 
     Parameters
     ----------
     cvar_beta : float, default=0.95
-        CVaR (Conditional Value at Risk) confidence level.
+        CVaR (Conditional Value at Risk) confidence level in `[0, 1)`.
 
     risk_aversion : float, default=1.0
-        Risk aversion factor of the utility function: return - risk_aversion * cvar.
+        Non-negative coefficient of CVaR in the utility function. A value of zero
+        maximizes the worst-case expected return.
 
-    wasserstein_ball_radius: float, default=0.02
-        Radius of the Wasserstein ball.
+    wasserstein_ball_radius : float, default=0.02
+        Maximum Wasserstein distance from the fitted distribution of asset returns.
+        The radius must be non-negative. A larger radius allows for more uncertainty
+        about this distribution.
 
     prior_estimator : BasePrior, optional
         :ref:`Prior estimator <prior>`.
@@ -181,12 +181,19 @@ class DistributionallyRobustCVaR(ConvexOptimization):
         example, :math:`0.04 / 252` for a 4% annual rate with daily returns).
         The default value is `0.0`.
 
-    add_constraints : Callable[[cp.Variable], cp.Expression | list[cp.Expression]], optional
-        Add a custom constraint or a list of constraints to the existing constraints.
+    add_objective : Callable[[cp.Variable], cp.Expression], optional
+        Add a custom objective to the existing objective expression.
         It must be a function taking the CVXPY weight variable `w` as its first
         positional argument and, optionally, the estimator instance as its second.
-        It must return a CVXPY expression or a list of CVXPY expressions, evaluated
-        when `fit` is called.
+        It must return a convex CVXPY expression, evaluated when `fit` is called
+        and added to the loss being minimized.
+
+    add_constraints : Callable[[cp.Variable], cp.Constraint | list[cp.Constraint]], optional
+        Add custom constraints on the asset weights. During `fit`, the function takes
+        the CVXPY weight variable `w` as its first positional argument and, optionally,
+        the estimator instance as its second. It must return a CVXPY constraint or
+        a list of constraints.
+        See :ref:`Custom Constraints <custom_portfolio_constraints>`.
 
         For example, to require an effective number of assets of at least 20:
 
@@ -208,27 +215,6 @@ class DistributionallyRobustCVaR(ConvexOptimization):
         ...     return cp.multiply(vols, w) <= 0.002
         >>> model = DistributionallyRobustCVaR(add_constraints=position_risk_cap)
 
-    overwrite_expected_return : Callable[[cp.Variable], cp.Expression], optional
-        Overwrite the expected return :math:`\mu \cdot w` with a custom CVXPY
-        expression. It must be a function taking the CVXPY weight variable `w` as
-        its first positional argument and, optionally, the estimator instance as
-        its second. It must return a concave CVXPY expression, evaluated when
-        `fit` is called. The custom expression replaces the expected return in the
-        objective function and in the constraints where the expected return is
-        used.
-
-        For example, to adjust the expected return for volatility drag,
-        approximating the portfolio geometric mean return:
-
-        >>> import cvxpy as cp
-        >>> from skfolio.optimization import DistributionallyRobustCVaR
-        >>> def geometric_expected_return(w, model):
-        ...     dist = model.prior_estimator_.return_distribution_
-        ...     return dist.mu @ w - 0.5 * cp.quad_form(w, dist.covariance)
-        >>> model = DistributionallyRobustCVaR(
-        ...     overwrite_expected_return=geometric_expected_return
-        ... )
-
     solver : str, default="CLARABEL"
         The solver to use. The default is "CLARABEL" which is written in Rust and has
         better numerical stability and performance than ECOS and SCS. Cvxpy will replace
@@ -244,13 +230,13 @@ class DistributionallyRobustCVaR(ConvexOptimization):
         https://www.cvxpy.org/tutorial/advanced/index.html#setting-solver-options
 
     scale_objective : float, optional
-        Scale each objective element by this value.
-        It can be used to increase the optimization accuracies in specific cases.
+        Positive scaling factor for the objective.
+        It can be used to improve optimization accuracy in specific cases.
         The default (`None`) is set depending on the problem.
 
     scale_constraints : float, optional
-        Scale each constraint element by this value.
-        It can be used to increase the optimization accuracies in specific cases.
+        Positive scaling factor for the built-in constraints.
+        It can be used to improve optimization accuracy in specific cases.
         The default (`None`) is set depending on the problem.
 
     save_problem : bool, default=False
@@ -273,9 +259,19 @@ class DistributionallyRobustCVaR(ConvexOptimization):
         and `fallback_chain_` stores each attempt with the associated outcome. See
         :ref:`optimization_fallbacks`.
 
-    previous_weights : float | dict[str, float] | array-like of shape (n_assets,), optional
-        When `fallback="previous_weights"`, failures will fall back to these weights if
-        provided.
+    previous_weights : float | dict[str, float] | array-like of shape (n_assets, ), optional
+        Previous weights of the assets. Previous weights are used to compute the
+        portfolio cost and the portfolio turnover.
+        For named positions in assets absent from `X`, these calculations assume
+        full liquidation.
+        If a float is provided, it is applied to each asset.
+        If a dictionary is provided, its (key/value) pair must be the
+        (asset name/asset previous weight) and the input `X` of the `fit` method must
+        be a DataFrame with the assets names in columns.
+        The default (`None`) means that the previous weights are zero when computing
+        transaction costs.
+        Additionally, when `fallback="previous_weights"`, failures will fall back to
+        these weights if provided.
 
     raise_on_failure : bool, default=True
         Controls error handling when fitting fails and no fallback succeeds. If True,
@@ -284,6 +280,84 @@ class DistributionallyRobustCVaR(ConvexOptimization):
         :class:`~skfolio.portfolio.FailedPortfolio`. During `fit`, `raise_on_failure`
         applies to any fitting error, including errors raised by the prior estimator.
         See :ref:`optimization_failure_handling`.
+
+    transaction_costs : float | dict[str, float] | array-like of shape (n_assets, ), default=0.0
+        Transaction costs of the assets. The cost for each asset is proportional to
+        the absolute change in its weight.
+
+        .. math:: total\_cost = \sum_{i=1}^{N} c_{i} \times |w_{i} - w\_prev_{i}|
+
+        Here, :math:`c_{i}` is the non-negative transaction cost rate of asset i,
+        :math:`w_{i}` its weight and :math:`w\_prev_{i}` its previous weight (defined
+        in `previous_weights`). Transaction costs reduce the portfolio's expected
+        return and increase CVaR by the same amount.
+
+        For positions in `previous_weights` whose assets are no longer in the
+        investment universe, transaction costs are calculated assuming full
+        liquidation. These costs are included in both the optimization and
+        `Portfolio.total_cost`. For assets absent from `X`, `transaction_costs`
+        must be a single rate applied to all assets or a dictionary keyed by asset name.
+
+        If a float is provided, it is applied to each asset.
+        If a dictionary is provided, its (key/value) pair must be the
+        (asset name/asset cost) and the input `X` of the `fit` method must be a
+        DataFrame with the assets names in columns.
+        The default value is `0.0`.
+
+        .. warning::
+
+            The periodicity of the transaction costs must match the periodicity of
+            the returns `X`. A transaction cost is paid once per rebalancing while a
+            position earns its expected return on every period it is held, so the
+            one-off cost is converted by dividing it by the expected investment
+            duration (e.g. `0.001 / 21` for a 10 bps cost with daily returns and a
+            one-month expected holding period).
+            See :ref:`Periodicity Convention <periodicity_convention>`.
+
+    management_fees : float | dict[str, float] | array-like of shape (n_assets, ), default=0.0
+        Management fees of the assets. The total management fee is the weighted sum
+        of the individual fees.
+
+        .. math:: total\_fee = \sum_{i=1}^{N} f_{i} \times w_{i}
+
+        Here, :math:`f_{i}` is the management fee of asset i and :math:`w_{i}` its
+        weight. Management fees reduce the portfolio's expected return and increase
+        CVaR by the same amount.
+
+        If a float is provided, it is applied to each asset.
+        If a dictionary is provided, its (key/value) pair must be the
+        (asset name/asset fee) and the input `X` of the `fit` method must be a
+        DataFrame with the assets names in columns.
+        The default value is `0.0`.
+
+        .. warning::
+
+            The periodicity of the management fees must match the periodicity of
+            the returns `X`. Management fees accrue with holding time, so a stated
+            annual fee converts directly to the return periodicity (e.g. `0.02 / 252`
+            for a 2% annual fee on daily returns).
+            See :ref:`Periodicity Convention <periodicity_convention>`.
+
+    l1_coef : float, default=0.0
+        L1 regularization coefficient.
+        It is used to penalize the objective function by the L1 norm of the weights.
+
+        .. math:: l1\_coef \times \Vert w \Vert_{1} = l1\_coef \times \sum_{i=1}^{N} |w_{i}|
+
+        Increasing this coefficient can reduce the number of non-zero weights
+        (cardinality). For a long-only portfolio with a fixed budget, the L1 norm
+        equals the budget, so this penalty is constant.
+        The default value is `0.0`.
+
+    l2_coef : float, default=0.0
+        L2 regularization coefficient.
+        It is used to penalize the objective function by the squared L2 norm of the
+        weights.
+
+        .. math:: l2\_coef \times \Vert w \Vert_{2}^{2} = l2\_coef \times \sum_{i=1}^{N} w_{i}^2
+
+        It tends to increase robustness (out-of-sample stability).
+        The default value is `0.0`.
 
     Attributes
     ----------
@@ -350,8 +424,8 @@ class DistributionallyRobustCVaR(ConvexOptimization):
     >>> print(model.weights_)
     [0.     0.     0.0706 ... 0.0706 0.0706 0.0706]
     >>>
-    >>> # Increasing the radius increases the uncertainty around the distribution,
-    >>> # which brings the weights closer to equal weighting
+    >>> # In this example, increasing the radius to 0.10 gives the equally weighted
+    >>> # portfolio, with 5% in each of the 20 assets.
     >>> model = DistributionallyRobustCVaR(wasserstein_ball_radius=0.10)
     >>> model.fit(X)
     DistributionallyRobustCVaR(wasserstein_ball_radius=0.1)
@@ -362,7 +436,7 @@ class DistributionallyRobustCVaR(ConvexOptimization):
     ----------
     .. [1] "Data-driven distributionally robust optimization using the Wasserstein
         metric: performance guarantees and tractable reformulations".
-        Esfahani and Kuhn (2018).
+        Mohajerin Esfahani and Kuhn (2018).
 
     .. [2] "Optimization of conditional value-at-risk".
         Rockafellar and Uryasev (2000).
@@ -373,7 +447,7 @@ class DistributionallyRobustCVaR(ConvexOptimization):
         risk_aversion: float = 1.0,
         cvar_beta: float = 0.95,
         wasserstein_ball_radius: float = 0.02,
-        prior_estimator: BasePrior | None = None,
+        prior_estimator: skt.Estimator[BasePrior] | None = None,
         min_weights: skt.MultiInput | None = 0.0,
         max_weights: skt.MultiInput | None = 1.0,
         budget: float | None = 1,
@@ -393,11 +467,14 @@ class DistributionallyRobustCVaR(ConvexOptimization):
         save_problem: bool = False,
         add_objective: skt.ExpressionFunction | None = None,
         add_constraints: skt.ConstraintFunction | None = None,
-        overwrite_expected_return: skt.ExpressionFunction | None = None,
         portfolio_params: dict | None = None,
         fallback: skt.Fallback = None,
         previous_weights: skt.MultiInput | None = None,
         raise_on_failure: bool = True,
+        transaction_costs: skt.MultiInput = 0.0,
+        management_fees: skt.MultiInput = 0.0,
+        l1_coef: float = 0.0,
+        l2_coef: float = 0.0,
     ) -> None:
         super().__init__(
             risk_measure=RiskMeasure.CVAR,
@@ -422,11 +499,14 @@ class DistributionallyRobustCVaR(ConvexOptimization):
             save_problem=save_problem,
             add_objective=add_objective,
             add_constraints=add_constraints,
-            overwrite_expected_return=overwrite_expected_return,
             portfolio_params=portfolio_params,
             fallback=fallback,
             previous_weights=previous_weights,
             raise_on_failure=raise_on_failure,
+            transaction_costs=transaction_costs,
+            management_fees=management_fees,
+            l1_coef=l1_coef,
+            l2_coef=l2_coef,
         )
         self.risk_aversion = risk_aversion
         self.wasserstein_ball_radius = wasserstein_ball_radius
@@ -464,8 +544,8 @@ class DistributionallyRobustCVaR(ConvexOptimization):
             self, X, skip_check_array=True, ensure_all_finite="allow-nan"
         )
 
-        # Used to avoid adding multiple times similar constrains linked to identical
-        # risk models
+        self._validate_params()
+
         self.prior_estimator_ = check_estimator(
             self.prior_estimator,
             default=EmpiricalPrior(),
@@ -475,7 +555,11 @@ class DistributionallyRobustCVaR(ConvexOptimization):
         return_distribution = self._prepare_investable_distribution(
             self.prior_estimator_.return_distribution_, slim=True
         )
-        n_observations, n_assets = return_distribution.returns.shape
+        # We compute the scenario mean in double precision to avoid accumulating
+        # rounding errors with float32 returns.
+        returns = np.asarray(return_distribution.returns, dtype=float)
+        sample_weight = return_distribution.sample_weight
+        n_observations, n_assets = returns.shape
 
         # set solvers params
         if self.solver == "CLARABEL":
@@ -487,67 +571,109 @@ class DistributionallyRobustCVaR(ConvexOptimization):
         self._set_scale_objective(default=1)
         self._set_scale_constraints(default=1)
 
-        a1 = -1
-        b1 = cp.Constant(self.risk_aversion)
-        a2 = -1 - self.risk_aversion / (1 - self.cvar_beta)
-        b2 = cp.Constant(self.risk_aversion * (1 - 1 / (1 - self.cvar_beta)))
-        ones = np.ones(n_assets)
+        # Asset returns in the worst-case distribution cannot fall below -100%. Moving
+        # observations up to this bound uses part of the transport budget.
+        radius = self.wasserstein_ball_radius
+        if np.min(returns) < -1:
+            projected = np.maximum(returns, -1)
+            distance = np.sum(projected - returns, axis=1)
+            radius = radius - np.average(distance, weights=sample_weight)
+            returns = projected
+
+        # The loss has slope 1 below the CVaR threshold and slope 1 + risk_aversion /
+        # (1 - cvar_beta) above it. We divide the Wasserstein multiplier and the tail
+        # correction by the tail slope to keep them on the same scale as the weights.
+        tail_probability = 1 - self.cvar_beta
+        tail_multiplier = self.risk_aversion / tail_probability
+        tail_slope = 1 + tail_multiplier
+        scale = self._scale_constraints
+
         w = cp.Variable(n_assets)
-        u = cp.Variable((n_observations, n_assets))
-        v = cp.Variable((n_observations, n_assets))
-        lb = cp.Variable()
-        tau = cp.Variable()
-        s = cp.Variable(n_observations)
-
         factor = cp.Constant(1)
+        scaled_multiplier = cp.Variable()
+        multiplier = tail_slope * scaled_multiplier
 
-        # constraints
-        constraints = self._get_weight_constraints(
-            n_assets=n_assets, w=w, factor=factor
+        # We express the corrections in units of 1 / n_assets to reduce the numerical
+        # error that accumulates when summing over many assets.
+        correction = cp.Variable(n_assets) / n_assets
+        tail_correction = cp.Variable(n_assets) / n_assets
+        exposure_difference = cp.Variable(n_assets)
+        threshold = cp.Variable()
+        excess = cp.Variable(n_observations)
+
+        constraints, _ = self._get_weight_constraints(
+            n_assets=n_assets,
+            w=w,
+            factor=factor,
+            return_distribution=return_distribution,
         )
+
+        # For a loss slope a and multiplier lambda, the infinity norm constraint in
+        # [1, Eq. 27] bounds each correction between max(0, a*w - lambda) and
+        # a*w + lambda. The correction is multiplied by the gross return. With
+        # nonnegative gross returns the lower bound minimizes every loss. We only need
+        # one correction per asset for each piece of the loss.
         constraints += [
-            u * self._scale_constraints >= cp.Constant(0),
-            v * self._scale_constraints >= cp.Constant(0),
-            b1 * tau * self._scale_constraints
-            + a1 * (return_distribution.returns @ w) * self._scale_constraints
-            + cp.multiply(u, (1 + return_distribution.returns))
-            @ ones
-            * self._scale_constraints
-            <= s * self._scale_constraints,
-            b2 * tau * self._scale_constraints
-            + a2 * (return_distribution.returns @ w) * self._scale_constraints
-            + cp.multiply(v, (1 + return_distribution.returns))
-            @ ones
-            * self._scale_constraints
-            <= s * self._scale_constraints,
+            _scaled(scaled_multiplier, scale) >= 0,
+            _scaled(correction, scale) >= 0,
+            _scaled(correction, scale) >= _scaled(w - multiplier, scale),
+            _scaled(tail_correction, scale) >= 0,
+            _scaled(tail_correction, scale) >= _scaled(w - scaled_multiplier, scale),
+            # For short positions, both upper bounds must be non-negative. The tail
+            # slope is at least one, so the tail constraint covers both pieces.
+            _scaled(scaled_multiplier, scale) >= _scaled(-w, scale),
         ]
 
-        for i in range(n_observations):
-            constraints.append(
-                cp.norm(-u[i] - a1 * w, "inf") * self._scale_constraints
-                <= lb * self._scale_constraints
-            )
-            constraints.append(
-                cp.norm(-v[i] - a2 * w, "inf") * self._scale_constraints
-                <= lb * self._scale_constraints
-            )
+        # We write the maximum of the two losses as the first loss plus the positive
+        # part of their difference. For unscaled corrections u and v and the original
+        # CVaR threshold tau, the new threshold is tail_multiplier * tau + sum(u - v).
+        # A separate variable for the difference in exposures keeps CVXPY from expanding
+        # the returns matrix into three copies.
+        constraints += [
+            _scaled(exposure_difference, scale)
+            == _scaled(
+                (tail_multiplier / tail_slope) * w
+                + correction / tail_slope
+                - tail_correction,
+                scale,
+            ),
+            _scaled(excess, scale) >= 0,
+            _scaled(-tail_slope * (returns @ exposure_difference) - threshold, scale)
+            <= _scaled(excess, scale),
+        ]
 
-        # custom objectives and constraints
-        custom_objective = self._get_custom_objective(w=w)
-        constraints += self._get_custom_constraints(w=w)
-
-        if return_distribution.sample_weight is None:
-            risk = cp.sum(s) / n_observations * self._scale_objective
+        # The first loss depends on the mean of the scenarios, which can differ from the
+        # expected returns estimated by the prior.
+        if sample_weight is None:
+            mean_returns = returns.mean(axis=0)
+            mean_excess = cp.sum(excess) / n_observations
         else:
-            risk = (
-                cp.sum(cp.multiply(return_distribution.sample_weight, s))
-                * self._scale_objective
-            )
+            mean_returns = sample_weight @ returns
+            mean_excess = sample_weight @ excess
+        mean_loss = (
+            -mean_returns @ w
+            + (mean_returns + self.cvar_beta) @ correction
+            + (tail_probability * tail_slope) * cp.sum(tail_correction)
+            + tail_probability * threshold
+            + mean_excess
+        )
+
+        # Costs and fees are the same in every scenario. They reduce expected return
+        # and increase CVaR by the same amount, even under the worst-case distribution.
+        costs_and_fees, _, _ = self._cvx_costs_and_fees(w, factor)
+        worst_case_loss = (
+            radius * multiplier + mean_loss + (1 + self.risk_aversion) * costs_and_fees
+        )
+        regularization = self._cvx_regularization(w=w)
+        custom_objective = self._get_custom_objective(w=w)
+        custom_constraints, _ = self._get_custom_constraints(w=w, factor=factor)
+        constraints += custom_constraints
 
         objective = cp.Minimize(
-            cp.Constant(self.wasserstein_ball_radius) * lb * self._scale_objective
-            + risk
-            + custom_objective * self._scale_objective
+            _scaled(
+                worst_case_loss + regularization + custom_objective,
+                self._scale_objective,
+            )
         )
 
         # problem
@@ -557,3 +683,15 @@ class DistributionallyRobustCVaR(ConvexOptimization):
         self._solve_problem(problem=problem, w=w, factor=factor)
 
         return self
+
+    def _validate_params(self) -> None:
+        """Validate the input parameters."""
+        super()._validate_params()
+        _validate_non_negative_real(self.risk_aversion, "risk_aversion")
+        if self.cvar_beta >= 1:
+            raise ValueError("cvar_beta must be strictly less than 1.")
+
+        radius = self.wasserstein_ball_radius
+        if isinstance(radius, np.ndarray) and radius.ndim == 0:
+            radius = radius.item()
+        _validate_non_negative_real(radius, "wasserstein_ball_radius")

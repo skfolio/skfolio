@@ -541,3 +541,27 @@ and with :class:`TimeSeriesFactorModel`:
 
     factor_model = TimeSeriesFactorModel(factor_prior_estimator=factor_entropy_pooling)
     factor_model.fit(X, factors=factors)
+
+Reusing a fitted estimator
+**************************
+
+Some estimators can take time to fit, such as a :class:`CharacteristicsFactorModel`
+on a large panel of asset characteristics. When several optimizers need the same
+prior, you can fit it once, wrap it in :class:`sklearn.frozen.FrozenEstimator`
+and pass it to each optimizer as `prior_estimator`.
+
+.. code-block:: python
+
+    from sklearn.frozen import FrozenEstimator
+    from skfolio.datasets import load_sp500_dataset
+    from skfolio.optimization import MeanRisk, RiskBudgeting
+    from skfolio.preprocessing import prices_to_returns
+    from skfolio.prior import EmpiricalPrior
+
+    X = prices_to_returns(load_sp500_dataset())
+    prior = FrozenEstimator(EmpiricalPrior().fit(X))
+
+    mean_risk = MeanRisk(prior_estimator=prior).fit(X)
+    risk_budgeting = RiskBudgeting(prior_estimator=prior).fit(X)
+
+Use the same assets in the same order for each optimizer.

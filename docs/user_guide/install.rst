@@ -35,7 +35,7 @@ Dependencies
 - numpy (>= 1.24.0)
 - scipy (>= 1.15.2)
 - pandas (>= 2.1.0)
-- cvxpy-base (>= 1.5.0)
+- cvxpy-base (>= 1.6.0)
 - clarabel (>= 0.10.0)
 - scikit-learn (>= 1.6.0)
 - plotly (>= 6.0.0)

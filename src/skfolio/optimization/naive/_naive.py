@@ -27,6 +27,9 @@ class InverseVolatility(BaseOptimization):
     have a sum of weights equal to one. The assets volatilities are derived from the
     prior estimator's covariance matrix.
 
+    Only investable assets, with a finite expected return and variance in the prior,
+    are allocated. Other assets receive a weight of zero.
+
     Parameters
     ----------
     prior_estimator : BasePrior, optional
@@ -96,11 +99,11 @@ class InverseVolatility(BaseOptimization):
     `__init__` (no `*args` or `**kwargs`), following scikit-learn conventions.
     """
 
-    prior_estimator_: BasePrior
+    prior_estimator_: skt.Estimator[BasePrior]
 
     def __init__(
         self,
-        prior_estimator: BasePrior | None = None,
+        prior_estimator: skt.Estimator[BasePrior] | None = None,
         portfolio_params: dict | None = None,
         fallback: skt.Fallback = None,
         previous_weights: skt.MultiInput | None = None,
@@ -167,11 +170,14 @@ class InverseVolatility(BaseOptimization):
             check_type=BasePrior,
         )
         self.prior_estimator_.fit(X, y, **routed_params.prior_estimator.fit)
-        covariance = self.prior_estimator_.return_distribution_.covariance
-        w = 1 / np.sqrt(np.diag(covariance))
+        # Allocate only to investable assets: finite expected return and variance.
+        return_distribution = self._prepare_investable_distribution(
+            self.prior_estimator_.return_distribution_, slim=True
+        )
+        w = 1 / np.sqrt(np.diag(return_distribution.covariance))
         weights = w / sum(w)
         _check_finite_weights(weights)
-        self.weights_ = weights
+        self.weights_ = self._expand_weights_to_full_universe(weights)
         return self
 
 

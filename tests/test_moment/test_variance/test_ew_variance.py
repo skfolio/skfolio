@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from skfolio.moments import EWVariance
+from skfolio.moments import EWVariance, RegimeAdjustedEWVariance
 
 
 @pytest.fixture
@@ -13,6 +13,53 @@ def X_synth():
     """Small synthetic return matrix (200 obs, 5 assets), no NaN."""
     rng = np.random.default_rng(42)
     return rng.standard_normal((200, 5)) * 0.01
+
+
+@pytest.mark.parametrize(
+    "estimator, params",
+    [
+        (EWVariance, {}),
+        (RegimeAdjustedEWVariance, {}),
+        (RegimeAdjustedEWVariance, {"hac_lags": 2}),
+    ],
+)
+@pytest.mark.parametrize("assume_centered", [True, False])
+def test_unmasked_variance(estimator, params, assume_centered):
+    X = np.random.default_rng(42).normal(size=(50, 5))
+    active = np.ones_like(X, dtype=bool)
+    active[:46, 1] = False
+    active[40:48, 2] = False
+    active[-1, 3] = False
+    X[~active] = np.nan
+    X[47, 1] = np.nan
+    X[:2, 4] = 0
+
+    kwargs = dict(half_life=5, assume_centered=assume_centered, **params)
+    model = estimator(min_observations=5, **kwargs)
+    reference = estimator(min_observations=1, **kwargs)
+    count = np.zeros(X.shape[1], dtype=int)
+    for t in range(len(X)):
+        for fitted in (model, reference):
+            fitted.partial_fit(X[[t]], active_mask=active[[t]])
+        count[~active[t]] = 0
+        count += active[t] & np.isfinite(X[t])
+        # Regime estimation still uses the original minimum. We compare the two
+        # estimates after removing their respective volatility multipliers.
+        np.testing.assert_allclose(
+            model.unmasked_variance_ / getattr(model, "regime_multiplier_", 1) ** 2,
+            reference.variance_ / getattr(reference, "regime_multiplier_", 1) ** 2,
+        )
+        np.testing.assert_array_equal(
+            model.variance_, np.where(count >= 5, model.unmasked_variance_, np.nan)
+        )
+
+    assert not np.shares_memory(model.variance_, model.unmasked_variance_)
+    batch = estimator(**kwargs).fit(X, active_mask=active)
+    np.testing.assert_array_equal(model.unmasked_variance_, batch.unmasked_variance_)
+    with pytest.raises(ValueError, match="half_life"):
+        model.set_params(half_life=-1).fit(X)
+    assert not hasattr(model, "variance_")
+    assert not hasattr(model, "unmasked_variance_")
 
 
 class TestEWVariance:

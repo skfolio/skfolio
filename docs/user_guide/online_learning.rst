@@ -219,6 +219,12 @@ When `portfolio_weights=None`, the portfolio diagnostics use a single dynamic
 inverse-volatility portfolio direction by default. Passing explicit portfolio
 weights extends the evaluation to multiple selected traded directions.
 
+The batch and online evaluations and the standalone covariance metrics normalize each
+portfolio to unit gross exposure. After excluding inactive assets, they divide the
+remaining weights by the sum of their absolute values. This preserves the signs of short
+positions and works for dollar-neutral portfolios. A portfolio with no active holdings
+has missing diagnostics for that window and is excluded from the window's average.
+
 See the example
 :ref:`sphx_glr_auto_examples_online_learning_plot_1_online_covariance_forecast_evaluation.py`
 for the complete workflow.

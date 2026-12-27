@@ -79,7 +79,7 @@ class PearsonDistance(BaseDistance):
             Fitted estimator.
         """
         X = skv.validate_data(self, X)
-        corr = np.corrcoef(X.T)
+        corr = np.atleast_2d(np.corrcoef(X.T))
         self.codependence_, self.distance_ = _corr_to_distance(
             corr, absolute=self.absolute, power=self.power
         )

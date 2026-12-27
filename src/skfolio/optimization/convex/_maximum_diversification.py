@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from typing import ClassVar
+
 import cvxpy as cp
 import numpy as np
 
@@ -13,7 +15,7 @@ import skfolio.typing as skt
 from skfolio.measures import RiskMeasure
 from skfolio.optimization.convex._base import ObjectiveFunction
 from skfolio.optimization.convex._mean_risk import MeanRisk
-from skfolio.prior import BasePrior
+from skfolio.prior import BasePrior, ReturnDistribution
 
 
 class MaximumDiversification(MeanRisk):
@@ -315,19 +317,20 @@ class MaximumDiversification(MeanRisk):
         can also be used to control turnover.
 
     min_return : float | array-like of shape (n_optimization), optional
-        Lower bound constraint on the expected return.
+        Lower bound on the expected portfolio return estimated by the prior, net of
+        transaction costs and management fees.
 
     add_objective : Callable[[cp.Variable], cp.Expression], optional
         Add a custom objective to the existing objective expression.
         It is a function that must take as argument the weights `w` and returns a
         CVXPY expression.
 
-    add_constraints : Callable[[cp.Variable], cp.Expression | list[cp.Expression]], optional
-        Add a custom constraint or a list of constraints to the existing constraints.
-        It must be a function taking the CVXPY weight variable `w` as its first
-        positional argument and, optionally, the estimator instance as its second.
-        It must return a CVXPY expression or a list of CVXPY expressions, evaluated
-        when `fit` is called.
+    add_constraints : Callable[[cp.Variable], cp.Constraint | list[cp.Constraint]], optional
+        Add custom constraints on the asset weights. During `fit`, the function takes
+        the CVXPY weight variable `w` as its first positional argument and, optionally,
+        the estimator instance as its second. It must return a CVXPY constraint or
+        a list of constraints.
+        See :ref:`Custom Constraints <custom_portfolio_constraints>`.
 
         For example, to require an effective number of assets of at least 20:
 
@@ -358,20 +361,21 @@ class MaximumDiversification(MeanRisk):
 
     solver_params : dict, optional
         Solver parameters. For example, `solver_params=dict(verbose=True)`.
-        The default (`None`) is use `{"tol_gap_abs": 1e-9, "tol_gap_rel": 1e-9}`
-        for the solver "CLARABEL" and the CVXPY default otherwise.
+        The default (`None`) uses `{"tol_gap_abs": 1e-9, "tol_gap_rel": 1e-9}`
+        for "CLARABEL", `{"numerics/feastol": 1e-8, "limits/gap": 1e-8}` for
+        "SCIP" and the solver default otherwise.
         For more details about solver arguments, check the CVXPY documentation:
         https://www.cvxpy.org/tutorial/advanced/index.html#setting-solver-options
 
     scale_objective : float, optional
-        Scale each objective element by this value.
-        It can be used to increase the optimization accuracies in specific cases.
+        Positive scaling factor for the objective.
+        It can be used to improve optimization accuracy in specific cases.
         The default (`None`) is set depending on the problem.
 
     scale_constraints : float, optional
-        Scale each constraint element by this value.
-        It can be used to increase the optimization accuracies in specific cases.
-        The default (`None`) is set depending on the problem.
+        Positive scaling factor for the built-in constraints.
+        For example, `scale_constraints=100` can improve accuracy when using "SCIP" with
+        a cardinality constraint. The default (`None`) is set depending on the problem.
 
     save_problem : bool, default=False
         If this is set to True, the CVXPY Problem is saved in `problem_`.
@@ -416,7 +420,8 @@ class MaximumDiversification(MeanRisk):
         Weights of the assets.
 
     problem_values_ :  dict[str, float] | list[dict[str, float]] of size n_optimizations
-        Expression values retrieved from the CVXPY problem.
+        Expression values from the CVXPY problem. The `"expected_return"` entry reports
+        the weighted sum of asset volatilities after costs and fees.
 
     prior_estimator_ : BasePrior
         Fitted `prior_estimator`.
@@ -487,9 +492,12 @@ class MaximumDiversification(MeanRisk):
     [0.08   0.0706 0.0288 ... 0.08   0.08   0.0289]
     """
 
+    # We use asset volatilities in the ratio and expected returns for `min_return`.
+    _min_return_bounds_ratio_numerator: ClassVar[bool] = False
+
     def __init__(
         self,
-        prior_estimator: BasePrior | None = None,
+        prior_estimator: skt.Estimator[BasePrior] | None = None,
         min_weights: skt.MultiInput | None = 0.0,
         max_weights: skt.MultiInput | None = 1.0,
         budget: float | None = 1.0,
@@ -560,18 +568,14 @@ class MaximumDiversification(MeanRisk):
             save_problem=save_problem,
             add_objective=add_objective,
             add_constraints=add_constraints,
-            overwrite_expected_return=_weighted_volatilities,
             portfolio_params=portfolio_params,
             fallback=fallback,
             raise_on_failure=raise_on_failure,
         )
 
-
-def _weighted_volatilities(
-    w: cp.Variable, estimator: MaximumDiversification
-) -> cp.Expression:
-    """Return the portfolio's weighted asset volatilities."""
-    return_distribution = estimator.prior_estimator_.return_distribution_
-    if estimator.investable_mask_ is not None:
-        return_distribution = return_distribution.investable_subset(slim=True)
-    return np.sqrt(np.diag(return_distribution.covariance)) @ w
+    def _cvx_expected_return(
+        self, return_distribution: ReturnDistribution, w: cp.Variable
+    ) -> tuple[cp.Expression, skt.FloatArray]:
+        """Return the weighted sum of asset volatilities and its coefficients."""
+        volatilities = np.sqrt(np.diag(return_distribution.covariance))
+        return volatilities @ w, volatilities

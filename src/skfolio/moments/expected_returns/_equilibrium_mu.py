@@ -15,6 +15,7 @@ import numpy as np
 import sklearn.utils.metadata_routing as skm
 import sklearn.utils.validation as skv
 
+import skfolio.typing as skt
 from skfolio.moments.covariance import BaseCovariance, EmpiricalCovariance
 from skfolio.moments.expected_returns._base import BaseMu
 from skfolio.typing import ArrayLike, FloatArray
@@ -74,13 +75,13 @@ class EquilibriumMu(BaseMu):
         has assets names that are all strings.
     """
 
-    covariance_estimator_: BaseCovariance
+    covariance_estimator_: skt.Estimator[BaseCovariance]
 
     def __init__(
         self,
         risk_aversion: float = 1,
         weights: FloatArray | None = None,
-        covariance_estimator: BaseCovariance | None = None,
+        covariance_estimator: skt.Estimator[BaseCovariance] | None = None,
     ) -> None:
         self.risk_aversion = risk_aversion
         self.weights = weights

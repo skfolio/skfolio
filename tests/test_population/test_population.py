@@ -224,6 +224,29 @@ def test_population_quantile_rejects_values_outside_unit_interval(small_populati
         small_population.quantile(RatioMeasure.SHARPE_RATIO, q=-0.1)
 
 
+@pytest.mark.parametrize("n", range(1, 14))
+def test_population_quantile_median_min_max(n):
+    # Portfolios whose Sharpe ratio increases with their index
+    rng = np.random.default_rng(42)
+    returns = rng.normal(0.001, 0.01, size=(252, 1))
+    population = Population(
+        [
+            Portfolio(X=returns + 0.0005 * i, weights=np.array([1.0]), name=str(i))
+            for i in range(n)
+        ]
+    )
+
+    def rank(q):
+        return int(population.quantile(measure=RatioMeasure.SHARPE_RATIO, q=q).name)
+
+    assert rank(0.5) == (n - 1) // 2
+    assert rank(0.0) == 0
+    assert rank(1.0) == n - 1
+    if n == 10:
+        # n * q = 2.5 is rounded up, as for the median
+        assert rank(0.25) == 2
+
+
 @pytest.mark.parametrize("to_surface", [False, True])
 def test_population_plot_measures(population, to_surface):
     assert population.plot_measures(

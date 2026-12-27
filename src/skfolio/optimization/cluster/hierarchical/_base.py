@@ -265,17 +265,18 @@ class BaseHierarchicalOptimization(_PortfolioRiskMixin, BaseOptimization, ABC):
     `__init__` (no `*args` or `**kwargs`), following scikit-learn conventions.
     """
 
-    prior_estimator_: BasePrior
-    distance_estimator_: BaseDistance
-    hierarchical_clustering_estimator_: HierarchicalClustering
+    prior_estimator_: skt.Estimator[BasePrior]
+    distance_estimator_: skt.Estimator[BaseDistance]
+    hierarchical_clustering_estimator_: skt.Estimator[HierarchicalClustering]
 
     @abstractmethod
     def __init__(
         self,
         risk_measure: RiskMeasure | ExtraRiskMeasure = RiskMeasure.VARIANCE,
-        prior_estimator: BasePrior | None = None,
-        distance_estimator: BaseDistance | None = None,
-        hierarchical_clustering_estimator: HierarchicalClustering | None = None,
+        prior_estimator: skt.Estimator[BasePrior] | None = None,
+        distance_estimator: skt.Estimator[BaseDistance] | None = None,
+        hierarchical_clustering_estimator: skt.Estimator[HierarchicalClustering]
+        | None = None,
         min_weights: skt.MultiInput | None = 0.0,
         max_weights: skt.MultiInput | None = 1.0,
         transaction_costs: skt.MultiInput = 0.0,

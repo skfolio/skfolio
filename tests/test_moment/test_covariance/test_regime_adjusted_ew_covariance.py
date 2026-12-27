@@ -11,6 +11,7 @@ from skfolio.moments import (
     EWCovariance,
     EmpiricalCovariance,
     RegimeAdjustedEWCovariance,
+    RegimeAdjustedEWVariance,
 )
 from skfolio.moments.covariance import RegimeAdjustmentMethod, RegimeAdjustmentTarget
 from skfolio.utils.stats import cov_to_corr
@@ -489,6 +490,195 @@ class TestRegimeAdjustedEWCovariance:
             ValueError, match=r"regime_multiplier_clip must be a tuple of length 2"
         ):
             model.fit(X_small)
+
+    @pytest.mark.parametrize("corr_half_life", [None, 4])
+    @pytest.mark.parametrize("hac_lags", [1, np.int64(3), 10])
+    @pytest.mark.parametrize("assume_centered", [True, False])
+    def test_hac_matches_weighted_bartlett_matrix(
+        self, corr_half_life, hac_lags, assume_centered
+    ):
+        """Every prefix matches the full weighted history before output projection."""
+        X = np.array(
+            [
+                [0.01, 0.01, 0.01],
+                [0.01, np.nan, 0.01],
+                [0.0, 0.01, -0.01],
+                [np.nan, np.nan, np.nan],
+                [-0.02, 0.03, np.nan],
+                [0.01, -0.01, 0.02],
+            ]
+        )
+        params = dict(
+            half_life=2,
+            hac_lags=hac_lags,
+            min_observations=1,
+            assume_centered=assume_centered,
+        )
+        model = RegimeAdjustedEWCovariance(
+            **params, corr_half_life=corr_half_life, nearest=False
+        )
+        variance = RegimeAdjustedEWVariance(**params)
+        decay = 2 ** (-1 / 2)
+        corr_decay = 2 ** (-1 / (corr_half_life or 2))
+        valid = np.isfinite(X)
+        innovations = np.nan_to_num(X)
+        standardized_innovations = np.zeros_like(innovations)
+        mean = np.zeros(X.shape[1])
+        for t in range(1, len(X) + 1):
+            observation = X[t - 1 : t]
+            mask = np.zeros_like(observation, dtype=bool)
+            model.partial_fit(observation, estimation_mask=mask)
+            variance.partial_fit(observation, estimation_mask=mask)
+            if not assume_centered:
+                innovations[t - 1] -= valid[t - 1] * mean
+                mean += (1 - decay) * innovations[t - 1]
+
+            # Bartlett lags count all observations, including holidays. EW weights
+            # count only subsequent valid returns for each asset.
+            lag = np.abs(np.subtract.outer(np.arange(t), np.arange(t)))
+            kernel = np.maximum(1 - lag / (hac_lags + 1), 0)
+            count = valid[:t].sum(axis=0)
+            age = count - valid[:t].cumsum(axis=0)
+            weights = (1 - decay) * decay**age
+            y = np.sqrt(weights) * innovations[:t]
+            raw = y.T @ kernel @ y
+            correction = 1 - decay**count
+            expected_var = np.diag(raw) / correction
+            if corr_half_life is None:
+                expected = raw / np.sqrt(np.outer(correction, correction))
+            else:
+                # Each return uses the EWMA variance available at that observation.
+                ewma_var = np.sum(y**2, axis=0) / correction
+                standardized_innovations[t - 1] = innovations[t - 1] / np.sqrt(ewma_var)
+                z = (
+                    np.sqrt((1 - corr_decay) * corr_decay**age)
+                    * standardized_innovations[:t]
+                )
+                raw = z.T @ kernel @ z
+                scale = np.sqrt(expected_var / np.diag(raw))
+                expected = raw * np.outer(scale, scale)
+
+            np.testing.assert_array_equal(model._obs_count, count)
+            np.testing.assert_allclose(model._hac_state, raw, atol=1e-15, rtol=1e-12)
+            np.testing.assert_allclose(
+                model.covariance_, expected, atol=1e-16, rtol=1e-12
+            )
+            np.testing.assert_allclose(variance.variance_, expected_var, rtol=1e-12)
+            _assert_symmetric_psd(model.covariance_)
+
+    @pytest.mark.parametrize("corr_half_life", [None, 4])
+    def test_hac_no_simultaneous_observations(self, corr_half_life):
+        """A lagged product can link assets with no simultaneous valid observation."""
+        X = np.array([[0.01, np.nan], [np.nan, -0.02]])
+        model = RegimeAdjustedEWCovariance(
+            half_life=2,
+            corr_half_life=corr_half_life,
+            hac_lags=1,
+            min_observations=1,
+            nearest=False,
+        ).fit(X)
+        assert model.covariance_[0, 1] == pytest.approx(-0.5 * 0.01 * 0.02)
+        assert not hasattr(model, "_pair_obs_count")
+
+    @pytest.mark.parametrize("corr_half_life", [None, 5])
+    @pytest.mark.parametrize("regime_method", list(RegimeAdjustmentMethod))
+    @pytest.mark.parametrize("regime_target", list(RegimeAdjustmentTarget))
+    def test_hac_does_not_affect_regime_multiplier(
+        self, rng, corr_half_life, regime_method, regime_target
+    ):
+        """STVU is independent of HAC across gaps, exits and reactivation."""
+        X = rng.normal(scale=0.01, size=(40, 4))
+        X[18:21, 0] = np.nan
+        X[20] = np.nan
+        active = np.ones_like(X, dtype=bool)
+        active[19:21, 1] = False
+        X[19, 1] = 100.0
+        estimation = rng.random(X.shape) > 0.15
+        params = dict(
+            half_life=3,
+            corr_half_life=corr_half_life,
+            regime_method=regime_method,
+            regime_target=regime_target,
+            nearest=False,
+            assume_centered=False,
+        )
+        if regime_target == RegimeAdjustmentTarget.PORTFOLIO:
+            params["regime_portfolio_weights"] = [[1, 0, 0, 0], [1, 2, 1, 3]]
+        model_no_hac = RegimeAdjustedEWCovariance(**params)
+        model_hac = RegimeAdjustedEWCovariance(**params, hac_lags=5)
+        for sl in (slice(0, 19), slice(19, 21), slice(21, 22), slice(22, None)):
+            for model in (model_no_hac, model_hac):
+                model.partial_fit(
+                    X[sl], active_mask=active[sl], estimation_mask=estimation[sl]
+                )
+            assert model_hac.regime_multiplier_ == model_no_hac.regime_multiplier_
+            assert (
+                model_hac._n_regime_observations == model_no_hac._n_regime_observations
+            )
+            np.testing.assert_array_equal(model_hac._obs_count, model_no_hac._obs_count)
+        batch = RegimeAdjustedEWCovariance(**params, hac_lags=5).fit(
+            X, active_mask=active, estimation_mask=estimation
+        )
+        np.testing.assert_array_equal(batch.covariance_, model_hac.covariance_)
+        if regime_target == RegimeAdjustmentTarget.DIAGONAL:
+            assert not hasattr(model_hac, "_cov")
+            assert not hasattr(model_hac, "_corr_state")
+
+    @pytest.mark.parametrize("corr_half_life", [None, 4])
+    def test_hac_reversals(self, corr_half_life):
+        """A reversal can reduce the HAC variance without making it negative."""
+        X = np.array([[0.01], [-0.01], [0.01], [-0.005]])
+        params = dict(half_life=1, hac_lags=1, min_observations=1)
+        mask = np.zeros_like(X, dtype=bool)
+        model = RegimeAdjustedEWCovariance(
+            **params, corr_half_life=corr_half_life, nearest=False
+        ).fit(X, estimation_mask=mask)
+        variance = RegimeAdjustedEWVariance(**params).fit(X, estimation_mask=mask)
+        assert model.covariance_[0, 0] > 0
+        np.testing.assert_allclose(model.covariance_.diagonal(), variance.variance_)
+        with pytest.raises(NonPositiveVarianceError):
+            model.fit(np.zeros_like(X))
+
+    def test_hac_standardized_buffer(self):
+        """A valid small return advances EW age, and a holiday advances only the lag."""
+        model = RegimeAdjustedEWCovariance(
+            half_life=1, corr_half_life=4, hac_lags=5, min_observations=2
+        )
+        model.partial_fit(np.array([[0.01, 0.02, 1e-7]]))
+        assert model._standardized_return_buffer[0][2] == 0
+        model.partial_fit(
+            np.array([[np.nan, np.nan, np.nan], [99.0, np.nan, np.nan]]),
+            active_mask=np.array([[True, True, True], [False, True, True]]),
+        )
+        for buffer in (model._return_buffer, model._standardized_return_buffer):
+            assert len(buffer) == 3
+            assert np.isnan(np.asarray(buffer)[:, 0]).all()
+            assert np.isnan(np.asarray(buffer)[1:]).all()
+            assert np.isfinite(buffer[0][1:]).all()
+
+    def test_hac_refit(self, X_synth):
+        """Changing the HAC and half-life settings on refit matches a fresh fit."""
+        model = RegimeAdjustedEWCovariance(half_life=5, nearest=False).fit(X_synth)
+        model.set_params(corr_half_life=10).fit(X_synth)
+        assert not hasattr(model, "_cov")
+
+        model.set_params(hac_lags=2, regime_target=RegimeAdjustmentTarget.DIAGONAL)
+        model.fit(X_synth[:, :3])
+        fresh = RegimeAdjustedEWCovariance(**model.get_params()).fit(X_synth[:, :3])
+        np.testing.assert_array_equal(model.covariance_, fresh.covariance_)
+        assert model.regime_multiplier_ == fresh.regime_multiplier_
+        assert not hasattr(model, "_corr_state")
+        assert not hasattr(model, "_pair_obs_count")
+
+        model.set_params(hac_lags=None, corr_half_life=None)
+        model.fit(X_synth)
+        fresh = RegimeAdjustedEWCovariance(**model.get_params()).fit(X_synth)
+        np.testing.assert_array_equal(model.covariance_, fresh.covariance_)
+        assert model.regime_multiplier_ == fresh.regime_multiplier_
+        assert not hasattr(model, "_var")
+        assert not hasattr(model, "_hac_state")
+        assert not hasattr(model, "_hac_var")
+        assert not hasattr(model, "_standardized_return_buffer")
 
     def test_hac_basic(self, X):
         """Test basic HAC (Newey-West) functionality."""
@@ -1077,10 +1267,105 @@ class TestNaNDelisting:
 
 
 class TestNaNHolidays:
-    """Missing data for in-universe assets (covariance freezes, no NaN)."""
+    """Missing returns for assets that remain in the universe."""
 
-    def test_holiday_freeze_no_nan(self, X_synth):
-        """Holiday NaN freezes covariance, no NaN in output."""
+    @pytest.mark.parametrize("assume_centered", [True, False])
+    @pytest.mark.parametrize("corr_half_life", [None, 80])
+    def test_well_conditioned_partial_day(
+        self, X_synth, assume_centered, corr_half_life
+    ):
+        """A valid partial update leaves the missing assets' rows and columns intact.
+
+        Parameters
+        ----------
+        X_synth : ndarray of shape (200, 5)
+            Complete return history before the holiday.
+        assume_centered : bool
+            Whether the EWMA uses raw returns.
+        corr_half_life : int or None
+            Correlation half-life, or None to use the covariance half-life.
+        """
+        model = RegimeAdjustedEWCovariance(
+            assume_centered=assume_centered,
+            corr_half_life=corr_half_life,
+            nearest=False,
+        ).fit(X_synth)
+        attr = "_cov" if corr_half_life is None else "_corr_state"
+        before = getattr(model, attr).copy()
+        row = np.array([0.01, np.nan, 0.02, np.nan, 0.0])
+        missing = np.isnan(row)
+
+        model.partial_fit(row[None])
+
+        state = getattr(model, attr)
+        assert np.linalg.cond(state) < 10
+        assert not np.array_equal(state, before)
+        np.testing.assert_array_equal(state[missing], before[missing])
+        np.testing.assert_array_equal(state[:, missing], before[:, missing])
+
+    @pytest.mark.parametrize("corr_half_life", [None, 2])
+    @pytest.mark.parametrize("hac_lags", [None, 1])
+    def test_partial_update_state_repair(self, corr_half_life, hac_lags):
+        """EWMA repair and HAC decay agree for a rank-one state and zero innovation."""
+        model = RegimeAdjustedEWCovariance(
+            half_life=1, corr_half_life=corr_half_life, hac_lags=hac_lags, nearest=False
+        ).fit(np.array([[0.01, 0.01, 0.01]]))
+        attr = "_cov" if corr_half_life is None else "_corr_state"
+        before = getattr(model, attr).copy()
+        model.partial_fit(
+            np.array([[0.0, np.nan, np.nan]]),
+            active_mask=np.array([[True, True, False]]),
+        )
+        state = getattr(model, attr)
+        decay = 2 ** (-1 / (corr_half_life or 1))
+        assert state[0, 1] == pytest.approx(np.sqrt(decay) * before[0, 1])
+        assert state[1, 1] == before[1, 1]
+        np.testing.assert_array_equal(state, state.T)
+        np.testing.assert_array_equal(state[2], 0.0)
+        _assert_symmetric_psd(state)
+        if hac_lags is not None:
+            np.testing.assert_allclose(model._hac_state, state)
+            _assert_symmetric_psd(model._hac_state)
+        elif corr_half_life is not None:
+            assert model._pair_obs_count[0, 1] == 1
+
+    @pytest.mark.parametrize("corr_half_life", [None, 2])
+    @pytest.mark.parametrize("hac_lags", [None, 2])
+    def test_mahalanobis_update_on_reopening(self, corr_half_life, hac_lags):
+        """The next Mahalanobis update uses the repaired internal state.
+
+        Parameters
+        ----------
+        corr_half_life : int or None
+            Correlation half-life, or None to use the covariance half-life.
+
+        hac_lags : int or None
+            Number of HAC lags, or None to disable the correction.
+        """
+        # With three assets, the unrepaired matrix is indefinite even though all
+        # pairwise correlations lie within [-1, 1]. Clipping cannot hide the failure.
+        X = np.array(
+            [
+                [0.01, 0.01, 0.01],
+                [0.02, -0.01, 0.01],
+                [0.00, 0.01, 0.02],
+                [0.00, 0.00, np.nan],
+            ]
+        )
+        model = RegimeAdjustedEWCovariance(
+            half_life=1,
+            corr_half_life=corr_half_life,
+            hac_lags=hac_lags,
+            regime_target=RegimeAdjustmentTarget.MAHALANOBIS,
+        ).fit(X)
+        covariance = model._get_bias_corrected_cov_for_regime(np.arange(3))
+        count = model._n_regime_observations
+        model.partial_fit(np.array([[0.01, 0.02, 0.01]]))
+        assert model._n_regime_observations == count + 1
+        np.linalg.cholesky(covariance)
+
+    def test_holiday_no_nan(self, X_synth):
+        """A holiday leaves active assets in the output."""
         X = X_synth.copy()
         X[80:90, 1] = np.nan
 
@@ -2398,11 +2683,11 @@ class TestDCCStartupCorrectionAndHACReset:
         assert model._return_buffer is not None
         assert len(model._return_buffer) == 3
         # Asset 0's buffered returns are all NaN; asset 1's full history is preserved
-        for past_ret, expected_a1 in zip(
+        for past_innovation, expected_a1 in zip(
             model._return_buffer, [0.02, 0.04, 0.02], strict=True
         ):
-            assert np.isnan(past_ret[0])
-            assert past_ret[1] == pytest.approx(expected_a1)
+            assert np.isnan(past_innovation[0])
+            assert past_innovation[1] == pytest.approx(expected_a1)
 
         # Continuously active asset's estimate is unaffected before and after reset
         X_active = np.array([[0.01, 0.02], [0.03, 0.04], [0.01, 0.02]])

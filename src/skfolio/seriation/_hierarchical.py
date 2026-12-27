@@ -13,6 +13,7 @@ import pandas as pd
 import scipy.cluster.hierarchy as sch
 import sklearn.utils.metadata_routing as skm
 
+import skfolio.typing as skt
 from skfolio.cluster import HierarchicalClustering
 from skfolio.seriation._base import BaseSeriation
 from skfolio.typing import ArrayLike, FloatArray
@@ -64,13 +65,14 @@ class HierarchicalSeriation(BaseSeriation):
         Bioinformatics (2001).
     """
 
-    hierarchical_clustering_estimator_: HierarchicalClustering | None
+    hierarchical_clustering_estimator_: skt.Estimator[HierarchicalClustering] | None
     ordered_linkage_matrix_: FloatArray
 
     def __init__(
         self,
         *,
-        hierarchical_clustering_estimator: HierarchicalClustering | None = None,
+        hierarchical_clustering_estimator: skt.Estimator[HierarchicalClustering]
+        | None = None,
         optimal_ordering: bool = True,
     ) -> None:
         self.hierarchical_clustering_estimator = hierarchical_clustering_estimator
@@ -123,7 +125,9 @@ class HierarchicalSeriation(BaseSeriation):
             if hasattr(self, "feature_names_in_"):
                 names = self.feature_names_in_[investable_mask]
                 distance = pd.DataFrame(distance, index=names, columns=names)
-            clustering.fit(distance, **routed.hierarchical_clustering_estimator.fit)
+            clustering.fit(
+                distance, None, **routed.hierarchical_clustering_estimator.fit
+            )
             linkage = clustering.linkage_matrix_
             if self.optimal_ordering:
                 linkage = sch.optimal_leaf_ordering(

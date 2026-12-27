@@ -13,6 +13,7 @@ import pandas as pd
 import sklearn.utils.metadata_routing as skm
 from sklearn import get_config
 
+import skfolio.typing as skt
 from skfolio._constants import _MANAGEMENT_FEES, _PREVIOUS_WEIGHTS, _TRANSACTION_COSTS
 from skfolio.distance import BaseDistance
 from skfolio.exceptions import OptimizationError
@@ -208,7 +209,7 @@ def _apply_weight_constraints_to_split_factor(
         The weight upper bound 1D array.
 
     weights : FloatArray of shape (n_assets,)
-        The assets weights.
+        Current asset weights.
 
     left_cluster : ndarray of shape (n_left_cluster,)
         Indices of the left cluster weights.
@@ -219,20 +220,24 @@ def _apply_weight_constraints_to_split_factor(
     Returns
     -------
     value : float
-        The transformed split factor alpha incorporating the weight constraints.
+        The transformed split factor alpha incorporating the weight constraints,
+        in [0, 1]. `alpha` is returned unchanged if the parent cluster has no weight.
     """
+    # Before the split, all assets in both clusters have the same weight.
+    cluster_weight = weights[left_cluster[0]]
+    if cluster_weight <= 0:
+        return alpha
+
     alpha = min(
-        np.sum(max_weights[left_cluster]) / weights[left_cluster[0]],
-        max(np.sum(min_weights[left_cluster]) / weights[left_cluster[0]], alpha),
+        np.sum(max_weights[left_cluster]) / cluster_weight,
+        max(np.sum(min_weights[left_cluster]) / cluster_weight, alpha),
     )
     alpha = 1 - min(
-        np.sum(max_weights[right_cluster]) / weights[right_cluster[0]],
-        max(
-            np.sum(min_weights[right_cluster]) / weights[right_cluster[0]],
-            1 - alpha,
-        ),
+        np.sum(max_weights[right_cluster]) / cluster_weight,
+        max(np.sum(min_weights[right_cluster]) / cluster_weight, 1 - alpha),
     )
-    return alpha
+    # Rounding can give one child a slightly negative weight.
+    return min(max(alpha, 0.0), 1.0)
 
 
 def _check_investable_weight_bounds(
@@ -323,7 +328,7 @@ def _check_investable_distances(
 
 def _fit_distance_from_prior(
     *,
-    estimator: BaseDistance,
+    estimator: skt.Estimator[BaseDistance],
     return_distribution: ReturnDistribution,
     asset_names: AnyArray | None,
     fit_params: dict[str, Any],

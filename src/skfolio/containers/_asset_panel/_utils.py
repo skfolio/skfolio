@@ -23,7 +23,15 @@ from skfolio.containers._asset_panel._fields import (
     InactivePolicy,
 )
 from skfolio.containers._utils import _try_as_contiguous_slice
-from skfolio.typing import AnyArray, ArrayLike, BoolArray, IntArray, StrArray
+from skfolio.typing import (
+    AnyArray,
+    ArrayLike,
+    BoolArray,
+    FloatArray,
+    IntArray,
+    StrArray,
+)
+from skfolio.utils.tools import _validate_positive_integer
 
 if TYPE_CHECKING:
     from skfolio.containers._asset_panel._base import _BaseAssetPanel
@@ -284,28 +292,60 @@ def _compose_observation_selectors(
 
 
 def _fill_2d(
-    values: AnyArray,
+    values: FloatArray,
     *,
     method: Literal["ffill", "bfill"],
     limit: int | None,
     mask: BoolArray | None,
-) -> AnyArray:
-    """Forward or backward fill a 2D array, optionally within a mask."""
-    if mask is None:
-        frame = pd.DataFrame(values, copy=False)
-        if method == "ffill":
-            return frame.ffill(limit=limit).to_numpy()
-        return frame.bfill(limit=limit).to_numpy()
+) -> FloatArray:
+    """Fill NaN values along the observation axis within each asset's active periods.
 
-    masked = np.where(mask, values, np.inf)
-    # Pandas fill is well optimized
-    frame = pd.DataFrame(masked, copy=False)
-    filled = frame.ffill(limit=limit) if method == "ffill" else frame.bfill(limit=limit)
-    filled_values = filled.to_numpy()
-    result = values.copy()
-    patch = mask & np.isnan(values) & np.isfinite(filled_values)
-    result[patch] = filled_values[patch]
-    return result
+    Parameters
+    ----------
+    values : ndarray of shape (n_observations, n_assets)
+        Floating-point field values. Infinite values can be carried across gaps.
+
+    method : {"ffill", "bfill"}
+        Direction in which to fill missing values.
+
+    limit : int or None
+        Maximum number of consecutive NaN values to fill, or `None` for no limit.
+
+    mask : ndarray of bool of shape (n_observations, n_assets) or None
+        Active mask. If `None`, all entries are active.
+
+    Returns
+    -------
+    filled : ndarray of shape (n_observations, n_assets)
+        Filled values with the original dtype. Inactive entries are unchanged.
+
+    Raises
+    ------
+    ValueError
+        If `limit` is neither a positive integer nor `None`.
+    """
+    if limit is not None:
+        _validate_positive_integer(limit, "limit")
+
+    # A backward fill is a forward fill in reverse observation order.
+    step = 1 if method == "ffill" else -1
+    values = values[::step]
+    mask = np.ones_like(values, dtype=bool) if mask is None else mask[::step]
+
+    # The running maximum tracks the last non-missing or inactive row for each asset.
+    # Leading NaNs point to the first row, which is itself missing or inactive.
+    rows = np.arange(len(values))[:, np.newaxis]
+    source_rows = np.where(mask & np.isnan(values), 0, rows)
+    np.maximum.accumulate(source_rows, axis=0, out=source_rows)
+
+    # We keep the original value if the source is inactive or beyond the fill limit.
+    if not mask.all():
+        source_active = np.take_along_axis(mask, source_rows, axis=0)
+        np.copyto(source_rows, rows, where=~source_active)
+    if limit is not None and limit < len(values):
+        np.copyto(source_rows, rows, where=source_rows < rows - int(limit))
+
+    return np.take_along_axis(values, source_rows[::step], axis=0)
 
 
 def _format_observation_range(observations: AnyArray) -> str:
@@ -437,6 +477,10 @@ def _to_long_dataframe(
             values = field.decode()[:, asset_selector]
         columns[name] = values.ravel()
 
+    if "estimation_mask" in columns:
+        raise ValueError(
+            "Field 'estimation_mask' conflicts with the generated mask column."
+        )
     active_mask = panel.active_mask[:, asset_selector]
     estimation_mask = panel.estimation_mask[:, asset_selector]
     columns["estimation_mask"] = estimation_mask.ravel()
@@ -454,6 +498,7 @@ def _to_wide_dataframe(
 ) -> pd.DataFrame:
     """Convert fields and masks to wide format with `(field, asset)` columns."""
     frames = []
+    mask_names = ("active_mask", "estimation_mask")
     for name in field_names:
         field = panel.get_field(name)
         if isinstance(field, Field3D):
@@ -463,6 +508,10 @@ def _to_wide_dataframe(
                 stacklevel=3,
             )
             continue
+        if len(selected_assets) and name in mask_names:
+            raise ValueError(
+                f"Field '{name}' conflicts with the generated mask columns."
+            )
         values = field.values[:, asset_selector]
         if decode_categoricals and isinstance(field, FieldCategorical):
             values = field.decode()[:, asset_selector]
@@ -470,7 +519,7 @@ def _to_wide_dataframe(
         frame.columns = pd.MultiIndex.from_product([[name], selected_assets])
         frames.append(frame)
 
-    for mask_name in ("active_mask", "estimation_mask"):
+    for mask_name in mask_names:
         values = getattr(panel, mask_name)[:, asset_selector]
         frame = pd.DataFrame(values, columns=selected_assets)
         frame.columns = pd.MultiIndex.from_product([[mask_name], selected_assets])

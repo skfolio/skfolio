@@ -716,6 +716,7 @@ Classes
     moments.EmpiricalCovariance
     moments.EWCovariance
     moments.GerberCovariance
+    moments.BlockDiagonalEWCovariance
     moments.DenoiseCovariance
     moments.DetoneCovariance
     moments.LedoitWolf

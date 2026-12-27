@@ -368,10 +368,11 @@ class SchurComplementary(_BaseSeriatedOptimization):
         self,
         gamma: float = 0.5,
         keep_monotonic: bool = True,
-        prior_estimator: BasePrior | None = None,
-        distance_estimator: BaseDistance | None = None,
+        prior_estimator: skt.Estimator[BasePrior] | None = None,
+        distance_estimator: skt.Estimator[BaseDistance] | None = None,
         # TODO remove deprecated hierarchical_clustering_estimator in v2.0
-        hierarchical_clustering_estimator: HierarchicalClustering | None = None,
+        hierarchical_clustering_estimator: skt.Estimator[HierarchicalClustering]
+        | None = None,
         min_weights: skt.MultiInput | None = 0.0,
         max_weights: skt.MultiInput | None = 1.0,
         transaction_costs: skt.MultiInput = 0.0,
@@ -381,7 +382,7 @@ class SchurComplementary(_BaseSeriatedOptimization):
         fallback: skt.Fallback = None,
         raise_on_failure: bool = True,
         *,
-        seriation_estimator: BaseSeriation | None = None,
+        seriation_estimator: skt.Estimator[BaseSeriation] | None = None,
         distance_from_prior: bool = True,
     ) -> None:
         super().__init__(

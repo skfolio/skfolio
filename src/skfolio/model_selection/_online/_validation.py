@@ -20,6 +20,7 @@ import sklearn as sk
 import sklearn.base as skb
 import sklearn.utils as sku
 import sklearn.utils.parallel as skp
+from sklearn.frozen import FrozenEstimator
 from sklearn.pipeline import Pipeline
 
 import skfolio.typing as skt
@@ -213,8 +214,8 @@ def online_predict(
     ------
     TypeError
         If the estimator is not a portfolio optimization estimator, does not
-        implement `partial_fit`, or is a pipeline. Also raised for malformed collection
-        pairs or names that are not strings.
+        implement `partial_fit`, or is a pipeline or frozen estimator. Also raised
+        for malformed collection pairs or names that are not strings.
 
     ValueError
         If `warmup_size < 1`, `test_size < 1`, or the data is too short for at least one
@@ -481,7 +482,7 @@ def online_score(
     Raises
     ------
     TypeError
-        If the estimator does not implement `partial_fit` or is a pipeline.
+        If the estimator does not implement `partial_fit`, is a pipeline, or is frozen.
 
     ValueError
         If `per_step=True` is used with a portfolio optimization estimator,
@@ -1010,8 +1011,9 @@ def _validate_online_estimator(
         Public API function performing the validation. Used in error messages.
 
     require_portfolio : bool, default=False
-        If `True`, require `estimator` to be a portfolio optimization estimator.
-        If `False`, any non-pipeline estimator implementing `partial_fit` is accepted.
+        If `True`, only portfolio optimization estimators are accepted. If `False`,
+        other estimators with `partial_fit`, such as covariance estimators, are also
+        accepted. Pipelines and frozen estimators are excluded in both cases.
 
     name : str, optional
         Name of the estimator in the input collection, used in error messages.
@@ -1019,6 +1021,12 @@ def _validate_online_estimator(
     description = "" if name is None else f" (estimator named {name!r})"
     if isinstance(estimator, Pipeline):
         raise TypeError(f"Pipeline is not supported for `{caller}`{description}.")
+
+    if isinstance(estimator, FrozenEstimator):
+        raise TypeError(
+            f"`{caller}` cannot evaluate a frozen estimator{description} "
+            "because `partial_fit` would update the original estimator."
+        )
 
     if require_portfolio and not _is_portfolio_optimization_estimator(estimator):
         raise TypeError(

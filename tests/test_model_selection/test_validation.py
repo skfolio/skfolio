@@ -13,6 +13,7 @@ import pytest
 import sklearn.model_selection as sks
 import sklearn.utils as sku
 from sklearn import config_context
+from sklearn.base import clone
 from sklearn.exceptions import UnsetMetadataPassedError
 from sklearn.model_selection import KFold
 from sklearn.pipeline import Pipeline
@@ -30,6 +31,7 @@ from skfolio.model_selection import (
 from skfolio.model_selection._validation import _route_params
 from skfolio.moments import (
     EWCovariance,
+    EmpiricalCovariance,
     ImpliedCovariance,
 )
 from skfolio.optimization import (
@@ -1525,3 +1527,64 @@ def test_collection_shares_one_randomized_split(X_small, monkeypatch):
     for first_path, second_path in zip(independent, sequential, strict=True):
         for first, second in zip(first_path, second_path, strict=True):
             pd.testing.assert_frame_equal(first.X, second.X)
+
+
+@pytest.mark.parametrize("container", [list, tuple])
+@pytest.mark.parametrize("as_list", [False, True])
+def test_cross_val_predict_accepts_sequence_sample_weight(X, container, as_list):
+    X = X.iloc[:60, :3]
+    weights = np.linspace(1.0, 4.0, len(X))
+    cv = sks.TimeSeriesSplit(n_splits=4, max_train_size=20, test_size=10)
+    with config_context(enable_metadata_routing=True):
+        estimator = InverseVolatility(
+            prior_estimator=EmpiricalPrior(
+                covariance_estimator=EmpiricalCovariance().set_fit_request(
+                    sample_weight=True
+                )
+            )
+        )
+        prediction = cross_val_predict(
+            estimator,
+            X.to_numpy().tolist() if as_list else X,
+            cv=cv,
+            params={"sample_weight": container(weights)},
+        )
+        for portfolio, (train, _) in zip(prediction, cv.split(X), strict=True):
+            expected = clone(estimator).fit(X.iloc[train], sample_weight=weights[train])
+            np.testing.assert_allclose(portfolio.weights, expected.weights_)
+
+
+@pytest.mark.parametrize("metadata_routing", [False, True])
+@pytest.mark.parametrize("container", [list, tuple])
+def test_cross_val_predict_with_scalar_and_sequence_metadata(
+    X, metadata_routing, container
+):
+    X = X.iloc[:60, :3]
+    weights = np.linspace(1.0, 4.0, len(X))
+    columns = np.array([2, 0])
+    cv = WalkForward(train_size=20, test_size=10)
+    with config_context(enable_metadata_routing=metadata_routing):
+        scaler = StandardScaler(with_std=False)
+        optimization = ScaledWeightsOptimization()
+        if metadata_routing:
+            scaler.set_fit_request(sample_weight=True)
+            optimization.set_fit_request(scale=True)
+        estimator = Pipeline(
+            [("scaler", scaler), ("optimization", optimization)]
+        ).set_output(transform="pandas")
+        params = (
+            {"sample_weight": container(weights), "scale": 2.0}
+            if metadata_routing
+            else {
+                "scaler__sample_weight": container(weights),
+                "optimization__scale": 2.0,
+            }
+        )
+        prediction = cross_val_predict(
+            estimator, X, cv=cv, params=params, column_indices=columns
+        )
+
+    for portfolio, (train, test) in zip(prediction, cv.split(X), strict=True):
+        mean = np.average(X.iloc[train, columns], weights=weights[train], axis=0)
+        pd.testing.assert_frame_equal(portfolio.X, X.iloc[test, columns] - mean)
+        np.testing.assert_allclose(portfolio.weights, 2.0 / len(columns))

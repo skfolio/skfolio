@@ -42,7 +42,7 @@ Test 7 -- Estimation mask (subset learning)
 
 Test 8 -- Sparse idiosyncratic correlation overlay
     DGP: single factor, two assets share correlated idio returns. With
-    idio_corr_threshold > 0, the overlay captures the pair while
+    BlockDiagonalEWCovariance, the model captures the pair while
     remaining entries stay zero.
 
 Test 9 -- Basket-neutral constraints (industries)
@@ -128,6 +128,7 @@ import pytest
 
 from skfolio.descriptor import EWMarketBeta, Passthrough
 from skfolio.factor_exposure import FixedWeightedFactor
+from skfolio.moments import BlockDiagonalEWCovariance
 from skfolio.moments.variance import EWVariance
 from skfolio.prior import CharacteristicsFactorModel, EmpiricalPrior
 
@@ -932,7 +933,7 @@ class TestSparseIdioCorrelationOverlay:
     and 1 share correlated idiosyncratic noise
     (:math:`\rho_{\epsilon} = 0.5`) and all other assets are independent.
 
-    With `idio_corr_threshold > 0`, the model should:
+    With `BlockDiagonalEWCovariance`, the model should:
 
     * Capture the correlated pair in the off-diagonal of `idio_covariance`.
     * Leave other off-diagonal entries at (or near) zero.
@@ -974,7 +975,7 @@ class TestSparseIdioCorrelationOverlay:
             factors=[("beta", passthrough_factor("beta", family="market"))],
             benchmark_mcap_power=0,
             regression_mcap_power=0,
-            idio_corr_threshold=cls.THRESHOLD,
+            idio_corr_estimator=BlockDiagonalEWCovariance(corr_threshold=cls.THRESHOLD),
         )
         model.fit(X, characteristics=panel)
 

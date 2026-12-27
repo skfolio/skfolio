@@ -2,6 +2,379 @@
 
 <!-- version list -->
 
+## v1.18.6 (2026-12-26)
+
+### Bug Fixes
+
+- **attribution**: Use a selective SVD fallback for ill-conditioned regressions
+  ([#640](https://github.com/skfolio/skfolio/pull/640),
+  [`7bc1219`](https://github.com/skfolio/skfolio/commit/7bc1219deabb87d038513c3ae3c4598ed445574c))
+
+
+## v1.18.5 (2026-12-26)
+
+### Bug Fixes
+
+- **preprocessing**: Keep observations exactly at nan_threshold
+  ([#621](https://github.com/skfolio/skfolio/pull/621),
+  [`d01bb7e`](https://github.com/skfolio/skfolio/commit/d01bb7edde5156d0366fb9c246193204eeaa2067))
+
+
+## v1.18.4 (2026-12-25)
+
+### Bug Fixes
+
+- **measures**: Preserve correlations with concentrated sample weights
+  ([#606](https://github.com/skfolio/skfolio/pull/606),
+  [`8863162`](https://github.com/skfolio/skfolio/commit/88631624bce0f101427a0c3c75108639683b4412))
+
+- **optimization**: Apply min_return to the expected return in MaximumDiversification
+  ([#611](https://github.com/skfolio/skfolio/pull/611),
+  [`2c6cdff`](https://github.com/skfolio/skfolio/commit/2c6cdffcddfb0161bdab620312b5181d89ed8b3e))
+
+
+## v1.18.3 (2026-12-25)
+
+### Bug Fixes
+
+- **model-selection**: Accept sequence inputs in cross-validators
+  ([#605](https://github.com/skfolio/skfolio/pull/605),
+  [`4b633af`](https://github.com/skfolio/skfolio/commit/4b633af2d6fcf3afc476d914415ed0f0e18e88c9))
+
+
+## v1.18.2 (2026-12-25)
+
+### Bug Fixes
+
+- **containers**: Carry infinite values in AssetPanel ffill and bfill
+  ([#595](https://github.com/skfolio/skfolio/pull/595),
+  [`5bd483a`](https://github.com/skfolio/skfolio/commit/5bd483a2ea77801ecddcb416dcdfab568d0eccba))
+
+- **metrics**: Normalize covariance diagnostic weights by gross exposure
+  ([#593](https://github.com/skfolio/skfolio/pull/593),
+  [`67ca6d6`](https://github.com/skfolio/skfolio/commit/67ca6d66cc4d7a1bf2460a8d652f317222cc5ff0))
+
+- **optimization**: Restrict InverseVolatility to investable assets
+  ([#602](https://github.com/skfolio/skfolio/pull/602),
+  [`f9481ee`](https://github.com/skfolio/skfolio/commit/f9481ee30f56a35ccc5eee52b2b5526407023b1c))
+
+### Build System
+
+- **deps-dev**: Bump ty from 1.4.0 to 1.5.0 in the runtime group
+  ([#627](https://github.com/skfolio/skfolio/pull/627),
+  [`be75b7f`](https://github.com/skfolio/skfolio/commit/be75b7f9a34e03e29c23cb62fdc16e04ebf4be43))
+
+
+## v1.18.1 (2026-12-25)
+
+### Bug Fixes
+
+- **distribution**: Validate empirical chart data
+  ([#596](https://github.com/skfolio/skfolio/pull/596),
+  [`6406c6a`](https://github.com/skfolio/skfolio/commit/6406c6a999dd841962d5bafda0bdd671e1422f22))
+
+- **optimization**: Handle zero-weight clusters in HRP and Schur weight bounds
+  ([#612](https://github.com/skfolio/skfolio/pull/612),
+  [`0e02b8a`](https://github.com/skfolio/skfolio/commit/0e02b8a2fc4cbe060e0d1a85b2bb0a6cd8fc481d))
+
+- **pre-selection**: Distinguish constant columns from small variations
+  ([#613](https://github.com/skfolio/skfolio/pull/613),
+  [`1df9e26`](https://github.com/skfolio/skfolio/commit/1df9e267261e1c655a36c6a9c7cbd75ed2a7569e))
+
+### Build System
+
+- **deps-dev**: Bump sphinx-llm from 1.1.0 to 1.2.0
+  ([#616](https://github.com/skfolio/skfolio/pull/616),
+  [`f125022`](https://github.com/skfolio/skfolio/commit/f12502222bce8f38522a54537272beee593bdd20))
+
+
+## v1.18.0 (2026-12-22)
+
+### Features
+
+- **prior**: Model idiosyncratic correlations within known and inferred asset groups using
+  BlockDiagonalEWCovariance ([#617](https://github.com/skfolio/skfolio/pull/617),
+  [`eba6880`](https://github.com/skfolio/skfolio/commit/eba6880cfa55a31c09c97c94f7c1a8eb6caaf58a))
+
+
+## v1.17.11 (2026-12-18)
+
+### Bug Fixes
+
+- **moments**: Preserve positive semidefiniteness and eliminate variance clipping bias in EW HAC
+  estimators ([#608](https://github.com/skfolio/skfolio/pull/608),
+  [`6b2433a`](https://github.com/skfolio/skfolio/commit/6b2433ab34d0a30f7e99bc413fcce1bcfb15ef54))
+
+### Build System
+
+- **deps-dev**: Bump ty from 1.3.0 to 1.4.0 in the runtime group
+  ([#609](https://github.com/skfolio/skfolio/pull/609),
+  [`3519988`](https://github.com/skfolio/skfolio/commit/351998878ed2fd0267e9bcf97b88cdb63f4d89f9))
+
+
+## v1.17.10 (2026-12-17)
+
+### Bug Fixes
+
+- **moments**: Preserve EW covariance PSD on partial trading days
+  ([#607](https://github.com/skfolio/skfolio/pull/607),
+  [`077e7dd`](https://github.com/skfolio/skfolio/commit/077e7dd924d7cfef16e706bab3caf731cd939a40))
+
+
+## v1.17.9 (2026-12-16)
+
+### Bug Fixes
+
+- **optimization**: Validate the beta confidence levels of convex optimizers
+  ([#594](https://github.com/skfolio/skfolio/pull/594),
+  [`44ed425`](https://github.com/skfolio/skfolio/commit/44ed425ad9b63bcb1d0fb1fb98af002b1e1ebf1b))
+
+
+## v1.17.8 (2026-12-16)
+
+### Bug Fixes
+
+- **measures**: Validate the beta confidence level of tail risk measures
+  ([#591](https://github.com/skfolio/skfolio/pull/591),
+  [`b0e14af`](https://github.com/skfolio/skfolio/commit/b0e14aff485152ac72b9b877768ec0e65febb635))
+
+
+## v1.17.7 (2026-12-16)
+
+### Bug Fixes
+
+- **measures**: Support sample weights in Gini mean difference
+  ([#585](https://github.com/skfolio/skfolio/pull/585),
+  [`343f09c`](https://github.com/skfolio/skfolio/commit/343f09cbcb1543649428ce24e4775835319cae4e))
+
+
+## v1.17.6 (2026-12-16)
+
+### Bug Fixes
+
+- **population**: Return the median portfolio for quantile(q=0.5) with an odd number of portfolios
+  ([#568](https://github.com/skfolio/skfolio/pull/568),
+  [`9405093`](https://github.com/skfolio/skfolio/commit/9405093a82f8fac5dee897d10da47e1072a7a8a5))
+
+
+## v1.17.5 (2026-12-15)
+
+### Bug Fixes
+
+- **containers**: Reject ambiguous mask export names
+  ([#552](https://github.com/skfolio/skfolio/pull/552),
+  [`8e08a0a`](https://github.com/skfolio/skfolio/commit/8e08a0a6d807e9abc96e8a2d6c42fcd2d3ae2c9d))
+
+- **model-selection**: Preserve shifted rebalance dates
+  ([#553](https://github.com/skfolio/skfolio/pull/553),
+  [`8dc63a2`](https://github.com/skfolio/skfolio/commit/8dc63a283b1676e37c4de13cf2219cd626a36e59))
+
+
+## v1.17.4 (2026-12-15)
+
+### Bug Fixes
+
+- **measures**: Return positive zero for zero risk so ratios are not -inf
+  ([#564](https://github.com/skfolio/skfolio/pull/564),
+  [`1890020`](https://github.com/skfolio/skfolio/commit/189002002b56e8f8c17e665d335f2c6249ebe779))
+
+- **moments**: Clip the James-Stein shrinkage of ShrunkMu to [0, 1]
+  ([#583](https://github.com/skfolio/skfolio/pull/583),
+  [`f6ac5b7`](https://github.com/skfolio/skfolio/commit/f6ac5b743720df9fffebd1019026eb8a5d2aef59))
+
+- **portfolio**: Support NumPy dtype and copy arguments
+  ([#578](https://github.com/skfolio/skfolio/pull/578),
+  [`c9d86d2`](https://github.com/skfolio/skfolio/commit/c9d86d225d017597cfe17f06f635cbed05e56a8d))
+
+- **prior**: Use the view's beta and the prior weights in EntropyPooling prior views
+  ([#589](https://github.com/skfolio/skfolio/pull/589),
+  [`bab5f0c`](https://github.com/skfolio/skfolio/commit/bab5f0c6b3a6b94a26304ce81264efda06af2181))
+
+
+## v1.17.3 (2026-12-15)
+
+### Bug Fixes
+
+- **distance**: Keep PearsonDistance matrices 2D for a single asset
+  ([#557](https://github.com/skfolio/skfolio/pull/557),
+  [`a38fdf9`](https://github.com/skfolio/skfolio/commit/a38fdf90b92a44438aefe1ef17aab4662067dbed))
+
+- **utils**: Format infinite measures in Portfolio.summary
+  ([#563](https://github.com/skfolio/skfolio/pull/563),
+  [`3bdf7f9`](https://github.com/skfolio/skfolio/commit/3bdf7f9a81b65277c4dd273b25929ffe00a47a1a))
+
+
+## v1.17.2 (2026-12-15)
+
+### Bug Fixes
+
+- **optimization**: Custom constraints in ratio optimization and risk budgeting
+  ([#590](https://github.com/skfolio/skfolio/pull/590),
+  [`15a68e3`](https://github.com/skfolio/skfolio/commit/15a68e3f3f4caeac328ddf9def136f66935d54f1))
+
+
+## v1.17.1 (2026-12-14)
+
+### Bug Fixes
+
+- **optimization**: Improve ratio optimization with transaction costs and turnover constraints
+  ([#588](https://github.com/skfolio/skfolio/pull/588),
+  [`2d36656`](https://github.com/skfolio/skfolio/commit/2d36656ad903f2b5395276d865de68713a098744))
+
+
+## v1.17.0 (2026-12-13)
+
+### Features
+
+- **optimization**: Speed up DistributionallyRobustCVaR and add costs, fees and regularization
+  ([#587](https://github.com/skfolio/skfolio/pull/587),
+  [`9ff8a6a`](https://github.com/skfolio/skfolio/commit/9ff8a6ad820c84e7ef37a0abb7a0715916099eaa))
+
+
+## v1.16.3 (2026-12-13)
+
+### Performance Improvements
+
+- **optimization**: Avoid duplicate risk calculations in MeanRisk
+  ([#586](https://github.com/skfolio/skfolio/pull/586),
+  [`f14d7c1`](https://github.com/skfolio/skfolio/commit/f14d7c1476ff3c02a82a42f5235aec8a79eaa511))
+
+
+## v1.16.2 (2026-12-12)
+
+### Bug Fixes
+
+- **optimization**: Compute reported variance and standard deviation from portfolio weights
+  ([#581](https://github.com/skfolio/skfolio/pull/581),
+  [`4909f50`](https://github.com/skfolio/skfolio/commit/4909f50eb3ad4542730f57410a395ad990268e27))
+
+
+## v1.16.1 (2026-12-12)
+
+### Bug Fixes
+
+- Reuse fitted estimators when computing the efficient frontier
+  ([#580](https://github.com/skfolio/skfolio/pull/580),
+  [`75d2a67`](https://github.com/skfolio/skfolio/commit/75d2a67a9fdd5dec277871ef23067f846e50e314))
+
+
+## v1.16.0 (2026-12-11)
+
+### Documentation
+
+- Show decimal precision in download badge ([#576](https://github.com/skfolio/skfolio/pull/576),
+  [`623e8e3`](https://github.com/skfolio/skfolio/commit/623e8e3204d7457612eddfd2ab0c465026345c60))
+
+### Features
+
+- Support reusing fitted estimators with FrozenEstimator
+  ([#577](https://github.com/skfolio/skfolio/pull/577),
+  [`d5e97d5`](https://github.com/skfolio/skfolio/commit/d5e97d5e0ec0c0444282ee92d5ce065ed0690a26))
+
+
+## v1.15.15 (2026-12-11)
+
+### Bug Fixes
+
+- **moments**: Reject sample_weight in LedoitWolf.fit instead of ignoring it
+  ([#549](https://github.com/skfolio/skfolio/pull/549),
+  [`527c63b`](https://github.com/skfolio/skfolio/commit/527c63ba2dbeab5a8bc275d0510fec987ddf587b))
+
+
+## v1.15.14 (2026-12-11)
+
+### Bug Fixes
+
+- **measures**: Preserve upper-tail probabilities in expected max Sharpe
+  ([#570](https://github.com/skfolio/skfolio/pull/570),
+  [`2a13c72`](https://github.com/skfolio/skfolio/commit/2a13c728177eed4af41e90d7a9ef4aa768a5eb04))
+
+
+## v1.15.13 (2026-12-11)
+
+### Bug Fixes
+
+- **optimization**: Apply asset-name linear constraints for array groups
+  ([#569](https://github.com/skfolio/skfolio/pull/569),
+  [`6dfde7b`](https://github.com/skfolio/skfolio/commit/6dfde7bbeb2642fe968b5db31980c974ec861d58))
+
+
+## v1.15.12 (2026-12-11)
+
+### Bug Fixes
+
+- **prior**: Route fit metadata to prior_estimator in OpinionPooling
+  ([#558](https://github.com/skfolio/skfolio/pull/558),
+  [`48fa4c2`](https://github.com/skfolio/skfolio/commit/48fa4c25128c9866abaa00351e22453c2c5f17b9))
+
+### Build System
+
+- **deps-dev**: Bump ty from 0.0.109 to 1.3.0 ([#574](https://github.com/skfolio/skfolio/pull/574),
+  [`002a6d6`](https://github.com/skfolio/skfolio/commit/002a6d60b2e132fc3913e283221343a7df8411f6))
+
+### Continuous Integration
+
+- Clean up Dependabot commit prefixes ([#575](https://github.com/skfolio/skfolio/pull/575),
+  [`64c94f9`](https://github.com/skfolio/skfolio/commit/64c94f9f952940190ce319cdb101ba81c0539029))
+
+- **actions**: Bump action-semantic-pull-request from 6.1.3 to 6.1.4
+  ([#561](https://github.com/skfolio/skfolio/pull/561),
+  [`13e4979`](https://github.com/skfolio/skfolio/commit/13e4979cb585564bfc33b25c853234ae64732387))
+
+
+## v1.15.11 (2026-12-10)
+
+### Bug Fixes
+
+- **optimization**: Avoid excluding valid portfolios in ratio optimization or under long/short
+  threshold constraints ([#572](https://github.com/skfolio/skfolio/pull/572),
+  [`d9de531`](https://github.com/skfolio/skfolio/commit/d9de531e30bce23aa6895b71a9d3e1f505cf6aab))
+
+### Continuous Integration
+
+- Restore PR title validation on pull requests ([#573](https://github.com/skfolio/skfolio/pull/573),
+  [`47df309`](https://github.com/skfolio/skfolio/commit/47df3091c1e42a1df89de5079e7a1311503f14e4))
+
+
+## v1.15.10 (2026-12-02)
+
+### Bug Fixes
+
+- **optimization**: Correct downside targets, MAD and portfolio cost handling in MeanRisk and
+  RiskBudgeting ([#559](https://github.com/skfolio/skfolio/pull/559),
+  [`7d6b11f`](https://github.com/skfolio/skfolio/commit/7d6b11f99f96456a55b2171721d79a9ae4786acf))
+
+- **optimization**: Share drawdown constraints and adjust variance scaling in MeanRisk
+  ([#556](https://github.com/skfolio/skfolio/pull/556),
+  [`4064e0e`](https://github.com/skfolio/skfolio/commit/4064e0e209e4ae00340d2b9606e1fa9200abf324))
+
+
+## v1.15.9 (2026-12-01)
+
+### Bug Fixes
+
+- Align fit metadata handling with scikit-learn
+  ([`1417887`](https://github.com/skfolio/skfolio/commit/1417887e4d918b782365704efab79676e072c9a9))
+
+- **prior**: Keep the covariance 2D for a single asset in EntropyPooling and OpinionPooling
+  ([#555](https://github.com/skfolio/skfolio/pull/555),
+  [`705af68`](https://github.com/skfolio/skfolio/commit/705af6828d3d1c5d23f648d245c52516b5953f02))
+
+
+## v1.15.8 (2026-12-01)
+
+### Bug Fixes
+
+- **measures**: Preserve single-asset correlation shape
+  ([#551](https://github.com/skfolio/skfolio/pull/551),
+  [`935eaab`](https://github.com/skfolio/skfolio/commit/935eaab17dce54703b638894790a7a2043ee9e00))
+
+### Continuous Integration
+
+- Reduce test suite runtime ([#547](https://github.com/skfolio/skfolio/pull/547),
+  [`ab46c8c`](https://github.com/skfolio/skfolio/commit/ab46c8ce84b2c173473b67daa62f7f7f9a9df30c))
+
+
 ## v1.15.7 (2026-11-29)
 
 ### Bug Fixes

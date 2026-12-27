@@ -20,6 +20,57 @@ Preparing for 2.0
 The following deprecated APIs remain available throughout 1.x and will be removed
 in 2.0. Their replacements are available now.
 
+.. _migration_idio_corr:
+
+Idiosyncratic Correlations
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+In :class:`~skfolio.prior.CharacteristicsFactorModel`, a positive
+`idio_corr_threshold` retains the 1.x estimates and issues a `FutureWarning`
+on each new fit. The model uses only `variance_` to standardize returns,
+applies a fixed cutoff to individual correlations and projects the full
+covariance matrix for assets with available variances. It uses
+`EWCovariance(nearest=False)` by default or the supplied `idio_corr_estimator`.
+Pairwise thresholding can leave the projected matrix ill-conditioned.
+
+To migrate from `idio_corr_threshold=0.30`, omit the model-level threshold
+and set `idio_corr_estimator=BlockDiagonalEWCovariance(corr_threshold=0.30)`.
+The block estimator uses a half-life of 126 observations and a minimum of 40.
+To keep the previous default decay and a fixed threshold, use
+
+.. code-block:: python
+
+    from skfolio.moments import BlockDiagonalEWCovariance
+
+    idio_corr_estimator = BlockDiagonalEWCovariance(
+        half_life=40,
+        corr_threshold=0.30,
+        adaptive_corr_threshold=False,
+    )
+
+Complete linkage can exclude pairs above the cutoff to preserve entire blocks.
+The fitted estimator exposes the group assignments in `labels_`. By default,
+the threshold increases for short histories. A short half-life can keep the
+threshold above the requested value indefinitely. For example, with a half-life
+of 40 the adaptive threshold approaches 0.465 even with a long history.
+
+Even with the previous decay and cutoff, the new estimator can produce
+different forecasts. When `idio_variance_estimator` exposes `unmasked_variance_`,
+the model uses preliminary variances to standardize residuals during warm-up.
+With uninterrupted returns and the default EW settings, a pair can contribute
+at residual observation 40 instead of 79. Reported variances still require
+the full warm-up. Omit `idio_corr_threshold` when using `idio_corr_group`
+or `BlockDiagonalEWCovariance`.
+
+With no group field, a plain covariance estimator and the default zero threshold
+continue to give a diagonal forecast in 1.x. To use the estimator's correlations
+directly, set `idio_corr_threshold=None`. The estimator must supply a positive
+semidefinite covariance matrix for assets with available estimates. A missing
+covariance between two assets with finite variance estimates raises an error.
+In 2.0, omit `idio_corr_threshold`. Custom estimators must then implement any
+desired grouping themselves. To keep the diagonal forecast in both
+versions, omit `idio_corr_estimator` as well.
+
 Hierarchical Optimizer Imports
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

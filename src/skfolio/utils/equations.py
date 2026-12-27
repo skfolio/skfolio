@@ -281,8 +281,8 @@ def group_cardinalities_to_matrix(
 
 
 def _validate_groups(groups: ArrayLike, name: str = "groups") -> StrArray:
-    """Validate group dimensions and duplicate labels across levels."""
-    groups = np.asarray(groups)
+    """Normalize group labels and validate dimensions and duplicate names."""
+    groups = np.asarray(groups, dtype=str)
     if groups.ndim != 2:
         raise ValueError(
             f"`{name} must be a 2D array, got {groups.ndim}D array instead."

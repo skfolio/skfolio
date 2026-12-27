@@ -17,6 +17,7 @@ import scipy.linalg as sla
 import scipy.stats as st
 import sklearn.utils.metadata_routing as skm
 
+import skfolio.typing as skt
 from skfolio.prior import BasePrior, EmpiricalPrior
 from skfolio.typing import ArrayLike
 from skfolio.uncertainty_set._base import (
@@ -106,7 +107,7 @@ class BootstrapMuUncertaintySet(BaseMuUncertaintySet):
 
     def __init__(
         self,
-        prior_estimator: BasePrior | None = None,
+        prior_estimator: skt.Estimator[BasePrior] | None = None,
         confidence_level: float = 0.95,
         diagonal: bool = True,
         n_bootstrap_samples: int = 1000,
@@ -261,7 +262,7 @@ class BootstrapCovarianceUncertaintySet(BaseCovarianceUncertaintySet):
 
     def __init__(
         self,
-        prior_estimator: BasePrior | None = None,
+        prior_estimator: skt.Estimator[BasePrior] | None = None,
         confidence_level: float = 0.95,
         diagonal: bool = True,
         n_bootstrap_samples: int = 1000,

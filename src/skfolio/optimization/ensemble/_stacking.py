@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from copy import deepcopy
 from typing import Any
 
@@ -52,9 +53,9 @@ class StackingOptimization(BaseOptimization, BaseComposition):
 
     Parameters
     ----------
-    estimators : list[tuple[str, BaseOptimization]]
+    estimators : sequence of (str, BaseOptimization)
         :ref:`Optimization estimators <optimization>` which will be stacked together.
-        Each element of the list is defined as a tuple of string (i.e. name) and an
+        Each element of the sequence is defined as a tuple of string (i.e. name) and an
         :ref:`optimization estimator <optimization>`.
 
     final_estimator : BaseOptimization, optional
@@ -180,14 +181,14 @@ class StackingOptimization(BaseOptimization, BaseComposition):
     `__init__` (no `*args` or `**kwargs`), following scikit-learn conventions.
     """
 
-    estimators_: list[BaseOptimization]
-    final_estimator_: BaseOptimization
-    named_estimators_: dict[str, BaseOptimization]
+    estimators_: list[skt.Estimator[BaseOptimization]]
+    final_estimator_: skt.Estimator[BaseOptimization]
+    named_estimators_: dict[str, skt.Estimator[BaseOptimization]]
 
     def __init__(
         self,
-        estimators: list[tuple[str, BaseOptimization]],
-        final_estimator: BaseOptimization | None = None,
+        estimators: Sequence[tuple[str, skt.Estimator[BaseOptimization]]],
+        final_estimator: skt.Estimator[BaseOptimization] | None = None,
         cv: sks.BaseCrossValidator | BaseCombinatorialCV | str | int | None = None,
         quantile: float = 0.5,
         quantile_measure: skt.Measure = RatioMeasure.SHARPE_RATIO,
@@ -224,7 +225,7 @@ class StackingOptimization(BaseOptimization, BaseComposition):
 
     def _validate_estimators(
         self,
-    ) -> tuple[tuple[str, ...], tuple[BaseOptimization, ...]]:
+    ) -> tuple[tuple[str, ...], tuple[skt.Estimator[BaseOptimization], ...]]:
         """Validate the `estimators` parameter.
 
         Returns
@@ -236,7 +237,7 @@ class StackingOptimization(BaseOptimization, BaseComposition):
         """
         if self.estimators is None or len(self.estimators) == 0:
             raise ValueError(
-                "Invalid 'estimators' attribute, 'estimators' should be a list"
+                "Invalid 'estimators' attribute, 'estimators' should be a nonempty sequence"
                 " of (string, estimator) tuples."
             )
         names, estimators = zip(*self.estimators, strict=True)

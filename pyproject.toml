@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "skfolio"
-version = "1.15.7"
+version = "1.18.6"
 maintainers = [
     { name = "Hugo Delatte", email = "hugo.delatte@skfoliolabs.com" },
     { name = "Matteo Manzi", email = "matteomanzi09@gmail.com" },
@@ -57,7 +57,7 @@ dependencies = [
     "numpy>=1.24.0",
     "scipy>=1.15.2",
     "pandas>=2.1.0",
-    "cvxpy-base>=1.5.0",
+    "cvxpy-base>=1.6.0",
     "clarabel>=0.10.0",
     "scikit-learn>=1.6.0",
     "plotly>=6.0.0"
@@ -86,7 +86,7 @@ dev = [
     "pytest-xdist",
     "pytest-cov",
     "ruff",
-    "ty==0.0.109",
+    "ty==1.5.0",
     "pre-commit>=4.4.0",
 ]
 docs = [
@@ -116,7 +116,7 @@ docs = [
     "nbformat",
     "sphinx-last-updated-by-git",
     # Review minor upgrades for LLM output changes.
-    "sphinx-llm~=1.1.0",
+    "sphinx-llm~=1.2.0",
 ]
 notebooks = [
     "jupyterlab",
@@ -216,7 +216,7 @@ exclude = ['\.__\w+__$']
 # that is already correct, add a line-level `# ty: ignore[<rule>]` rather than adding
 # checks or restructuring the code only to satisfy the checker.
 [tool.ty.src]
-include = ["src"]
+include = ["src", "tests/typecheck"]
 
 [tool.ty.terminal]
 # Rules that ty reports as warnings by default also fail the check.

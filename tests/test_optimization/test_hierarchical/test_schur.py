@@ -577,3 +577,15 @@ def test_schur_failed_refit_clears_effective_gamma(X, monkeypatch, fallback):
         model.fit(X)
         np.testing.assert_array_equal(model.weights_, np.full(4, 0.25))
     assert model.effective_gamma_ is None
+
+
+def test_schur_floor_leaves_a_cluster_without_weight(X):
+    model = SchurComplementary(min_weights={"AAPL": 0.3}).fit(X)
+    np.testing.assert_allclose(model.weights_.sum(), 1.0)
+    assert model.weights_[X.columns.get_loc("AAPL")] >= 0.3 - 1e-8
+    assert np.all(model.weights_ >= 0)
+
+
+def test_schur_floor_does_not_stop_the_gamma_search(X):
+    model = SchurComplementary(min_weights={"BAC": 0.25}).fit(X)
+    assert model.effective_gamma_ == 0.5

@@ -31,8 +31,8 @@ from skfolio.factor_exposure import (
     FixedWeightedFactor,
 )
 from skfolio.linear_model import CSLinearRegression
-from skfolio.moments import EWCovariance
-from skfolio.moments.variance import BaseVariance, EWVariance
+from skfolio.moments import BlockDiagonalEWCovariance, EWCovariance
+from skfolio.moments.variance import BaseVariance, EWVariance, RegimeAdjustedEWVariance
 from skfolio.optimization import HierarchicalRiskParity
 from skfolio.prior import CharacteristicsFactorModel, EmpiricalPrior, ReturnDistribution
 from skfolio.prior._characteristics_factor_model import (
@@ -198,22 +198,31 @@ class WeightedEmpiricalPrior(EmpiricalPrior):
 
 
 @pytest.mark.parametrize("method", ["fit", "partial_fit"])
-@pytest.mark.parametrize("alias", [True, "external_activity"])
+@pytest.mark.parametrize("alias", [True, "external_mask"])
 @pytest.mark.parametrize(
-    "name,estimator",
-    [("idio_variance_estimator", EWVariance), ("idio_corr_estimator", EWCovariance)],
+    "name,estimator,key",
+    [
+        ("idio_variance_estimator", EWVariance, "active_mask"),
+        ("idio_variance_estimator", RegimeAdjustedEWVariance, "estimation_mask"),
+        ("idio_corr_estimator", EWCovariance, "active_mask"),
+    ],
 )
-def test_external_activity_mask_cannot_override_panel(method, alias, name, estimator):
+def test_external_mask_cannot_override_panel(method, alias, name, estimator, key):
+    returns, exposures = _make_beta_data(n_obs=120, n_assets=40)
+    panel, X = make_panel(returns, extra_fields={"beta": exposures})
     with config_context(enable_metadata_routing=True):
-        child = estimator()
-        if alias is not True:
-            child.set_fit_request(active_mask=alias)
-            child.set_partial_fit_request(active_mask=alias)
-        model = CharacteristicsFactorModel(factors=[], **{name: child})
-        metadata = {"active_mask" if alias is True else alias: np.ones((2, 3), bool)}
-        with pytest.raises(ValueError, match=f"{name} receives active_mask"):
-            getattr(model, method)(characteristics=None, **metadata)
-        assert not hasattr(model, "factor_model_")
+        child = estimator().set_fit_request(**{key: alias})
+        child.set_partial_fit_request(**{key: alias})
+        model = CharacteristicsFactorModel(
+            factors=[("beta", passthrough_factor("beta"))],
+            idio_corr_threshold=None,
+            **{name: child},
+        )
+        if method == "partial_fit":
+            model.partial_fit(X.iloc[:60], characteristics=panel[:60])
+        metadata = {key if alias is True else alias: getattr(panel, key)[60:]}
+        with pytest.raises(ValueError, match=rf"Conflicting parameters.*{key}"):
+            getattr(model, method)(X.iloc[60:], characteristics=panel[60:], **metadata)
 
 
 def test_residual_request_opt_out_preserves_panel_activity():
@@ -233,10 +242,11 @@ def test_residual_request_opt_out_preserves_panel_activity():
             idio_variance_estimator=EWVariance(
                 half_life=2, min_observations=1
             ).set_partial_fit_request(active_mask=False),
-            idio_corr_estimator=EWCovariance(half_life=2, min_observations=1)
+            idio_corr_estimator=BlockDiagonalEWCovariance(
+                half_life=2, min_observations=1, corr_threshold=0.1
+            )
             .set_fit_request(active_mask=False)
             .set_partial_fit_request(active_mask=False),
-            idio_corr_threshold=0.1,
         )
         model = HierarchicalRiskParity(
             prior_estimator=prior,

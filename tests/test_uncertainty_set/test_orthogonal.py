@@ -1,9 +1,11 @@
 from dataclasses import dataclass, replace
 
+import cvxpy as cp
 import numpy as np
 import pandas as pd
 import pytest
 import scipy.stats as scipy_stats
+from sklearn.linear_model import Lasso
 
 from skfolio import RiskMeasure
 from skfolio.containers import AssetPanel
@@ -11,10 +13,12 @@ from skfolio.descriptor import Passthrough
 from skfolio.factor_exposure import FixedWeightedFactor
 from skfolio.moments import EWCovariance, EWMu, EWVariance
 from skfolio.optimization import MeanRisk, ObjectiveFunction
+from skfolio.optimization.convex._utils import _ratio_normalization_target
 from skfolio.prior import (
     CharacteristicsFactorModel,
     EmpiricalPrior,
     FactorModel,
+    LoadingMatrixRegression,
     ReturnDistribution,
     TimeSeriesFactorModel,
 )
@@ -607,10 +611,20 @@ class TestMeanRiskIntegration:
 
         assert not np.allclose(baseline.weights_, robust.weights_, atol=1e-4)
 
-    def test_covariance_uncertainty_with_factor_model(self, factor_data_small):
+    @pytest.mark.parametrize(
+        "objective",
+        [
+            ObjectiveFunction.MINIMIZE_RISK,
+            ObjectiveFunction.MAXIMIZE_RETURN,
+            ObjectiveFunction.MAXIMIZE_RATIO,
+        ],
+    )
+    def test_covariance_uncertainty_with_factor_model(
+        self, factor_data_small, objective
+    ):
         X, factors = factor_data_small
         model = MeanRisk(
-            objective_function=ObjectiveFunction.MINIMIZE_RISK,
+            objective_function=objective,
             risk_measure=RiskMeasure.VARIANCE,
             prior_estimator=TimeSeriesFactorModel(),
             covariance_uncertainty_set_estimator=OrthogonalCovarianceUncertaintySet(
@@ -623,6 +637,13 @@ class TestMeanRiskIntegration:
         assert model.weights_.shape == (X.shape[1],)
         assert np.isfinite(model.weights_).all()
         np.testing.assert_almost_equal(np.sum(model.weights_), 1.0)
+
+        covariance = model.prior_estimator_.return_distribution_.covariance
+        compact = model.covariance_uncertainty_set_estimator_.uncertainty_set_
+        residual = _compact_inflation_residual(compact, model.weights_)
+        variance = model.weights_ @ covariance @ model.weights_
+        variance += compact.radius * (residual @ residual)
+        assert model.problem_values_["risk"] == pytest.approx(variance, rel=1e-10)
 
     def test_covariance_uncertainty_rejects_standard_deviation(self, factor_data_small):
         X, factors = factor_data_small
@@ -634,27 +655,6 @@ class TestMeanRiskIntegration:
 
         with pytest.raises(ValueError, match=r"risk_measure=RiskMeasure\.VARIANCE"):
             model.fit(X, factors=factors)
-
-    def test_maximize_ratio_with_compact_covariance_uncertainty(
-        self, factor_data_small
-    ):
-        X, factors = factor_data_small
-        model = MeanRisk(
-            objective_function=ObjectiveFunction.MAXIMIZE_RATIO,
-            risk_measure=RiskMeasure.VARIANCE,
-            prior_estimator=TimeSeriesFactorModel(),
-            covariance_uncertainty_set_estimator=OrthogonalCovarianceUncertaintySet(
-                radius=0.5
-            ),
-        )
-
-        model.fit(X, factors=factors)
-
-        assert model.weights_.shape == (X.shape[1],)
-        assert np.isfinite(model.weights_).all()
-        assert np.isfinite(model.problem_values_["risk"])
-        assert model.problem_values_["risk"] > 0
-        np.testing.assert_almost_equal(np.sum(model.weights_), 1.0)
 
     def test_zero_radius_matches_nominal_variance(self, factor_data_small):
         X, factors = factor_data_small
@@ -683,6 +683,79 @@ class TestMeanRiskIntegration:
             rtol=1e-7,
             atol=1e-10,
         )
+
+    @pytest.mark.parametrize(
+        "factor,radius,empty_basis,risk_measure",
+        [
+            pytest.param(
+                2.0, 0.5, False, RiskMeasure.VARIANCE, id="shared-variance-cone"
+            ),
+            pytest.param(
+                2.0, 0.5, True, RiskMeasure.VARIANCE, id="empty-basis-variance"
+            ),
+            pytest.param(
+                0.5,
+                0.5,
+                True,
+                RiskMeasure.STANDARD_DEVIATION,
+                id="empty-basis-nominal-objective",
+            ),
+            pytest.param(2.0, 0.0, False, RiskMeasure.VARIANCE, id="zero-radius"),
+        ],
+    )
+    def test_ratio_compact_variance_limit_in_portfolio_units(
+        self, factor_data_small, factor, radius, empty_basis, risk_measure
+    ):
+        X, factors = factor_data_small
+        # Shrinking all loadings to zero leaves the entire exposure in the residual.
+        prior = TimeSeriesFactorModel(
+            loading_matrix_estimator=LoadingMatrixRegression(linear_regressor=Lasso())
+            if empty_basis
+            else None
+        )
+        distribution = prior.fit(X, factors=factors).return_distribution_
+        uncertainty = OrthogonalCovarianceUncertaintySet(radius=radius)
+        compact = uncertainty.fit(X, return_distribution=distribution).uncertainty_set_
+        assert (compact.basis.shape[1] == 0) == empty_basis
+
+        n_assets = X.shape[1]
+        weights = np.arange(1, n_assets + 1, dtype=float)
+        weights /= weights.sum()
+        target = np.full(n_assets, 1 / n_assets)
+        active = weights - target
+        residual = _compact_inflation_residual(compact, active)
+        nominal_variance = active @ distribution.covariance @ active
+        variance = nominal_variance + radius * (residual @ residual)
+
+        # Fixed holdings and excess return pin the ratio factor on either side of one.
+        mu = distribution.mu
+        model = MeanRisk(
+            objective_function=ObjectiveFunction.MAXIMIZE_RATIO,
+            risk_measure=risk_measure,
+            prior_estimator=prior,
+            covariance_uncertainty_set_estimator=uncertainty,
+            target_weights=target,
+            min_weights=weights,
+            max_weights=weights,
+            risk_free_rate=mu @ weights - _ratio_normalization_target(mu) / factor,
+            max_variance=[1.1 * variance, 0.9 * variance],
+            raise_on_failure=False,
+            save_problem=True,
+        )
+        with pytest.warns(UserWarning, match="infeasible"):
+            model.fit(X, factors=factors)
+        np.testing.assert_allclose(model.weights_[0], weights, atol=1e-7)
+        assert model.problem_values_[0]["factor"] == pytest.approx(factor)
+        if risk_measure == RiskMeasure.VARIANCE:
+            assert model.problem_values_[0]["risk"] == pytest.approx(variance, abs=1e-9)
+            assert sum(isinstance(c, cp.SOC) for c in model.problem_.constraints) == 1
+        else:
+            assert model.problem_values_[0]["risk"] == pytest.approx(
+                np.sqrt(nominal_variance), abs=1e-9
+            )
+            # Only the variance limit includes the covariance uncertainty penalty.
+            assert sum(isinstance(c, cp.SOC) for c in model.problem_.constraints) == 2
+        assert model.problem_values_[1] is None
 
     def test_mu_and_covariance_uncertainty_together(self, factor_data_small):
         X, factors = factor_data_small

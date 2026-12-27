@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import UserList
+
 import numpy as np
 import pytest
 from sklearn.preprocessing import StandardScaler
@@ -103,8 +105,9 @@ class TestBaseCompositionSetParams:
         composition._replace_estimator("estimators", "a", new_a)
         assert composition.estimators == [("a", new_a), ("b", old_b)]
 
-    def test_set_params_replaces_a_single_estimator_by_name(self):
-        composition = _make_composition()
+    @pytest.mark.parametrize("sequence", [list, tuple, UserList])
+    def test_set_params_replaces_a_single_estimator_by_name(self, sequence):
+        composition = _Composition(sequence(_make_composition().estimators))
         old_b = composition.estimators[1][1]
         new_a = StandardScaler(with_mean=False)
         composition.set_params(a=new_a)

@@ -21,7 +21,7 @@
 .. |CI/CD| image:: https://img.shields.io/github/actions/workflow/status/skfolio/skfolio/release.yml.svg?logo=github
    :target: https://github.com/skfolio/skfolio/actions
 
-.. |Downloads| image:: https://static.pepy.tech/badge/skfolio
+.. |Downloads| image:: https://img.shields.io/pepy/dt/skfolio?color=blue
    :target: https://pepy.tech/project/skfolio
 
 .. |Ruff| image:: https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json

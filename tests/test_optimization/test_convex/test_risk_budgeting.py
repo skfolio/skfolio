@@ -167,7 +167,6 @@ def test_risk_budgeting_factor_family_constraint(X, factors):
     assert family_exposure <= -0.05
 
 
-@pytest.mark.filterwarnings("ignore:The EVaR problem will be relaxed")
 def test_risk_budgeting_transaction_costs_and_management_fees(X_small, risk_measure):
     model = RiskBudgeting(risk_measure=risk_measure)
     ptf = model.fit_predict(X_small)

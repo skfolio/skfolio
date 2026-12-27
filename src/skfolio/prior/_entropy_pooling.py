@@ -421,7 +421,7 @@ class EntropyPooling(BasePrior):
 
     relative_entropy_: float
     effective_number_of_scenarios_: float
-    prior_estimator_: BasePrior
+    prior_estimator_: skt.Estimator[BasePrior]
     n_features_in_: int
     feature_names_in_: StrArray
 
@@ -435,7 +435,7 @@ class EntropyPooling(BasePrior):
 
     def __init__(
         self,
-        prior_estimator: BasePrior | None = None,
+        prior_estimator: skt.Estimator[BasePrior] | None = None,
         mean_views: list[str] | None = None,
         variance_views: list[str] | None = None,
         correlation_views: list[str] | None = None,
@@ -584,7 +584,9 @@ class EntropyPooling(BasePrior):
         self.effective_number_of_scenarios_ = np.exp(sts.entropy(sample_weight))
         self.return_distribution_ = ReturnDistribution(
             mu=sm.mean(self._returns, sample_weight=sample_weight),  # ty: ignore[invalid-argument-type]
-            covariance=np.cov(self._returns, rowvar=False, aweights=sample_weight),
+            covariance=np.atleast_2d(
+                np.cov(self._returns, rowvar=False, aweights=sample_weight)
+            ),
             returns=self._returns,
             sample_weight=sample_weight,
         )
@@ -1251,8 +1253,15 @@ class EntropyPooling(BasePrior):
                 }
             else:
                 measure_func = getattr(sm, str(measure.value))
+                kwargs = {}
+                if measure in (RiskMeasure.CVAR, ExtraRiskMeasure.VALUE_AT_RISK):
+                    kwargs["beta"] = getattr(self, f"{measure.value}_beta")
                 prior_values = {
-                    k: measure_func(self._returns[:, i])
+                    k: measure_func(
+                        self._returns[:, i],
+                        sample_weight=self._prior_sample_weight,
+                        **kwargs,
+                    )
                     for i, k in enumerate(assets)
                     if k in required_prior_assets
                 }

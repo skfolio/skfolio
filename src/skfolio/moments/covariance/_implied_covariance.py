@@ -172,7 +172,7 @@ class ImpliedCovariance(BaseCovariance):
         Sara Vikberg & Julia Björkman (2020).
     """
 
-    prior_covariance_estimator_: BaseCovariance
+    prior_covariance_estimator_: skt.Estimator[BaseCovariance]
     pred_realised_vols_: FloatArray
     linear_regressors_: list
     coefs_: FloatArray
@@ -181,7 +181,7 @@ class ImpliedCovariance(BaseCovariance):
 
     def __init__(
         self,
-        prior_covariance_estimator: BaseCovariance | None = None,
+        prior_covariance_estimator: skt.Estimator[BaseCovariance] | None = None,
         annualization_factor: float | None = None,
         window_size: int = 20,
         linear_regressor: skb.BaseEstimator | None = None,
@@ -376,6 +376,7 @@ class ImpliedCovariance(BaseCovariance):
                 self.linear_regressor,
                 default=skl.LinearRegression(fit_intercept=True),
                 check_type=skb.BaseEstimator,
+                allow_frozen=False,
             )
             # OLS of ln(RV(t) = a + b1 ln(IV(t-1)) + b2 ln(RV(t-1)) + epsilon
             self._predict_realised_vols(

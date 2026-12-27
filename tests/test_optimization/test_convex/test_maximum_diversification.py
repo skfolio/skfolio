@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 from sklearn import clone, config_context
 
+from skfolio.exceptions import ConvexOptimizationError
 from skfolio.measures import RiskMeasure
 from skfolio.moments import EWCovariance, EWMu, ImpliedCovariance
 from skfolio.optimization.convex import (
@@ -21,7 +22,6 @@ def test_partial_fit_maximizes_diversification(first_method):
     prior = EmpiricalPrior(mu_estimator=EWMu(), covariance_estimator=EWCovariance())
     model = MaximumDiversification(prior_estimator=prior)
     original_params = model.get_params()
-    original_callback = model.overwrite_expected_return
 
     def weighted_volatilities(w, estimator):
         covariance = estimator.prior_estimator_.return_distribution_.covariance
@@ -40,8 +40,6 @@ def test_partial_fit_maximizes_diversification(first_method):
     reference.partial_fit(X[60:])
     assert model.prior_estimator_ is fitted_prior
     assert model.get_params() == original_params
-    assert model.overwrite_expected_return is original_callback
-    assert clone(model).overwrite_expected_return is original_callback
     np.testing.assert_array_equal(fitted_prior.return_distribution_.returns, X)
     np.testing.assert_allclose(model.weights_, reference.weights_, atol=1e-6)
     covariance = fitted_prior.return_distribution_.covariance
@@ -57,6 +55,66 @@ def test_maximum_diversification(X):
         model.problem_values_["expected_return"] / model.problem_values_["risk"]
     )
     np.testing.assert_almost_equal(ptf.diversification, diversification, 3)
+
+
+@pytest.mark.parametrize("budget, fee", [(2.0, 0.0), (1.0, -0.01)])
+def test_diversification_above_risk_free_rate(
+    fixed_return_distribution_prior, budget, fee
+):
+    prior = fixed_return_distribution_prior([0.0, 0.0], np.eye(2) * 0.01**2)
+    model = MaximumDiversification(
+        prior_estimator=prior, budget=budget, management_fees=fee, risk_free_rate=0.015
+    ).fit(np.eye(2))
+    np.testing.assert_allclose(model.weights_, [budget / 2] * 2, atol=1e-6)
+
+
+@pytest.mark.parametrize(
+    "mu, min_return",
+    [([0.02, 0.0], [0.006, 0.0134]), ([-0.01, -0.03], [-0.024, -0.0166])],
+)
+def test_min_return_after_costs_and_fees(
+    fixed_return_distribution_prior, mu, min_return
+):
+    prior = fixed_return_distribution_prior(mu, np.eye(2) * 0.01**2)
+    model = MaximumDiversification(
+        prior_estimator=prior,
+        previous_weights=[0.5, 0.5],
+        transaction_costs=0.001,
+        management_fees=0.002,
+        min_return=min_return,
+    ).fit(np.eye(2))
+    # The second target requires 80% in the first asset after paying 0.002 in fees and
+    # 0.6 * 0.001 in transaction costs.
+    np.testing.assert_allclose(model.weights_, [[0.5, 0.5], [0.8, 0.2]], atol=1e-5)
+
+
+@pytest.mark.parametrize("first_volatility", [0.0009, 0.01])
+def test_min_return_comparison_portfolio(
+    fixed_return_distribution_prior, first_volatility
+):
+    # The greedy portfolio selects the more volatile asset. Only the second asset meets
+    # the return floor, and investing in it requires a factor of 2,000.
+    prior = fixed_return_distribution_prior(
+        [0.0, 0.004], np.diag([first_volatility, 0.001001]) ** 2
+    )
+    model = MaximumDiversification(
+        prior_estimator=prior,
+        min_return=0.004,
+        risk_free_rate=0.001,
+        threshold_long=0.05,
+        solver="SCIP",
+    ).fit(np.eye(2))
+    np.testing.assert_allclose(model.weights_, [0, 1], atol=1e-6)
+
+
+def test_min_return_above_maximum_expected_return_is_infeasible(
+    fixed_return_distribution_prior,
+):
+    # The weighted volatilities (0.02) exceed min_return but no portfolio does.
+    prior = fixed_return_distribution_prior([0.01, 0.0], np.eye(2) * 0.02**2)
+    model = MaximumDiversification(prior_estimator=prior, min_return=0.011)
+    with pytest.raises(ConvexOptimizationError, match="infeasible"):
+        model.fit(np.eye(2))
 
 
 def test_maximum_diversification_factor(X, factors):
