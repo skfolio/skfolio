@@ -90,7 +90,9 @@ routing through a parent, not direct calls to the child.
 
 :class:`~skfolio.prior.CharacteristicsFactorModel` also requests
 `characteristics` by default, and :class:`~skfolio.prior.TimeSeriesFactorModel`
-requests `factors` by default.
+requests `factors` by default. Asset selection in nested clustering and randomized
+cross-validation preserves all factor columns, including when they are passed
+under a metadata alias.
 
 Masks must match the observations and columns consumed by each estimator.
 When a factor prior and an asset learner need different masks, use an alias

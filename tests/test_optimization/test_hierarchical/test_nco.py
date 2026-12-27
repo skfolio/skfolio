@@ -15,7 +15,7 @@ from skfolio.optimization import EqualWeighted
 from skfolio.optimization.convex import MeanRisk, ObjectiveFunction
 from skfolio.optimization.hierarchical import NestedClustersOptimization
 from skfolio.population import Population
-from skfolio.prior import EmpiricalPrior
+from skfolio.prior import EmpiricalPrior, TimeSeriesFactorModel
 
 
 def test_nco_hierarchical_clustering(X_medium, linkage_method):
@@ -291,3 +291,26 @@ def test_nco_with_y_and_cv():
     model.fit(X, y)
     assert model.inner_estimators_ == []
     np.testing.assert_almost_equal(model.weights_, np.full(6, 1 / 6))
+
+
+@pytest.mark.parametrize("factor_key", ["factors", "factor_returns"])
+def test_nco_preserves_unlabelled_factor_columns(factor_key):
+    rng = np.random.default_rng(0)
+    factors = rng.normal(0.0005, 0.01, (80, 4))
+    X = factors @ rng.uniform(0.1, 0.7, (4, 4)) + rng.normal(0, 0.005, factors.shape)
+    with config_context(enable_metadata_routing=True):
+        prior = TimeSeriesFactorModel(factor_families=["macro"] * factors.shape[1])
+        if factor_key != "factors":
+            prior.set_fit_request(factors=factor_key)
+        model = NestedClustersOptimization(
+            inner_estimator=MeanRisk(prior_estimator=prior),
+            outer_estimator=EqualWeighted(),
+            clustering_estimator=HierarchicalClustering(max_clusters=2),
+            cv="ignore",
+        ).fit(X, **{factor_key: factors})
+
+    assert model.inner_estimators_
+    for inner in model.inner_estimators_:
+        assert inner.n_features_in_ < X.shape[1]
+        factor_model = inner.prior_estimator_.return_distribution_.factor_model
+        np.testing.assert_array_equal(factor_model.factor_returns, factors)

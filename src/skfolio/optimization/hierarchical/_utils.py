@@ -10,7 +10,6 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-import sklearn.utils.metadata_routing as skm
 from sklearn import get_config
 
 import skfolio.typing as skt
@@ -21,7 +20,7 @@ from skfolio.measures import ExtraRiskMeasure, RiskMeasure
 from skfolio.portfolio import Portfolio
 from skfolio.prior import ReturnDistribution
 from skfolio.typing import AnyArray, FloatArray, IntArray, MultiInput
-from skfolio.utils.tools import _filter_supported_params
+from skfolio.utils.tools import _filter_supported_params, _metadata_request_names
 
 _WEIGHT_BOUNDS_TOL = 1e-8
 
@@ -370,7 +369,9 @@ def _fit_distance_from_prior(
         if get_config()["enable_metadata_routing"]:
             fit_params.update(
                 dict.fromkeys(
-                    _sample_weight_names(estimator.get_metadata_routing()),
+                    _metadata_request_names(
+                        estimator.get_metadata_routing(), "sample_weight"
+                    ),
                     return_distribution.sample_weight,
                 )
             )
@@ -388,54 +389,3 @@ def _fit_distance_from_prior(
         )
     estimator.fit(distance_input, None, **fit_params)
     return estimator.distance_
-
-
-def _sample_weight_names(
-    routing: skm.MetadataRequest | skm.MetadataRouter,
-    *,
-    method: str = "fit",
-    use_alias: bool = False,
-) -> set[str]:
-    """Find the keyword names that deliver sample weights to an estimator.
-
-    Parameters
-    ----------
-    routing : MetadataRequest or MetadataRouter
-        Routing description of the distance estimator or one of its children.
-
-    method : str, default="fit"
-        Method receiving the weights. Recursive calls follow the router's method
-        mappings.
-
-    use_alias : bool, default=False
-        Use the name requested from the parent. A direct call to a consumer uses
-        `sample_weight`, while a router receives the aliases requested by its
-        children.
-
-    Returns
-    -------
-    names : set of str
-        Keywords requested for sample weights. Unrequested weights are excluded.
-    """
-    if isinstance(routing, skm.MetadataRequest):
-        request = getattr(routing, method).requests.get("sample_weight")
-        if request in (None, False, skm.WARN):
-            return set()
-        if request is True or not use_alias:
-            return {"sample_weight"}
-        return {request}
-
-    names = set()
-    for name, route in routing:
-        for caller, callee in route.mapping:
-            if caller == method:
-                # A router's own consumer keeps the current naming rule.
-                # Descendants request their weights from a parent using aliases.
-                names.update(
-                    _sample_weight_names(
-                        route.router,
-                        method=callee,
-                        use_alias=use_alias or name != "$self_request",
-                    )
-                )
-    return names

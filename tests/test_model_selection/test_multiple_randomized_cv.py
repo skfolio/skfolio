@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from sklearn import clone, config_context
 from sklearn.pipeline import Pipeline
 
 from skfolio import Population, RatioMeasure
@@ -12,8 +13,9 @@ from skfolio.model_selection import (
     WalkForward,
     cross_val_predict,
 )
-from skfolio.optimization import InverseVolatility
+from skfolio.optimization import InverseVolatility, MeanRisk
 from skfolio.pre_selection import SelectKExtremes
+from skfolio.prior import TimeSeriesFactorModel
 
 
 def assert_split_equal(split, res):
@@ -408,3 +410,28 @@ def test_split_rejects_non_integer_parameters():
     cv = MultipleRandomizedCV(walk_forward=wf, n_subsamples=2.0, asset_subset_size=2)
     with pytest.raises(TypeError, match="`num_subsamples` must be an integer"):
         list(cv.split(X))
+
+
+@pytest.mark.parametrize("factor_key", ["factors", "factor_returns"])
+def test_cross_val_predict_preserves_unlabelled_factor_columns(factor_key):
+    rng = np.random.default_rng(0)
+    factors = rng.normal(0.0005, 0.01, (80, 4))
+    X = factors @ rng.uniform(0.1, 0.7, (4, 4)) + rng.normal(0, 0.005, factors.shape)
+    cv = MultipleRandomizedCV(
+        walk_forward=WalkForward(train_size=40, test_size=20),
+        n_subsamples=2,
+        asset_subset_size=2,
+        random_state=0,
+    )
+    with config_context(enable_metadata_routing=True):
+        prior = TimeSeriesFactorModel(factor_families=["macro"] * factors.shape[1])
+        if factor_key != "factors":
+            prior.set_fit_request(factors=factor_key)
+        model = MeanRisk(prior_estimator=prior)
+        folds = cross_val_predict(model, X, cv=cv, params={factor_key: factors})
+        portfolios = (portfolio for path in folds for portfolio in path)
+        for portfolio, (train, _, assets) in zip(portfolios, cv.split(X), strict=True):
+            expected = clone(model).fit(
+                X[np.ix_(train, assets)], **{factor_key: factors[train]}
+            )
+            np.testing.assert_allclose(portfolio.weights, expected.weights_)
