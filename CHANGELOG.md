@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v1.18.7 (2026-12-27)
+
+### Bug Fixes
+
+- **prior**: Handle holidays affecting all assets exposed to a factor
+  ([#651](https://github.com/skfolio/skfolio/pull/651),
+  [`7bdeabc`](https://github.com/skfolio/skfolio/commit/7bdeabc5451fbb17f31696b7751bc20bd13c30a0))
+
+
 ## v1.18.6 (2026-12-26)
 
 ### Bug Fixes
