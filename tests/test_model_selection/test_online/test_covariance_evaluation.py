@@ -108,6 +108,15 @@ class TestOnlineCovarianceForecastEvaluation:
         assert bs.shape == (1,)
         assert isinstance(bs[0], np.floating)
 
+    def test_weights_match_full_asset_universe(self, X_array):
+        with pytest.raises(ValueError, match=r"portfolio_weights.*shape"):
+            online_covariance_forecast_evaluation(
+                EWCovariance(),
+                X_array[:, :2],
+                warmup_size=100,
+                portfolio_weights=[[0.1, 0.2, 0.7]],
+            )
+
     def test_non_finite_weights(self, X_array):
         with pytest.raises(ValueError, match=r"portfolio_weights.*finite"):
             online_covariance_forecast_evaluation(
