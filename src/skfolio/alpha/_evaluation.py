@@ -1357,7 +1357,11 @@ def _long_short_portfolio_weights(scores: FloatArray) -> FloatArray:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
         mean_scores = np.nanmean(scores, axis=1, keepdims=True)
+        # A rounded mean can leave identical scores with a tiny residual
+        # that gross normalization would amplify into a one-sided position.
+        constant = np.nanmin(scores, axis=1) == np.nanmax(scores, axis=1)
     centered = scores - mean_scores
+    centered[constant] = 0.0
     centered = np.where(np.isfinite(centered), centered, 0.0)
     gross = np.sum(np.abs(centered), axis=1, keepdims=True)
     return _LONG_SHORT_GROSS * safe_divide(centered, gross, fill_value=0.0)
