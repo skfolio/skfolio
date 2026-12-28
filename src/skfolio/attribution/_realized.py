@@ -676,7 +676,12 @@ def rolling_realized_factor_attribution(
     factors = _stack_dataclass([r.factors for r in results])
 
     if factor_families is not None:
-        families = _stack_dataclass([r.families for r in results])
+        # Families are ranked within each window, so align them before stacking.
+        window_families = [r.families for r in results if r.families is not None]
+        family_names = window_families[0].names
+        families = _stack_dataclass(
+            [_reorder_families(f, names=family_names) for f in window_families]
+        )
     else:
         families = None
 
@@ -1470,6 +1475,27 @@ def _compute_contribution_variances_via_svd(
     projected_exposures /= singular_values[:rank]
     return_weights = projected_exposures @ left_vectors[:, :rank].T
     return return_weights**2 @ (regression_weights * idio_variances)
+
+
+def _reorder_families(families: FamilyBreakdown, names: StrArray) -> FamilyBreakdown:
+    """Reorder a single-window family breakdown to follow `names`."""
+    position = {name: i for i, name in enumerate(families.names)}
+    order = np.array([position[name] for name in names])
+    return FamilyBreakdown(
+        names=families.names[order],
+        exposure=families.exposure[order],
+        exposure_std=(
+            families.exposure_std[order] if families.exposure_std is not None else None
+        ),
+        vol_contrib=families.vol_contrib[order],
+        pct_total_variance=families.pct_total_variance[order],
+        mu_contrib=families.mu_contrib[order],
+        mu_contrib_uncertainty=(
+            families.mu_contrib_uncertainty[order]
+            if families.mu_contrib_uncertainty is not None
+            else None
+        ),
+    )
 
 
 def _stack_dataclass(items: list) -> Any:  # noqa: ANN401  # same type as items
