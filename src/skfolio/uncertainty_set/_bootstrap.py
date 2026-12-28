@@ -173,7 +173,8 @@ class BootstrapMuUncertaintySet(BaseMuUncertaintySet):
         if self.diagonal:
             geometry = np.diag(np.sqrt(np.var(deviations, axis=0, ddof=1)))
         else:
-            geometry = sla.sqrtm(np.cov(deviations, rowvar=False)).real
+            shape = np.atleast_2d(np.cov(deviations, rowvar=False))
+            geometry = sla.sqrtm(shape).real
 
         self.uncertainty_set_ = UncertaintySet(radius=radius, geometry=geometry, norm=2)
         return self
@@ -328,7 +329,8 @@ class BootstrapCovarianceUncertaintySet(BaseCovarianceUncertaintySet):
         if self.diagonal:
             geometry = np.diag(np.sqrt(np.var(deviations, axis=0, ddof=1)))
         else:
-            geometry = sla.sqrtm(np.cov(deviations, rowvar=False)).real
+            shape = np.atleast_2d(np.cov(deviations, rowvar=False))
+            geometry = sla.sqrtm(shape).real
 
         self.uncertainty_set_ = UncertaintySet(radius=radius, geometry=geometry, norm=2)
         return self

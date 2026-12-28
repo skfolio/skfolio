@@ -120,6 +120,26 @@ class TestBootstrapCovarianceUncertaintySet:
         assert model.prior_estimator_.covariance_estimator_.r2_scores_.shape == (20,)
 
 
+@pytest.mark.parametrize(
+    "estimator", [BootstrapMuUncertaintySet, BootstrapCovarianceUncertaintySet]
+)
+@pytest.mark.parametrize("diagonal", [False, True])
+def test_single_asset_geometry(estimator, diagonal):
+    """In one dimension the geometry is the bootstrap statistic's sample SD."""
+    returns = np.array([[-0.03], [0.02], [0.01], [-0.01], [0.04], [0.02]])
+    kwargs = {"n_bootstrap_samples": 10, "block_size": 2, "seed": 0}
+    samples = bootstrap.stationary_bootstrap(returns, **kwargs)[:, :, 0]
+    if estimator is BootstrapMuUncertaintySet:
+        estimates = samples.mean(axis=1)
+    else:
+        estimates = samples.var(axis=1, ddof=1)
+    geometry = (
+        estimator(diagonal=diagonal, **kwargs).fit(returns).uncertainty_set_.geometry
+    )
+    assert geometry.shape == (1, 1)
+    np.testing.assert_allclose(geometry, [[estimates.std(ddof=1)]])
+
+
 def test_bootstrap_covariance_full_geometry(X_small):
     X_sub = X_small.iloc[:, :4]
     model = BootstrapCovarianceUncertaintySet(
