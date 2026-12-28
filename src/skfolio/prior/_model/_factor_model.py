@@ -1976,7 +1976,11 @@ class FactorModel:
             mean_ic = np.nanmean(ic, axis=0)
             std_ic = np.nanstd(ic, axis=0, ddof=1)
             ic_ir = safe_divide(mean_ic, std_ic, fill_value=np.nan)
-            hit_rate = np.nanmean(ic > 0, axis=0)
+            # `NaN > 0` is False, so build a float mask that keeps NaNs as NaNs.
+            hit_rate = np.nanmean(
+                np.where(np.isnan(ic), np.nan, (ic > 0).astype(float)),
+                axis=0,
+            )
 
         return pd.DataFrame(
             {
@@ -2283,7 +2287,9 @@ class FactorModel:
         )
         cs_var = np.sum(normalized_weights * centered_exposures**2, axis=1)
         cs_std = np.sqrt(cs_var)
-        cs_std[weight_sum[:, 0, 0] == 0] = np.nan
+        # Mask each factor independently: a date can be missing for one factor
+        # while another factor still has complete exposures.
+        cs_std[weight_sum[:, 0, :] == 0] = np.nan
 
         df = pd.DataFrame(cs_std, index=self.observations, columns=factor_names)
 

@@ -605,6 +605,30 @@ class TestSummary:
             factor_model.summary()
 
 
+def _factor_model_with_missing_exposures():
+    """FactorModel whose first factor has a 60-observation warm-up gap."""
+    rng = np.random.default_rng(0)
+    T, N, K = 100, 30, 2
+    exposures = rng.normal(size=(T, N, K))
+    exposures[:60, :, 0] = np.nan  # "momentum" starts at observation 60
+
+    return FactorModel(
+        observations=np.arange(T),
+        asset_names=np.array([f"A{i}" for i in range(N)]),
+        factor_names=np.array(["momentum", "value"]),
+        factor_families=None,
+        loading_matrix=exposures[-1],
+        exposures=exposures,
+        factor_covariance=np.eye(K) * 1e-4,
+        factor_mu=np.zeros(K),
+        factor_returns=rng.uniform(0.01, 0.05, size=(T, K)),
+        idio_covariance=np.full(N, 1e-6),
+        idio_mu=np.zeros(N),
+        idio_returns=rng.normal(scale=0.001, size=(T, N)),
+        idio_variances=np.full((T, N), 1e-6),
+    )
+
+
 class TestExposureICSummary:
     def test_shape_and_columns(self, factor_model):
         df = factor_model.exposure_ic_summary()
@@ -638,6 +662,15 @@ class TestExposureICSummary:
         df = factor_model.exposure_ic_summary()
         assert (df["hit_rate"] >= 0.0).all()
         assert (df["hit_rate"] <= 1.0).all()
+
+    def test_hit_rate_ignores_missing_exposures(self):
+        model = _factor_model_with_missing_exposures()
+        full = model.exposure_ic_summary()
+        selected = model.select_observations(slice(60, None)).exposure_ic_summary()
+
+        np.testing.assert_allclose(full["hit_rate"], selected["hit_rate"])
+        np.testing.assert_allclose(full["mean_ic"], selected["mean_ic"])
+        assert full.loc["momentum", "hit_rate"] == 1.0
 
     def test_families_filter(self, factor_model_with_families):
         df = factor_model_with_families.exposure_ic_summary(families="style")
@@ -958,6 +991,18 @@ class TestPlotExposureDispersion:
             factors=["factor_0", "factor_1"], cs_weighting=CSWeighting.IDENTITY
         )
         assert len(fig.data) == 2
+
+    def test_missing_dates_are_per_factor(self):
+        model = _factor_model_with_missing_exposures()
+        fig = model.plot_exposure_dispersion(
+            families=None, cs_weighting=CSWeighting.IDENTITY
+        )
+
+        assert len(fig.data) == 2
+        missing = sorted(
+            int(np.isnan(np.asarray(trace.y, dtype=float)).sum()) for trace in fig.data
+        )
+        assert missing == [0, 60]
 
     def test_families_filter(self, factor_model_with_families):
         fig = factor_model_with_families.plot_exposure_dispersion(
