@@ -482,6 +482,70 @@ def test_population_failed_portfolio(small_population, failed_portfolio):
     assert pop.plot_returns_distribution()
 
 
+def test_sort_measure_puts_nan_last():
+    rng = np.random.default_rng(0)
+    # Asset 1 has zero returns, so its Sharpe ratio is NaN (0 / 0).
+    X = rng.normal([0.002, 0.0, 0.0005, 0.001], [0.01, 0.0, 0.01, 0.01], (100, 4))
+    population = Population(
+        [
+            Portfolio(X, weights=[0.5, 0.0, 0.0, 0.5], name="mid"),
+            Portfolio(X, weights=[0.0, 1.0, 0.0, 0.0], name="cash"),
+            Portfolio(X, weights=[0.0, 0.0, 1.0, 0.0], name="low"),
+            Portfolio(X, weights=[1.0, 0.0, 0.0, 0.0], name="high"),
+        ]
+    )
+    sharpe = RatioMeasure.SHARPE_RATIO
+
+    with pytest.warns(RuntimeWarning, match="invalid value"):
+        ordered = [p.name for p in population.sort_measure(sharpe)]
+        assert ordered == ["low", "high", "mid", "cash"]
+        assert population.min_measure(sharpe).name == "low"
+        assert population.max_measure(sharpe).name == "mid"
+        assert population.quantile(sharpe, q=1).name == "mid"
+        ordered_reverse = [
+            p.name for p in population.sort_measure(sharpe, reverse=True)
+        ]
+    assert ordered_reverse == ["mid", "high", "low", "cash"]
+
+
+def _all_nan_population() -> Population:
+    """Population whose Sharpe ratios are all NaN (zero-return assets)."""
+    X = np.zeros((50, 2))
+    return Population(
+        [
+            Portfolio(X, weights=[0.5, 0.5], name="a"),
+            Portfolio(X, weights=[1.0, 0.0], name="b"),
+        ]
+    )
+
+
+@pytest.mark.parametrize("method", ["quantile", "min_measure", "max_measure"])
+def test_all_nan_measure_raises(method):
+    population = _all_nan_population()
+    sharpe = RatioMeasure.SHARPE_RATIO
+
+    with pytest.warns(RuntimeWarning, match="invalid value"):
+        if method == "quantile":
+            with pytest.raises(ValueError, match="all measures are NaN"):
+                population.quantile(sharpe, q=0.5)
+        else:
+            with pytest.raises(ValueError, match="all measures are NaN"):
+                getattr(population, method)(sharpe)
+
+
+@pytest.mark.parametrize("method", ["quantile", "min_measure", "max_measure"])
+def test_empty_population_raises(method):
+    population = Population([])
+    sharpe = RatioMeasure.SHARPE_RATIO
+
+    if method == "quantile":
+        with pytest.raises(ValueError, match="all measures are NaN"):
+            population.quantile(sharpe, q=0.5)
+    else:
+        with pytest.raises(ValueError, match="all measures are NaN"):
+            getattr(population, method)(sharpe)
+
+
 @pytest.mark.filterwarnings("error:The inplace keyword")
 def test_population_composition_and_contribution_sub_ptf_names(
     small_population, multi_period_portfolio
