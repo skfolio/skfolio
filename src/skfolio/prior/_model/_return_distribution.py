@@ -61,6 +61,11 @@ class ReturnDistribution:
 
     factor_model : FactorModel, optional
         Factor model decomposition and diagnostics. The default is `None`.
+
+    investment_horizon : float, default=1.0
+        Number of observation periods covered by `mu` and `covariance`. The default
+        value of `1.0` means that they are per-period moments. `returns` always
+        contains per-period scenarios.
     """
 
     mu: FloatArray
@@ -68,6 +73,7 @@ class ReturnDistribution:
     returns: FloatArray
     sample_weight: FloatArray | None = None
     factor_model: FactorModel | None = None
+    investment_horizon: float = 1.0
 
     def __post_init__(self) -> None:
         """Validate array alignment and observation probabilities."""
@@ -190,6 +196,7 @@ class ReturnDistribution:
                 returns=self.returns,
                 sample_weight=self.sample_weight,
                 factor_model=self.factor_model.select_assets(slim=True),
+                investment_horizon=self.investment_horizon,
             )
 
         factor_model = self.factor_model
@@ -202,6 +209,7 @@ class ReturnDistribution:
             returns=self.returns[:, mask],
             sample_weight=self.sample_weight,
             factor_model=factor_model,
+            investment_horizon=self.investment_horizon,
         )
 
     @cached_property

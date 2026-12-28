@@ -372,3 +372,58 @@ def test_factor_model_routes_sample_weight_to_loading_matrix(X, factors):
     np.testing.assert_almost_equal(
         model.return_distribution_.factor_model.loading_matrix[0], expected.coef_
     )
+
+
+@pytest.mark.parametrize("horizon", [1, 21, 252])
+@pytest.mark.parametrize("black_litterman", [False, True])
+def test_factor_model_investment_horizon(small_factor_data, horizon, black_litterman):
+    """All the asset moments describe the horizon of the factor prior."""
+    X, factors = small_factor_data
+    factor_prior = EmpiricalPrior(is_log_normal=True, investment_horizon=horizon)
+    if black_litterman:
+        factor_prior = BlackLitterman(
+            views=["market == 0.01"], prior_estimator=factor_prior
+        )
+    model = TimeSeriesFactorModel(
+        factor_prior_estimator=factor_prior,
+        loading_matrix_estimator=LoadingMatrixRegression(
+            linear_regressor=LinearRegression()
+        ),
+    ).fit(X, factors=factors)
+    dist = model.return_distribution_
+    factor_model = dist.factor_model
+    loadings = factor_model.loading_matrix
+    intercepts = model.loading_matrix_estimator_.intercepts_
+    idio_variances = horizon * factor_model.idio_returns.var(axis=0, ddof=1)
+
+    assert dist.investment_horizon == horizon
+    np.testing.assert_allclose(factor_model.idio_covariance, idio_variances)
+    np.testing.assert_allclose(
+        dist.mu, loadings @ factor_model.factor_mu + horizon * intercepts
+    )
+    np.testing.assert_allclose(
+        dist.covariance,
+        loadings @ factor_model.factor_covariance @ loadings.T
+        + np.diag(idio_variances),
+    )
+    # The scenarios stay per-period.
+    np.testing.assert_allclose(
+        dist.returns, factors.to_numpy() @ loadings.T + intercepts
+    )
+
+
+def test_factor_model_investment_horizon_matches_asset_moments(X, factors):
+    """At a short horizon, the variances are close to those of the assets' own prior."""
+    prior = EmpiricalPrior(is_log_normal=True, investment_horizon=21)
+    model = TimeSeriesFactorModel(
+        factor_prior_estimator=prior,
+        loading_matrix_estimator=LoadingMatrixRegression(
+            linear_regressor=LinearRegression()
+        ),
+    ).fit(X, factors=factors)
+    expected = prior.fit(X).return_distribution_
+    np.testing.assert_allclose(
+        np.diag(model.return_distribution_.covariance),
+        np.diag(expected.covariance),
+        rtol=0.15,
+    )

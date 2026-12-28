@@ -296,5 +296,6 @@ class BlackLitterman(BasePrior):
             covariance=posterior_covariance,
             returns=prior_returns,
             sample_weight=prior_dist.sample_weight,
+            investment_horizon=prior_dist.investment_horizon,
         )
         return self
