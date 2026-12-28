@@ -193,6 +193,17 @@ def test_combinatorial_purged_cv():
     )
 
 
+@pytest.mark.parametrize("n_folds, n_test_folds", [(3, 2), (6, 3), (8, 2), (8, 7)])
+def test_get_path_ids_matches_recombined_paths(n_folds, n_test_folds):
+    cv = CombinatorialPurgedCV(n_folds=n_folds, n_test_folds=n_test_folds)
+    recombined_paths = cv.recombined_paths
+    path_ids = cv.get_path_ids()
+    assert path_ids.shape == (cv.n_splits, cv.n_test_folds)
+    for split, folds in enumerate(cv.test_set_index):
+        for fold, path_id in zip(folds, path_ids[split], strict=True):
+            assert recombined_paths[fold, path_id] == split
+
+
 class TestCombinatorialPurgedCVMaxCombinations:
     """Tests for the _MAX_COMBINATIONS guard in CombinatorialPurgedCV."""
 

@@ -284,11 +284,11 @@ class CombinatorialPurgedCV(BaseCombinatorialCV):
     def get_path_ids(self) -> IntArray:
         """Return the path id of each test sets in each split."""
         recombine_paths = self.recombined_paths
-        path_ids = np.zeros((self.n_splits, self.n_test_folds), dtype=int)
-        for i in range(self.n_splits):
-            for j in range(self.n_test_folds):
-                path_ids[i, j] = np.argwhere(recombine_paths == i)[j][1]
-        return path_ids
+        # Each split appears `n_test_folds` times. A stable sort groups the positions by
+        # split while keeping the folds of each split in order.
+        positions = np.argsort(recombine_paths, axis=None, kind="stable")
+        path_ids = positions % recombine_paths.shape[1]
+        return path_ids.reshape(self.n_splits, self.n_test_folds)
 
     def get_n_splits(
         self,
