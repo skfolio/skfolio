@@ -336,6 +336,9 @@ class EmpiricalPrior(BasePrior):
             mu=mu,
             covariance=covariance,
             returns=returns,  # ty: ignore[invalid-argument-type]
+            investment_horizon=(
+                1.0 if self.investment_horizon is None else self.investment_horizon
+            ),
         )
         return self
 

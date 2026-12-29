@@ -69,6 +69,14 @@ class TimeSeriesFactorModel(BasePrior):
     where :math:`F` is the factor covariance matrix and :math:`D` is the
     diagonal matrix of idiosyncratic variances.
 
+    When `factor_prior_estimator` projects the factor moments to an investment horizon
+    of :math:`H` periods (see `investment_horizon` in
+    :class:`~skfolio.prior.EmpiricalPrior`), :math:`a` and :math:`D`, which are
+    estimated on per-period returns, are multiplied by :math:`H` so that all the terms
+    describe the same horizon. This ignores the compounding of the intercepts and
+    idiosyncratic returns, like :math:`B \, F \, B^\top` does for the exposures. The
+    approximation is close for short horizons and degrades for long ones.
+
     .. note::
 
         This formulation assumes that the factors are tradable assets or portfolios
@@ -286,13 +294,17 @@ class TimeSeriesFactorModel(BasePrior):
                 f"shape {(n_assets,)}, got {intercepts.shape} instead."
             )
 
-        mu = loading_matrix @ factor_return_dist.mu + intercepts
+        # The intercepts and idiosyncratic variances are estimated on per-period returns,
+        # so they are scaled to the horizon of the factor moments. The return scenarios
+        # stay per-period.
+        horizon = factor_return_dist.investment_horizon
+        mu = loading_matrix @ factor_return_dist.mu + horizon * intercepts
         covariance = loading_matrix @ factor_return_dist.covariance @ loading_matrix.T
         returns = factor_return_dist.returns @ loading_matrix.T + intercepts
 
         factor_returns_pred = factors @ loading_matrix.T + intercepts
         idio_returns = X - factor_returns_pred
-        idio_var = sm.variance(idio_returns)
+        idio_var = horizon * sm.variance(idio_returns)
         covariance[np.diag_indices_from(covariance)] += idio_var
 
         covariance = cov_nearest(
@@ -304,6 +316,7 @@ class TimeSeriesFactorModel(BasePrior):
             covariance=covariance,
             returns=returns,
             sample_weight=factor_return_dist.sample_weight,
+            investment_horizon=horizon,
             factor_model=FactorModel(
                 observations=observations,  # ty: ignore[invalid-argument-type]
                 asset_names=getattr(
@@ -316,7 +329,7 @@ class TimeSeriesFactorModel(BasePrior):
                 factor_covariance=factor_return_dist.covariance,
                 factor_mu=factor_return_dist.mu,
                 factor_returns=factors,
-                idio_covariance=idio_var,  # ty: ignore[invalid-argument-type]
+                idio_covariance=idio_var,
                 idio_variances=None,
                 idio_mu=None,
                 idio_returns=idio_returns,
