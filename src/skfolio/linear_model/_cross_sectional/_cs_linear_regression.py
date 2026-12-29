@@ -13,16 +13,16 @@ from skfolio.linear_model._cross_sectional._base import (
     _validate_positive_weight_pairs,
 )
 from skfolio.typing import ArrayLike
+from skfolio.utils.stats import _ill_conditioned_gram_mask
 from skfolio.utils.validation import validate_cross_sectional_data
 
 
 class CSLinearRegression(BaseCSLinearModel):
     r"""Cross-sectional weighted least squares regression.
 
-    This estimator fits one weighted least squares regression per
-    observation across the asset cross-section. The implementation is fully
-    vectorized and is designed for panel data whose asset universe may vary
-    over time.
+    This estimator fits one weighted least squares regression per observation across the
+    asset cross-section. The implementation is fully vectorized for well-conditioned
+    systems and is designed for panel data whose asset universe may vary over time.
 
     The model solves the weighted least squares problem independently for each
     observation:
@@ -145,6 +145,7 @@ class CSLinearRegression(BaseCSLinearModel):
         n_observations, _, n_features = X.shape
 
         is_valid = _validate_positive_weight_pairs(X, y, cs_weights)
+        n_valid_assets = is_valid.sum(axis=1, dtype=int)
 
         X = np.where(is_valid[..., None], X, 0.0)
         y = np.where(is_valid, y, 0.0)
@@ -166,13 +167,27 @@ class CSLinearRegression(BaseCSLinearModel):
         np.sqrt(cs_weights, out=cs_weights)
         X *= cs_weights[..., None]
         y *= cs_weights
+        y = y[..., None]
         XtWX = X.transpose(0, 2, 1) @ X
-        XtWy = (X.transpose(0, 2, 1) @ y[..., None]).squeeze(-1)
+        XtWy = X.transpose(0, 2, 1) @ y
 
-        try:
-            coef = np.linalg.solve(XtWX, XtWy[:, :, None]).squeeze(-1)
-        except np.linalg.LinAlgError:
-            coef = np.einsum("tij,tj->ti", np.linalg.pinv(XtWX), XtWy)
+        ill_conditioned = _ill_conditioned_gram_mask(XtWX)
+        if not ill_conditioned.any():
+            coef = np.linalg.solve(XtWX, XtWy)
+        else:
+            well_conditioned = ~ill_conditioned
+            coef = np.empty_like(XtWy)
+            coef[well_conditioned] = np.linalg.solve(
+                XtWX[well_conditioned], XtWy[well_conditioned]
+            )
+
+            # Fitting the weighted design directly avoids squaring its condition number.
+            # Only assets with positive regression weights count toward the rank cutoff.
+            # Weighting can cause float32 roundoff even when the solver uses float64.
+            rank_cutoff = np.maximum(n_valid_assets, n_features) * np.finfo(X.dtype).eps
+            for idx in np.flatnonzero(ill_conditioned):
+                coef[idx] = np.linalg.lstsq(X[idx], y[idx], rcond=rank_cutoff[idx])[0]
+        coef = coef.squeeze(-1)
 
         if self.fit_intercept:
             intercept = y_mean - np.einsum("tk,tk->t", coef, X_mean)
@@ -181,6 +196,6 @@ class CSLinearRegression(BaseCSLinearModel):
 
         self.coef_ = coef
         self.intercept_ = intercept
-        self.n_valid_assets_ = is_valid.sum(axis=1).astype(int)
+        self.n_valid_assets_ = n_valid_assets
 
         return self

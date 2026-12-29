@@ -12,6 +12,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from skfolio.linear_model import CSLinearRegression
 from skfolio.moments import BaseCovariance, BlockDiagonalEWCovariance
 from skfolio.moments.variance import EWVariance
 from skfolio.prior import BasePrior, CharacteristicsFactorModel, EmpiricalPrior
@@ -595,6 +596,62 @@ class TestPartialFitMaxHistoryScores:
     def test_t_stats_capped(self):
         t = self.model.factor_model_.cs_regression_t_stats
         assert t.shape[0] <= self.MAX_HISTORY
+
+
+@pytest.mark.parametrize("dropped", ["ind_1", "ind_3"])
+@pytest.mark.parametrize("n_closed", [1, 2])
+def test_empty_industries_at_batch_boundary(dropped, n_closed):
+    """An empty industry has zero return whether it was dropped or retained."""
+    panel, _ = _make_industry_data(n_obs=120)
+    holiday = 60
+    market_exposure = panel["mkt_exp"][holiday - 1]
+    market_exposure[:] = np.linspace(0.5, 1.5, len(market_exposure))
+
+    # Industries 2 and 3 have benchmark weights in a 2:1 ratio. If only industry 3
+    # trades, the constraint forces its return to zero too.
+    industry_returns = [0, 0.002, -0.004] if n_closed == 1 else [0, 0, 0]
+    panel["returns"][holiday] = 0.01 * market_exposure + np.repeat(industry_returns, 10)
+    panel["returns"][holiday, : 10 * n_closed] = np.nan
+
+    params = dict(
+        constrained_families=[("industry", dropped)],
+        inv_idio_variance_weight_shrinkage=0.5,
+        min_regression_assets=10,
+    )
+    batch = _make_industry_model(**params).fit(characteristics=panel)
+    incremental = _make_industry_model(**params)
+    incremental.partial_fit(characteristics=panel[:holiday])
+    incremental.partial_fit(characteristics=panel[holiday:])
+
+    fm = incremental.factor_model_
+    idx = np.flatnonzero(fm.observations == holiday)[0]
+    np.testing.assert_allclose(
+        fm.factor_returns[idx], [0.01, *industry_returns], atol=1e-14
+    )
+    np.testing.assert_allclose(fm.benchmark_weights[idx], fm.benchmark_weights[idx - 1])
+    np.testing.assert_allclose(
+        fm.factor_returns, batch.factor_model_.factor_returns, atol=1e-14
+    )
+
+
+def test_empty_industry_restores_exposures_on_error(monkeypatch):
+    """A failed fit must leave the original regression basis intact."""
+    panel, _ = _make_industry_data(n_obs=60)
+    panel["returns"][-1, 10:20] = np.nan
+    exposures = None
+
+    def failing_fit(self, X, y, cs_weights):
+        nonlocal exposures
+        exposures = X
+        assert not X[-1, :, -1].any()
+        raise RuntimeError("Regression failed")
+
+    monkeypatch.setattr(CSLinearRegression, "fit", failing_fit)
+    with pytest.raises(RuntimeError, match="Regression failed"):
+        _make_industry_model(min_regression_assets=10).fit(characteristics=panel)
+
+    # Industry membership and benchmark weights are identical on both dates.
+    np.testing.assert_array_equal(exposures[-1], exposures[-2])
 
 
 class TestPartialFitBasketNeutral:

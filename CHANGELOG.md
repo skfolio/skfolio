@@ -2,6 +2,110 @@
 
 <!-- version list -->
 
+## v1.18.8 (2026-12-27)
+
+### Bug Fixes
+
+- **prior**: Improve handling of CVaR and VaR views in EntropyPooling
+  ([#619](https://github.com/skfolio/skfolio/pull/619),
+  [`f8fc0d5`](https://github.com/skfolio/skfolio/commit/f8fc0d5b76d07523d86283146d8f5dd5aa916d66))
+
+
+## v1.18.7 (2026-12-27)
+
+### Bug Fixes
+
+- **prior**: Handle holidays affecting all assets exposed to a factor
+  ([#651](https://github.com/skfolio/skfolio/pull/651),
+  [`7bdeabc`](https://github.com/skfolio/skfolio/commit/7bdeabc5451fbb17f31696b7751bc20bd13c30a0))
+
+
+## v1.18.6 (2026-12-26)
+
+### Bug Fixes
+
+- **attribution**: Use a selective SVD fallback for ill-conditioned regressions
+  ([#640](https://github.com/skfolio/skfolio/pull/640),
+  [`7bc1219`](https://github.com/skfolio/skfolio/commit/7bc1219deabb87d038513c3ae3c4598ed445574c))
+
+
+## v1.18.5 (2026-12-26)
+
+### Bug Fixes
+
+- **preprocessing**: Keep observations exactly at nan_threshold
+  ([#621](https://github.com/skfolio/skfolio/pull/621),
+  [`d01bb7e`](https://github.com/skfolio/skfolio/commit/d01bb7edde5156d0366fb9c246193204eeaa2067))
+
+
+## v1.18.4 (2026-12-25)
+
+### Bug Fixes
+
+- **measures**: Preserve correlations with concentrated sample weights
+  ([#606](https://github.com/skfolio/skfolio/pull/606),
+  [`8863162`](https://github.com/skfolio/skfolio/commit/88631624bce0f101427a0c3c75108639683b4412))
+
+- **optimization**: Apply min_return to the expected return in MaximumDiversification
+  ([#611](https://github.com/skfolio/skfolio/pull/611),
+  [`2c6cdff`](https://github.com/skfolio/skfolio/commit/2c6cdffcddfb0161bdab620312b5181d89ed8b3e))
+
+
+## v1.18.3 (2026-12-25)
+
+### Bug Fixes
+
+- **model-selection**: Accept sequence inputs in cross-validators
+  ([#605](https://github.com/skfolio/skfolio/pull/605),
+  [`4b633af`](https://github.com/skfolio/skfolio/commit/4b633af2d6fcf3afc476d914415ed0f0e18e88c9))
+
+
+## v1.18.2 (2026-12-25)
+
+### Bug Fixes
+
+- **containers**: Carry infinite values in AssetPanel ffill and bfill
+  ([#595](https://github.com/skfolio/skfolio/pull/595),
+  [`5bd483a`](https://github.com/skfolio/skfolio/commit/5bd483a2ea77801ecddcb416dcdfab568d0eccba))
+
+- **metrics**: Normalize covariance diagnostic weights by gross exposure
+  ([#593](https://github.com/skfolio/skfolio/pull/593),
+  [`67ca6d6`](https://github.com/skfolio/skfolio/commit/67ca6d66cc4d7a1bf2460a8d652f317222cc5ff0))
+
+- **optimization**: Restrict InverseVolatility to investable assets
+  ([#602](https://github.com/skfolio/skfolio/pull/602),
+  [`f9481ee`](https://github.com/skfolio/skfolio/commit/f9481ee30f56a35ccc5eee52b2b5526407023b1c))
+
+### Build System
+
+- **deps-dev**: Bump ty from 1.4.0 to 1.5.0 in the runtime group
+  ([#627](https://github.com/skfolio/skfolio/pull/627),
+  [`be75b7f`](https://github.com/skfolio/skfolio/commit/be75b7f9a34e03e29c23cb62fdc16e04ebf4be43))
+
+
+## v1.18.1 (2026-12-25)
+
+### Bug Fixes
+
+- **distribution**: Validate empirical chart data
+  ([#596](https://github.com/skfolio/skfolio/pull/596),
+  [`6406c6a`](https://github.com/skfolio/skfolio/commit/6406c6a999dd841962d5bafda0bdd671e1422f22))
+
+- **optimization**: Handle zero-weight clusters in HRP and Schur weight bounds
+  ([#612](https://github.com/skfolio/skfolio/pull/612),
+  [`0e02b8a`](https://github.com/skfolio/skfolio/commit/0e02b8a2fc4cbe060e0d1a85b2bb0a6cd8fc481d))
+
+- **pre-selection**: Distinguish constant columns from small variations
+  ([#613](https://github.com/skfolio/skfolio/pull/613),
+  [`1df9e26`](https://github.com/skfolio/skfolio/commit/1df9e267261e1c655a36c6a9c7cbd75ed2a7569e))
+
+### Build System
+
+- **deps-dev**: Bump sphinx-llm from 1.1.0 to 1.2.0
+  ([#616](https://github.com/skfolio/skfolio/pull/616),
+  [`f125022`](https://github.com/skfolio/skfolio/commit/f12502222bce8f38522a54537272beee593bdd20))
+
+
 ## v1.18.0 (2026-12-22)
 
 ### Features

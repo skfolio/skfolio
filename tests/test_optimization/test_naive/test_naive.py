@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pandas as pd
 import pytest
 from sklearn import config_context
 
@@ -41,6 +42,76 @@ class TestInverseVolatility:
             model.fit(X, implied_vol=implied_vol)
 
         assert model.prior_estimator_.covariance_estimator_.r2_scores_.shape == (20,)
+
+    @pytest.mark.parametrize(
+        "mu, covariance, investable_mask",
+        [
+            # Unavailable variance: the whole covariance row is NaN.
+            (
+                [0.01, 0.02, np.nan, 0.03],
+                [
+                    [0.10, 0.01, np.nan, 0.02],
+                    [0.01, 0.08, np.nan, 0.01],
+                    [np.nan, np.nan, np.nan, np.nan],
+                    [0.02, 0.01, np.nan, 0.12],
+                ],
+                [True, True, False, True],
+            ),
+            # Unavailable expected return with a finite variance.
+            (
+                [0.01, 0.02, np.nan, 0.03],
+                [
+                    [0.10, 0.01, 0.00, 0.02],
+                    [0.01, 0.08, 0.00, 0.01],
+                    [0.00, 0.00, 0.05, 0.00],
+                    [0.02, 0.01, 0.00, 0.12],
+                ],
+                [True, True, False, True],
+            ),
+            # Single investable asset.
+            (
+                [np.nan, 0.02, np.nan, np.nan],
+                [
+                    [np.nan, np.nan, np.nan, np.nan],
+                    [np.nan, 0.08, np.nan, np.nan],
+                    [np.nan, np.nan, np.nan, np.nan],
+                    [np.nan, np.nan, np.nan, np.nan],
+                ],
+                [False, True, False, False],
+            ),
+        ],
+    )
+    def test_non_investable_assets(
+        self, fixed_return_distribution_prior, mu, covariance, investable_mask
+    ):
+        X = pd.DataFrame(
+            [
+                [0.01, 0.02, np.nan, 0.03],
+                [0.02, 0.01, np.nan, 0.01],
+                [0.00, 0.03, 0.01, 0.02],
+                [0.01, 0.01, 0.02, 0.04],
+            ],
+            columns=["A", "B", "C", "D"],
+        )
+        investable_mask = np.array(investable_mask)
+        model = InverseVolatility(
+            prior_estimator=fixed_return_distribution_prior(
+                mu=mu, covariance=covariance
+            )
+        )
+        model.fit(X)
+
+        np.testing.assert_array_equal(model.investable_mask_, investable_mask)
+        w = 1 / np.sqrt(np.diag(np.asarray(covariance))[investable_mask])
+        expected = np.zeros(X.shape[1])
+        expected[investable_mask] = w / w.sum()
+        np.testing.assert_allclose(model.weights_, expected)
+
+        portfolio = model.predict(X)
+        np.testing.assert_allclose(
+            portfolio.returns,
+            X.to_numpy()[:, investable_mask] @ expected[investable_mask],
+        )
 
 
 class TestEqualWeighted:

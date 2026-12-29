@@ -25,6 +25,7 @@ import sklearn.utils as sku
 
 import skfolio.typing as skt
 from skfolio.typing import ArrayLike, IntArray
+from skfolio.utils.tools import _num_samples
 
 _MAX_COMBINATIONS = 100_000
 
@@ -345,7 +346,7 @@ class CombinatorialPurgedCV(BaseCombinatorialCV):
         recombine_paths = self.recombined_paths
 
         X, y = sku.indexable(X, y)
-        n_samples = X.shape[0]
+        n_samples = _num_samples(X)
         min_fold_size = n_samples // self.n_folds
         if self.purged_size + self.embargo_size >= min_fold_size - 1:
             raise ValueError(

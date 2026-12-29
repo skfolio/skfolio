@@ -241,16 +241,21 @@ class EntropyPooling(BasePrior):
               and SX5E increases by 150% (versus its prior)
 
     value_at_risk_views : list[str], optional
-        Views on asset Value-at-Risks (VaR).
+        Views on the Value-at-Risk (VaR) of individual assets. Targets must be
+        non-negative.
+
+        When several loss thresholds match the same confidence level,
+        :func:`~skfolio.measures.value_at_risk` reports the lowest one. This can be
+        below the target even when the view is satisfied.
 
         For example:
 
-            * `"SPX >= 0.03"` --> SPX VaR is greater than 3%
-            * `"SX5E == 1.5 * prior(SX5E)"` --> SX5E VaR increases by 150% (versus its prior)
+            * `"SPX >= 0.03"` sets a lower bound of 3% on SPX VaR.
+            * `"SX5E == 1.5 * prior(SX5E)"` targets 1.5 times the prior SX5E VaR.
 
     cvar_views : list[str], optional
         Views on asset Conditional Value-at-Risks (CVaR).
-        It only supports equalities.
+        Only one equality per asset is supported.
 
         For example:
 
@@ -755,7 +760,19 @@ class EntropyPooling(BasePrior):
         self._fix_variance(fix=fix, mean=mean, variance=variance)
 
     def _add_value_at_risk_views(self) -> None:
-        """Add Value-at-Risk (VaR) view constraints to the optimization problem."""
+        r"""Add Value-at-Risk (VaR) view constraints to the optimization problem.
+
+        For an asset loss :math:`L`, a target :math:`v` and a confidence level
+        :math:`\beta`, an upper bound requires :math:`P(L > v) \leq 1 - \beta` and a
+        lower bound requires :math:`P(L \geq v) \geq 1 - \beta`. An equality requires
+        both conditions.
+
+        Raises
+        ------
+        ValueError
+            If a view does not specify exactly one asset, has a negative target or
+            requires a loss larger than the worst observed loss.
+        """
         if self.value_at_risk_views is None:
             return
 
@@ -763,37 +780,56 @@ class EntropyPooling(BasePrior):
             measure=ExtraRiskMeasure.VALUE_AT_RISK
         )
 
-        if (a_eq.size != 0 and np.any(np.count_nonzero(a_eq, axis=1) != 1)) or (
-            a_ineq.size != 0 and np.any(np.count_nonzero(a_ineq, axis=1) != 1)
-        ):
-            raise ValueError(
-                "You cannot mix multiple assets in a single Value-at-Risk view."
-            )
-
-        if np.any(b_eq < 0) | np.any(a_ineq * b_ineq[:, np.newaxis] < 0):
-            raise ValueError("Value-at-Risk views must be strictly positive.")
-
-        n_observations, _ = self._returns.shape
-
-        for a, b, name in [(a_eq, b_eq, "equality"), (a_ineq, b_ineq, "inequality")]:
+        tail_probability = 1 - self.value_at_risk_beta
+        for a, b, equality in [(a_eq, b_eq, True), (a_ineq, b_ineq, False)]:
             for ai, bi in zip(a, b, strict=True):
-                idx = np.where(self._returns[:, ai.astype(bool)].flatten() <= -abs(bi))[
-                    0
-                ]
-                if idx.size == 0:
+                assets = np.flatnonzero(ai)
+                if assets.size != 1:
                     raise ValueError(
-                        f"The Value-at-Risk view of {bi:0.3%} is excessively extreme. "
+                        "You cannot mix multiple assets in a single Value-at-Risk view."
+                    )
+                asset = assets[0]
+                coefficient = ai[asset]
+                target = bi / coefficient
+                if target < 0:
+                    raise ValueError("Value-at-Risk views must be non-negative.")
+
+                # Dividing by the coefficient can round the target just above or below
+                # an observed loss.
+                tolerance = 4 * np.finfo(float).eps * target
+                losses = -self._returns[:, asset]
+                above = losses > target + tolerance
+                at_or_above = losses >= target - tolerance
+                if (equality or coefficient < 0) and not np.any(at_or_above):
+                    raise ValueError(
+                        f"The Value-at-Risk view of {target:0.3%} is excessively extreme. "
                         "Consider lowering the view or adjusting your prior "
                         "distribution to include more extreme values."
                     )
-                sign = 1 if name == "equality" or bi > 0 else -1
-                ai = np.zeros(n_observations)
-                ai[idx] = 1.0
-                self._add_constraint(
-                    a=sign * ai.reshape(-1, 1),
-                    b=sign * np.array([1 - self.value_at_risk_beta]),
-                    name=name,
-                )
+
+                # At a tie, only part of the probability at the target may belong to the
+                # tail. Without ties, the two bounds reduce to one equality.
+                if equality and np.array_equal(above, at_or_above):
+                    self._add_constraint(
+                        a=above[:, np.newaxis].astype(float),
+                        b=np.array([tail_probability]),
+                        name="equality",
+                    )
+                    continue
+
+                if (equality or coefficient < 0) and not np.all(at_or_above):
+                    self._add_constraint(
+                        a=-1.0 * at_or_above[:, np.newaxis],
+                        b=np.array([-tail_probability]),
+                        name="inequality",
+                    )
+
+                if (equality or coefficient > 0) and np.any(above):
+                    self._add_constraint(
+                        a=above[:, np.newaxis].astype(float),
+                        b=np.array([tail_probability]),
+                        name="inequality",
+                    )
 
     def _add_correlation_views(self, mean: FloatArray, variance: FloatArray) -> None:
         """Add correlation view constraints to the optimization problem.
@@ -897,12 +933,16 @@ class EntropyPooling(BasePrior):
         if np.any(np.count_nonzero(a_eq, axis=1) != 1):
             raise ValueError("You cannot mix multiple assets in a single CVaR view")
 
-        if np.any(b_eq < 0):
+        rows, assets = np.nonzero(a_eq)
+        views = b_eq / a_eq[rows, assets]
+        if np.any(views < 0):
             raise ValueError("CVaR view must be strictly positive")
 
+        if np.unique(assets).size != assets.size:
+            raise ValueError("Only one CVaR view per asset is supported.")
+
         n_observations, _ = self._returns.shape
-        asset_returns = self._returns[:, np.where(a_eq.sum(axis=0) != 0)[0]].T
-        views = b_eq
+        asset_returns = self._returns[:, assets].T
         n_views = len(views)
 
         min_ret = -np.min(asset_returns, axis=1)
@@ -1407,8 +1447,8 @@ def _replace_prior_views(
         post_multiplier = float(match.group(3)) if match.group(3) else 1.0
         result_value = prior_values[asset] * pre_multiplier * post_multiplier
 
-        # Cast the float to a string making sure to use :16f to avoid scientific notation
-        return f"{result_value:.16f}".rstrip("0").rstrip(".")
+        # The equation parser needs decimal notation without rounding the prior value.
+        return np.format_float_positional(result_value, trim="-")
 
     new_views = [re.sub(pattern, repl, view) for view in views]
 
