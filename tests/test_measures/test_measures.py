@@ -1572,6 +1572,17 @@ def test_correlation_single_asset(sample_weight):
     np.testing.assert_allclose(result, [[1.0]])
 
 
+def test_correlation_ignores_zero_weight_rows_with_missing_returns():
+    returns = np.array([[0.01, 0.02], [np.nan, 0.03], [-0.02, 0.01], [0.0, -0.01]])
+    weights = np.array([1.0, 0.0, 2.0, 3.0])
+    keep = weights > 0
+
+    expected = skm.correlation(returns[keep], sample_weight=weights[keep])
+    np.testing.assert_allclose(
+        skm.correlation(returns, sample_weight=weights), expected
+    )
+
+
 def test_correlation_with_dominant_sample_weight():
     returns = np.array([[0.0, 0.0], [0.01, 0.02], [0.01, -0.02]])
     weights = np.array([1.0, 1e-18, 3e-18])
