@@ -875,6 +875,60 @@ class TestPredictedNaNHandling:
             assert "A4" in str(w[0].message)
         assert np.all(np.isfinite(result.total.vol))
 
+    @pytest.mark.parametrize("full_idio_covariance", [False, True])
+    @pytest.mark.parametrize(
+        "nan_input", ["loading_matrix", "single_loading", "idio_covariance", "idio_mu"]
+    )
+    def test_partially_nan_asset_has_zero_contribution(
+        self, base_model, nan_input, full_idio_covariance
+    ):
+        """NaN in a single input zeroes the whole contribution of the asset."""
+        inv = np.array([True, True, True, True, False])
+        idio_covariance = np.full((5, 5), 0.002)
+        np.fill_diagonal(idio_covariance, 0.01)
+        if not full_idio_covariance:
+            idio_covariance = np.diag(idio_covariance).copy()
+        base_model["weights"] = np.array([0.2, 0.3, 0.2, 0.2, 0.1])
+        base_model["loading_matrix"][4] = [0.8, -0.5]
+        base_model["idio_covariance"] = idio_covariance
+        base_model["idio_mu"][4] = 0.005
+
+        clean = {**base_model}
+        for name in ("weights", "loading_matrix", "idio_mu", "asset_names"):
+            clean[name] = base_model[name][inv]
+        clean["idio_covariance"] = (
+            idio_covariance[np.ix_(inv, inv)]
+            if full_idio_covariance
+            else idio_covariance[inv]
+        )
+        expected = predicted_factor_attribution(**clean, annualization_factor=1)
+
+        if nan_input == "single_loading":
+            base_model["loading_matrix"][4, 0] = np.nan
+        elif nan_input == "idio_covariance" and full_idio_covariance:
+            idio_covariance[4, 4] = np.nan
+        else:
+            base_model[nan_input][4] = np.nan
+        inputs = {name: np.copy(value) for name, value in base_model.items()}
+
+        with pytest.warns(UserWarning, match=r"non-zero weight.*A4"):
+            result = predicted_factor_attribution(**base_model, annualization_factor=1)
+
+        for component in ("systematic", "idio", "total"):
+            for attribute in ("vol", "mu"):
+                np.testing.assert_allclose(
+                    getattr(getattr(result, component), attribute),
+                    getattr(getattr(expected, component), attribute),
+                )
+        np.testing.assert_allclose(
+            result.assets.vol_contrib, [*expected.assets.vol_contrib, 0.0]
+        )
+        np.testing.assert_allclose(
+            result.assets.mu_contrib, [*expected.assets.mu_contrib, 0.0]
+        )
+        for name, value in inputs.items():
+            np.testing.assert_array_equal(base_model[name], value)
+
     # --- Zero-weight NaN assets: valid, decomposition exact ---
 
     def test_nan_assets_with_zero_weight_decomposition(self, base_model):
