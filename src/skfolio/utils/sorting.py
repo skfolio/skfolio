@@ -19,8 +19,9 @@ def dominate(fitness_1: FloatArray, fitness_2: FloatArray) -> bool:
     """Compute the domination of two fitness arrays.
 
     Domination of `fitness_1` over `fitness_2` means that each objective (value) of
-    `fitness_1` is not strictly worse than the corresponding objective of `fitness_2`
-    and at least one objective is strictly better.
+    `fitness_1` is greater than or equal to the corresponding objective of `fitness_2`
+    and at least one objective is strictly greater. If either array contains NaN,
+    the two arrays are incomparable and neither dominates the other.
 
     Parameters
     ----------
@@ -41,7 +42,7 @@ def dominate(fitness_1: FloatArray, fitness_2: FloatArray) -> bool:
     for self_value, other_value in zip(fitness_1, fitness_2, strict=True):
         if self_value > other_value:
             not_equal = True
-        elif self_value < other_value:
+        elif self_value != other_value:
             return False
     return not_equal
 
@@ -51,7 +52,8 @@ def non_dominated_sort(
 ) -> list[list[int]]:
     """Fast non-dominated sorting.
 
-    Sort the fitnesses into different non-domination levels.
+    Sort the fitnesses into different non-domination levels. Fitness arrays
+    containing NaN are incomparable and belong to the first front.
     Complexity O(MN^2) where M is the number of objectives and N the number of
     portfolios.
 
