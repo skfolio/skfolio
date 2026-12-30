@@ -105,15 +105,14 @@ def prices_to_returns(
     # Drop column if all its values are missing, before dropping rows. Otherwise, a
     # single all-missing column would drop every row.
     df = df.dropna(axis=1, how="all")
-    # X occupies the first n_assets columns of df
-    n_assets = sum(x in df.columns for x in X.columns)
 
     # Remove observations whose missing asset prices exceed the threshold.
-    # X occupies the first n_assets columns, so missing values in y are excluded.
     if nan_threshold is not None:
         nan_threshold = float(nan_threshold)
         if not 0 < nan_threshold <= 1:
             raise ValueError("`nan_threshold` must be between 0 and 1")
+        # Count surviving columns, even when a dropped asset shares a label.
+        n_assets = df.columns.isin(X.columns).sum()
         # Divide the count instead of multiplying the threshold: 100 * 0.29 < 29 in
         # floating point, which would drop observations exactly at the threshold.
         missing_share = df.iloc[:, :n_assets].isna().sum(axis=1) / n_assets
@@ -142,6 +141,7 @@ def prices_to_returns(
     if y is None:
         return all_returns
 
-    returns = all_returns[[x for x in X.columns if x in df.columns]]
-    factor_returns = all_returns[[x for x in y.columns if x in df.columns]]
-    return returns, factor_returns
+    # The join requires disjoint labels across X and y. Select each surviving
+    # column once, including repeated labels within either input.
+    assets = all_returns.columns.isin(X.columns)
+    return all_returns.iloc[:, assets], all_returns.iloc[:, ~assets]

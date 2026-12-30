@@ -209,6 +209,28 @@ def test_returns_drops_column_emptied_by_nan_threshold():
     pd.testing.assert_frame_equal(X, expected)
 
 
+def test_returns_preserves_repeated_asset_and_factor_columns():
+    prices = pd.DataFrame([[10, 20], [11, 18], [22, 27]], columns=["A", "A"])
+    factors = pd.DataFrame([[4, 8], [6, 4], [9, 6]], columns=["F", "F"])
+
+    X, y = prices_to_returns(prices, factors)
+
+    pd.testing.assert_frame_equal(X, prices_to_returns(prices))
+    pd.testing.assert_frame_equal(y, prices_to_returns(factors))
+
+
+def test_returns_excludes_factors_after_dropping_a_repeated_asset():
+    prices = pd.DataFrame(
+        [[10, np.nan], [11, np.nan], [22, np.nan]], columns=["A", "A"]
+    )
+    factors = pd.DataFrame({"F": [4, np.nan, 6]})
+
+    X, y = prices_to_returns(prices, factors, nan_threshold=0.25)
+
+    pd.testing.assert_frame_equal(X, prices_to_returns(prices.iloc[:, :1]))
+    pd.testing.assert_frame_equal(y, prices_to_returns(factors))
+
+
 def test_returns_drops_all_nan_factor_column():
     index = pd.date_range("2026-01-01", periods=5)
     prices = pd.DataFrame(
