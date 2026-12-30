@@ -1790,3 +1790,25 @@ class TestMarketReturns:
                 np.ones((2, 2)),
                 estimation_mask=np.ones((2, 1), dtype=bool),
             )
+
+
+@pytest.mark.parametrize(
+    ("corr", "std"),
+    [
+        (np.eye(3), np.array([0.2])),
+        (np.eye(1), np.array([0.2, 0.3])),
+        (np.ones((1, 3)), np.array([0.2, 0.3, 0.4])),
+    ],
+)
+def test_corr_to_cov_rejects_incompatible_shapes(corr, std):
+    with pytest.raises(ValueError):
+        corr_to_cov(corr, std)
+
+
+def test_corr_to_cov_valid_inputs():
+    corr = np.array([[1.0, 0.5], [0.5, 1.0]])
+    std = np.array([0.2, 0.3])
+
+    expected = np.array([[0.04, 0.03], [0.03, 0.09]])
+
+    assert_allclose(corr_to_cov(corr, std), expected)

@@ -510,6 +510,8 @@ def corr_to_cov(corr: FloatArray, std: FloatArray) -> FloatArray:
         raise ValueError(f"`std` must be a 1D array, got a {std.ndim}D array")
     if corr.ndim != 2:
         raise ValueError(f"`corr` must be a 2D array, got a {corr.ndim}D array")
+    if corr.shape != (std.size, std.size):
+        raise ValueError("`corr` must be square and match the size of `std`")
     cov = corr * std * std[:, None]
     return cov
 
