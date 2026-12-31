@@ -185,7 +185,10 @@ def online_predict(
         recurring rebalancing constraints. The first portfolio is included in the
         result. The regular optimizer parameters are restored before the next online
         update. For a collection of `(name, estimator)` pairs, these settings apply to
-        every estimator.
+        every estimator. For online portfolio optimizers, set parameters that
+        initialize the algorithm or fitted prior (such as `update_mode`, `window`
+        and `prior_estimator`) on the estimator itself. The learning rate can be
+        overridden for entry.
 
     n_jobs : int, optional
         The number of jobs to run in parallel.
@@ -472,7 +475,8 @@ def online_score(
         predicted weights. For example, the entry rebalancing can relax `max_turnover`
         or use lower `transaction_costs` to avoid a slow ramp from cash caused by
         recurring rebalancing constraints. The regular optimizer parameters are
-        restored before the next online update.
+        restored before the next online update. The same restrictions on
+        algorithm and prior parameters as in `online_predict` apply.
 
     Returns
     -------
@@ -606,6 +610,7 @@ def _online_walk_forward(
     reduce_test: bool = False,
     refit_last: bool = False,
     requires_row_aligned_holdings: bool = False,
+    regular_params: dict | None = None,
 ) -> Generator[slice, None, None]:
     """Walk-forward generator shared by :func:`online_predict` and
     :func:`online_score`.
@@ -661,6 +666,10 @@ def _online_walk_forward(
     requires_row_aligned_holdings : bool, default=False
         Whether regular updates depend on turnover constraints or transaction costs.
         This must reflect the regular settings before any entry overrides.
+
+    regular_params : dict, optional
+        Original settings to restore after entry. The learner can use these to
+        retain history required for later decisions during warmup.
 
     Yields
     ------
@@ -749,7 +758,7 @@ def _online_walk_forward(
     initial_train = splits[0][0]
     warmup_slice = slice(int(initial_train[0]), int(initial_train[-1]) + 1)
     warmup_context = getattr(estimator, "_warmup_context", nullcontext)
-    with warmup_context():
+    with warmup_context(regular_params):
         fit_single_estimator(
             estimator,
             X,
@@ -854,6 +863,7 @@ def _online_predict(
             reduce_test=reduce_test,
             refit_last=refit_last,
             requires_row_aligned_holdings=requires_row_aligned_holdings,
+            regular_params=original_params,
         ):
             portfolio = estimator.predict(X[test_slice])  # ty: ignore[invalid-argument-type, not-subscriptable]
             if needs_prev_weights and isinstance(portfolio, Population):

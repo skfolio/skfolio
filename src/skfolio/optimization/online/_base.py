@@ -313,6 +313,17 @@ class BaseOnlineOptimization(BaseOptimization, OnlineParameterConstraintsMixin):
         self._t: int = 0
         self._previous_target_: np.ndarray | None = None
 
+    @property
+    def previous_weights(self) -> skt.MultiInput | None:
+        """Explicit entry holdings, independent of any completed evaluation."""
+        return self._previous_weights
+
+    @previous_weights.setter
+    def previous_weights(self, value: skt.MultiInput | None) -> None:
+        """Explicitly supplied holdings supersede the last execution snapshot."""
+        self._previous_weights = value
+        self._continuation_weights: np.ndarray | None = None
+
     def _validate_constraint_domain(self, n_assets: int) -> None:
         """Validate rates and bounds before consuming any observations."""
         self._validate_cost_rates()
@@ -452,10 +463,15 @@ class BaseOnlineOptimization(BaseOptimization, OnlineParameterConstraintsMixin):
         tracking_X = self.X_tracking
         tracking_y = self.tracking_error_benchmark
         tracking_cap = self.max_tracking_error
-        if hasattr(self, "_tracking_returns_"):
-            tracking_X = self._tracking_returns_.array
-            tracking_y = self._tracking_benchmark_.array
-            if len(self._tracking_returns_) < 2:
+        if tracking_cap is not None and tracking_X is None and tracking_y is None:
+            # There is no causal tracking constraint at entry or after one row.
+            if (
+                hasattr(self, "_tracking_returns_")
+                and len(self._tracking_returns_) >= 2
+            ):
+                tracking_X = self._tracking_returns_.array
+                tracking_y = self._tracking_benchmark_.array
+            else:
                 tracking_cap = None
         projection_config = ProjectionConfig(
             lower=self._clean_input(
@@ -625,7 +641,7 @@ class BaseOnlineOptimization(BaseOptimization, OnlineParameterConstraintsMixin):
         if y is not None and (np.ndim(y) == 0 or np.shape(y)[0] != len(returns)):
             raise ValueError("y must have one row per return observation")
         benchmark = None
-        if self.max_tracking_error is not None:
+        if self.max_tracking_error is not None or getattr(self, "_track_warmup", False):
             if self.X_tracking is not None or self.tracking_error_benchmark is not None:
                 if y is not None:
                     raise ValueError("Use y or static tracking inputs, not both")
@@ -674,6 +690,8 @@ class BaseOnlineOptimization(BaseOptimization, OnlineParameterConstraintsMixin):
             )
         if self.prior_estimator is not None:
             _check_method_params(X=returns, params=routed.prior_estimator.partial_fit)
+        # Learning an observation is not an execution of the previous target.
+        self._continuation_weights = None
         target_list = []
         try:
             for i, row in enumerate(1.0 + returns):
@@ -761,14 +779,42 @@ class BaseOnlineOptimization(BaseOptimization, OnlineParameterConstraintsMixin):
         self._weight_history_buffer_.append(history)
 
     @contextmanager
-    def _warmup_context(self) -> Generator[None, None, None]:
-        """Mark historical rows as learning-only until the final entry decision."""
+    def _warmup_context(
+        self, regular_params: dict | None = None
+    ) -> Generator[None, None, None]:
+        """Learn from historical rows and preserve data required after entry."""
+        # Restoring these parameters cannot undo initialization of the
+        # optimizer, predictor or fitted prior from the warmup observations.
+        fixed = {
+            "adagrad_eps",
+            "aggressiveness",
+            "epsilon",
+            "prior_estimator",
+            "update_mode",
+            "variant",
+            "window",
+        }
+        unsupported = [
+            name for name in regular_params or {} if name.partition("__")[0] in fixed
+        ]
+        if unsupported:
+            raise ValueError(
+                f"`entry_rebalancing_params` cannot temporarily override {unsupported}. "
+                "Set these parameters on the estimator before fitting."
+            )
         old = getattr(self, "_in_warmup", False)
+        old_tracking = getattr(self, "_track_warmup", False)
         self._in_warmup = True
+        # A temporary relaxation changes the entry limit, not the sample used
+        # for the next tracking decision.
+        self._track_warmup = (regular_params or {}).get(
+            "max_tracking_error"
+        ) is not None
         try:
             yield
         finally:
             self._in_warmup = old
+            self._track_warmup = old_tracking
 
     def get_metadata_routing(self) -> skm.MetadataRouter:
         """Route both entry points to the prior's incremental update method."""
@@ -789,6 +835,7 @@ class BaseOnlineOptimization(BaseOptimization, OnlineParameterConstraintsMixin):
             if name.endswith("_") and not name.startswith("__"):
                 delattr(self, name)
         self._needs_reset = False
+        self._continuation_weights = None
         self._prior_warmup = False
         self._weights_initialized = False
         self._is_initialized = False
@@ -932,17 +979,24 @@ class BaseOnlineOptimization(BaseOptimization, OnlineParameterConstraintsMixin):
         previous = self.previous_weights
         try:
             self._initialize_for_evaluation(X)
-            return _continue_online_predict(self, X, y, refit_last=True)
+            path = _continue_online_predict(self, X, y, refit_last=True)
         except Exception:
             self._needs_reset = True
             raise
         finally:
             self.previous_weights = previous
+        self._continuation_weights = path[-1].ending_weights.copy()
+        return path
 
     def predict_online(
         self, X: npt.ArrayLike, y: npt.ArrayLike | None = None
     ) -> MultiPeriodPortfolio:
-        """Continue evaluation on a fitted copy through common model selection."""
+        """Continue evaluation on a fitted copy through common model selection.
+
+        After ``fit_predict``, resume from the last portfolio's ending holdings.
+        Setting ``previous_weights`` explicitly or learning new observations
+        outside evaluation replaces that execution context.
+        """
         from skfolio.model_selection._online._validation import _continue_online_predict
 
         check_is_fitted(self, "weights_")
@@ -950,4 +1004,7 @@ class BaseOnlineOptimization(BaseOptimization, OnlineParameterConstraintsMixin):
             raise RuntimeError(
                 "A previous update failed; call fit to reset before reuse"
             )
-        return _continue_online_predict(deepcopy(self), X, y, refit_last=False)
+        model = deepcopy(self)
+        if model._continuation_weights is not None:
+            model.previous_weights = model._continuation_weights
+        return _continue_online_predict(model, X, y, refit_last=False)

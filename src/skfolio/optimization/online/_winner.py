@@ -547,6 +547,31 @@ class FollowTheWinner(BaseOnlineOptimization):
         self._foco_engine: FirstOrderOCO | SwordMeta | None = None
         self.cumulative_loss_: float = 0.0
 
+    def _resolve_learning_rate(self, num_assets: int) -> float | Callable[[int], float]:
+        """Resolve the current step size without resetting accumulated gradients."""
+        self._engine_learning_rate = self.learning_rate
+        if not isinstance(self.learning_rate, str):
+            return self.learning_rate
+        return get_auto_learning_rate(
+            strategy=self.strategy,
+            n_assets=num_assets,
+            min_weights=self._clean_input(
+                value=self.min_weights,
+                n_assets=num_assets,
+                fill_value=0.0,
+                name="min_weights",
+            ),
+            max_weights=self._clean_input(
+                value=self.max_weights,
+                n_assets=num_assets,
+                fill_value=1.0,
+                name="max_weights",
+            ),
+            budget=1.0 if self.budget is None else self.budget,
+            objective=self.objective,
+            scale=self.learning_rate_scale,
+        )
+
     def _ensure_initialized(self, gross_relatives: np.ndarray) -> None:
         """Initialize the numerical kernel and refresh decision constraints."""
         num_assets = int(gross_relatives.shape[0])
@@ -573,6 +598,15 @@ class FollowTheWinner(BaseOnlineOptimization):
         self._projector = self._initialize_projector()
         if self._foco_engine is not None:
             self._foco_engine.projector = self._projector
+            # Entry rebalancing can temporarily override the learning rate.
+            if self._engine_learning_rate != self.learning_rate:
+                rate = self._resolve_learning_rate(num_assets)
+                if isinstance(self._foco_engine, FirstOrderOCO):
+                    self._foco_engine.eta = rate
+                else:
+                    self._foco_engine.eta_meta = rate
+                    for expert in self._foco_engine.experts:
+                        expert.eta = rate
 
         # Initialize objective function
         if not hasattr(self, "_objective_fn"):
@@ -584,32 +618,7 @@ class FollowTheWinner(BaseOnlineOptimization):
             mirror_map: BaseMirrorMap | None = None
             predictor: Predictor | None = None
 
-            # Resolve learning rate if "auto"
-            effective_learning_rate = self.learning_rate
-            if self.learning_rate == "auto":
-                effective_learning_rate = get_auto_learning_rate(
-                    strategy=self.strategy,
-                    n_assets=num_assets,
-                    min_weights=self._clean_input(
-                        value=self.min_weights,
-                        n_assets=num_assets,
-                        fill_value=0.0,
-                        name="min_weights",
-                    ),
-                    max_weights=self._clean_input(
-                        value=self.max_weights,
-                        n_assets=num_assets,
-                        fill_value=1.0,
-                        name="max_weights",
-                    ),
-                    budget=1.0 if self.budget is None else self.budget,
-                    objective=self.objective,  # pass enum directly
-                    gradient_bound=None,  # use automatic estimation
-                    historical_returns=None,  # no historical data at init
-                    scale=self.learning_rate_scale,
-                )
-
-            assert not isinstance(effective_learning_rate, str)
+            effective_learning_rate = self._resolve_learning_rate(num_assets)
             match self.grad_predictor:
                 case "last":
                     predictor = LastGradPredictor()
