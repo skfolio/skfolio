@@ -345,11 +345,10 @@ class EntropyMirrorMap(BaseMirrorMap):
     """Entropy mirror map for Entropic Mirror Descent."""
 
     def grad_psi(self, w: np.ndarray) -> np.ndarray:
-        # Using log(w) directly as per existing EntropicMirrorDescent implementation
-        # This corresponds to a potential function that is slightly different from
-        # standard Shannon entropy but results in the multiplicative update rule.
         """Map primal weights into dual coordinates using this potential."""
-        return np.log(np.maximum(w, 1e-16)) + 1
+        # A boundary weight (or negative solver roundoff) needs a finite dual
+        # value. Preserve every positive weight to keep the true log odds.
+        return np.log(np.where(w <= 0.0, 1e-16, w)) + 1
 
     def grad_psi_star(self, z: np.ndarray) -> np.ndarray:
         # The dual-to-primal mapping for entropy is the softmax function.

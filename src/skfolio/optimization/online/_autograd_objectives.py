@@ -154,15 +154,14 @@ def _log_wealth_gross_returns(
 def _analytical_log_wealth_gradient(
     weights: np.ndarray, net_returns: np.ndarray, **kwargs: Any
 ) -> np.ndarray:
-    """Analytical gradient of log-wealth: ∇_w (-log(1 + w^T r)) = -r / (1 + w^T r).
+    """Differentiate the negative sum of log portfolio gross returns.
 
     Parameters
     ----------
     weights : ndarray of shape (n_assets,)
         Portfolio weights.
-    net_returns : ndarray of shape (n_assets,)
-        Net returns of assets (single observation). LOG_WEALTH is a per-observation
-        measure and is excluded from automatic 2D reshaping.
+    net_returns : ndarray of shape (n_assets,) or (n_observations, n_assets)
+        Asset returns for a single observation or a block of observations.
     **kwargs
         Unused, included for signature consistency.
 
@@ -171,8 +170,10 @@ def _analytical_log_wealth_gradient(
     ndarray of shape (n_assets,)
         Gradient vector.
     """
-    gross_return = _log_wealth_gross_returns(weights, net_returns)
-    return -net_returns / gross_return
+    gross_returns = _log_wealth_gross_returns(weights, net_returns)
+    if net_returns.ndim == 1:
+        return -net_returns / gross_returns
+    return -(net_returns.T @ (1.0 / gross_returns))
 
 
 def _analytical_mean_gradient(

@@ -279,6 +279,27 @@ class AutoProjector(BaseProjector):
         if type(mirror) is EuclideanMirrorMap:
             return self.project(dual)
         config = self.config
+        if (
+            type(mirror) is AdaptiveMahalanobisMap
+            and not self._needs_cvx()
+            and config.max_turnover is None
+        ):
+            # A small regularizer makes solver tolerances large relative to
+            # the objective, even when the exact optimum is the current holding.
+            ones = np.ones_like(dual)
+            diagonal = (
+                mirror.grad_psi(ones)
+                if gradient is None
+                else mirror.grad_psi_after(ones, gradient)
+            )
+            if np.all(diagonal > 0):
+                return project_box_and_sum(
+                    y=dual,
+                    lower=config.lower,
+                    upper=config.upper,
+                    budget=config.budget,
+                    diagonal=diagonal,
+                )
         potential = mirror_potential(mirror, len(dual), gradient)
         if (
             isinstance(mirror, EntropyMirrorMap)
@@ -338,6 +359,8 @@ def project_box_and_sum(
     budget: float | None = 1.0,
     tol: float = 1e-12,
     max_iter: int = 100,
+    *,
+    diagonal: np.ndarray | None = None,
 ) -> np.ndarray:
     """
     Project onto box with budget equality using bisection.
@@ -345,12 +368,12 @@ def project_box_and_sum(
     Projects a vector ``y`` onto the set
     ``{ w ∈ R^n | sum(w) = budget, lower ≤ w ≤ upper }``
     via a 1D bisection on a dual parameter ``theta`` such that
-    ``w = clip(y - theta, lower, upper)`` satisfies the budget.
+    ``w = clip((y - theta) / diagonal, lower, upper)`` satisfies the budget.
 
     Parameters
     ----------
     y : ArrayLike of shape (n,)
-        Raw weights to be projected.
+        Raw weights, or the dual vector when a diagonal is supplied.
     lower : ArrayLike or float
         Lower bounds per coordinate (broadcasted if float).
     upper : ArrayLike or float
@@ -361,6 +384,8 @@ def project_box_and_sum(
         Tolerance on the budget equality.
     max_iter : int, default=100
         Maximum bisection iterations.
+    diagonal : ndarray of shape (n,), optional
+        Positive diagonal of the quadratic potential. Defaults to unit curvature.
 
     Returns
     -------
@@ -381,8 +406,14 @@ def project_box_and_sum(
         raise ValueError("Candidate weights and bounds must be finite")
     if np.any(lo_arr > up_arr):
         raise ValueError("Lower bounds exceed upper bounds")
+    if diagonal is not None and (
+        not np.isfinite(diagonal).all() or np.any(diagonal <= 0)
+    ):
+        raise ValueError("Diagonal curvature must be finite and positive")
+    curvature = 1.0 if diagonal is None else diagonal
+    center = np.clip(y_arr / curvature, lo_arr, up_arr)
     if budget is None:
-        return np.clip(y_arr, lo_arr, up_arr)
+        return center
 
     low_sum = float(np.sum(lo_arr))
     up_sum = float(np.sum(up_arr))
@@ -390,12 +421,14 @@ def project_box_and_sum(
     if b < low_sum - 1e-15 or b > up_sum + 1e-15:
         raise ValueError("Budget is infeasible under the supplied bounds")
 
-    lo = float(np.min(y_arr - up_arr)) - 1.0
-    hi = float(np.max(y_arr - lo_arr)) + 1.0
+    if abs(float(np.sum(center)) - b) <= tol:
+        return center
+    lo = float(np.min(y_arr - curvature * up_arr))
+    hi = float(np.max(y_arr - curvature * lo_arr))
 
     for _ in range(max_iter):
         mid = 0.5 * (lo + hi)
-        w = np.clip(y_arr - mid, lo_arr, up_arr)
+        w = np.clip((y_arr - mid) / curvature, lo_arr, up_arr)
         s = float(np.sum(w))
         if abs(s - b) <= tol:
             return w
@@ -403,7 +436,7 @@ def project_box_and_sum(
             lo = mid
         else:
             hi = mid
-    return np.clip(y_arr - 0.5 * (lo + hi), lo_arr, up_arr)
+    return np.clip((y_arr - 0.5 * (lo + hi)) / curvature, lo_arr, up_arr)
 
 
 def _validate_constraint_inputs(
