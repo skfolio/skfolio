@@ -58,6 +58,8 @@ class ProjectionConfig:
         Budget bounds (mutually exclusive with equality `budget`).
     max_short, max_long : float or None
         Aggregate short/long caps.
+    assets_names : ndarray of str, optional
+        DataFrame asset names available alongside array-based group labels.
     groups, linear_constraints, left_inequality, right_inequality : array-like or None
         Rich linear/group constraints.
     X_tracking, tracking_error_benchmark, max_tracking_error : array-like or None
@@ -109,6 +111,7 @@ class ProjectionConfig:
     add_constraints: skt.ConstraintFunction | None = None
     constraint_estimator: object | None = None
     strict_linear_constraints: bool = True
+    assets_names: skt.StrArray | None = None
 
 
 class BaseProjector:
@@ -196,6 +199,7 @@ class ConvexProjector(_ConfiguredProjector):
             max_short=self.config.max_short,
             max_long=self.config.max_long,
             groups=self.config.groups,
+            assets_names=self.config.assets_names,
             linear_constraints=self.config.linear_constraints,
             return_distribution=self.config.return_distribution,
             distribution_config=self.config.distribution_config,
@@ -570,6 +574,7 @@ def project_convex(
     add_constraints: skt.ConstraintFunction | None = None,
     constraint_estimator: object | None = None,
     strict_linear_constraints: bool = True,
+    assets_names: skt.StrArray | None = None,
 ) -> np.ndarray:
     r"""
     Convex projection with advanced constraints using cvxpy.
@@ -623,6 +628,7 @@ def project_convex(
         factor=1.0,
         linear_constraints=linear_constraints,
         groups=None if groups is None else np.asarray(groups),
+        assets_names=assets_names,
         return_distribution=return_distribution,
         raise_if_group_missing=strict_linear_constraints,
     )

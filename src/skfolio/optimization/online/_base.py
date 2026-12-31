@@ -97,6 +97,7 @@ class BaseOnlineOptimization(BaseOptimization, OnlineParameterConstraintsMixin):
         Fixed covariance matrix for a risk constraint; exclusive with prior_estimator.
     max_variance : float, optional
         Maximum portfolio variance using fixed or causal prior covariance.
+        With a causal prior, use online_predict with a warmup period before trading.
     min_return : float, optional
         Minimum expected return after costs and fees, using a causal prior.
     max_standard_deviation : float, optional
@@ -313,7 +314,8 @@ class BaseOnlineOptimization(BaseOptimization, OnlineParameterConstraintsMixin):
         self._previous_target_: np.ndarray | None = None
 
     def _validate_constraint_domain(self, n_assets: int) -> None:
-        """Apply the same long-only domain to scalar, array and named bounds."""
+        """Validate rates and bounds before consuming any observations."""
+        self._validate_cost_rates()
         bounds = []
         for name, default in (("min_weights", 0.0), ("max_weights", 1.0)):
             raw = getattr(self, name)
@@ -343,6 +345,25 @@ class BaseOnlineOptimization(BaseOptimization, OnlineParameterConstraintsMixin):
             value = getattr(self, name)
             if value is not None and (not np.isfinite(value) or value < 0):
                 raise ValueError(f"{name} must be finite and nonnegative, or None")
+
+    def _validate_prior(self) -> None:
+        """Check the covariance source before learning or executing a target."""
+        if self.prior_estimator is not None and self.covariance is not None:
+            raise ValueError("Use prior_estimator or covariance, not both")
+        if self.prior_estimator is not None and not callable(
+            getattr(self.prior_estimator, "partial_fit", None)
+        ):
+            raise TypeError(
+                "prior_estimator must implement partial_fit for causal updates"
+            )
+        if (
+            self.max_variance is not None
+            and self.prior_estimator is None
+            and self.covariance is None
+        ):
+            raise ValueError(
+                "max_variance requires covariance or a causal prior_estimator"
+            )
 
     def _distribution_config(self) -> DistributionConstraintConfig | None:
         """Collect distribution limits without consuming observations."""
@@ -386,8 +407,6 @@ class BaseOnlineOptimization(BaseOptimization, OnlineParameterConstraintsMixin):
                 assets_names=names,
                 name="groups",
             )
-        elif names is not None and self.linear_constraints is not None:
-            groups = np.asarray([names])
         distribution = (
             self.prior_estimator_.return_distribution_
             if hasattr(self, "prior_estimator_")
@@ -408,23 +427,13 @@ class BaseOnlineOptimization(BaseOptimization, OnlineParameterConstraintsMixin):
                         "The causal prior must be ready before an execution decision"
                     )
             else:
-                distribution_config.management_fees = self._clean_input(
-                    value=self.management_fees,
-                    n_assets=n_assets,
-                    fill_value=0.0,
-                    name="management_fees",
-                )
-                distribution_config.transaction_costs = (
-                    0.0
-                    if getattr(self, "_prior_warmup", False)
-                    else self._clean_input(
-                        value=self.transaction_costs,
-                        n_assets=n_assets,
-                        fill_value=0.0,
-                        name="transaction_costs",
-                    )
-                )
-                distribution_config.previous_weights = self._execution_anchor
+                # MeanRisk needs the original holdings and rates to include the
+                # cost of closing positions outside the current asset universe.
+                distribution_config.assets_names = names
+                distribution_config.management_fees = self.management_fees
+                if not getattr(self, "_prior_warmup", False):
+                    distribution_config.transaction_costs = self.transaction_costs
+                    distribution_config.previous_weights = self.previous_weights
         covariance = self.covariance
         if self.max_variance is not None and hasattr(self, "prior_estimator_"):
             distribution = self.prior_estimator_.return_distribution_
@@ -465,6 +474,8 @@ class BaseOnlineOptimization(BaseOptimization, OnlineParameterConstraintsMixin):
             min_budget=self.min_budget,
             max_budget=self.max_budget,
             groups=groups,
+            # Dictionary groups already include the asset names after alignment.
+            assets_names=None if isinstance(self.groups, dict) else names,
             threshold_long=(
                 None
                 if self.threshold_long is None
@@ -587,22 +598,7 @@ class BaseOnlineOptimization(BaseOptimization, OnlineParameterConstraintsMixin):
             raise ValueError(
                 "left_inequality and right_inequality must be provided together"
             )
-        if self.prior_estimator is not None and self.covariance is not None:
-            raise ValueError("Use prior_estimator or covariance, not both")
-        if self.prior_estimator is not None and not callable(
-            getattr(self.prior_estimator, "partial_fit", None)
-        ):
-            raise TypeError(
-                "prior_estimator must implement partial_fit for causal updates"
-            )
-        if (
-            self.max_variance is not None
-            and self.prior_estimator is None
-            and self.covariance is None
-        ):
-            raise ValueError(
-                "max_variance requires covariance or a causal prior_estimator"
-            )
+        self._validate_prior()
         metadata_params = dict(fit_params)
         if self.prior_estimator is not None and sample_weight is not None:
             metadata_params["sample_weight"] = sample_weight
@@ -816,26 +812,17 @@ class BaseOnlineOptimization(BaseOptimization, OnlineParameterConstraintsMixin):
         with self._warmup_context():
             return self.partial_fit(X, y, **fit_params)
 
-    def _clean_input(
-        self,
-        value: float | dict | npt.ArrayLike | None,
-        n_assets: int,
-        fill_value: float,
-        name: str,
-        *,
-        apply_investable_mask: bool = True,
-    ) -> float | np.ndarray:
-        """Use common asset alignment and validate per-period management fees."""
-        cleaned = super()._clean_input(
-            value=value,
-            n_assets=n_assets,
-            fill_value=fill_value,
-            name=name,
-            apply_investable_mask=apply_investable_mask,
-        )
-        if name == "management_fees" and np.any(np.asarray(cleaned) >= 1.0):
-            raise ValueError("All management_fees values must be < 1.0 per period")
-        return cleaned
+    def _validate_cost_rates(self) -> None:
+        """Check all rates before alignment can drop assets being liquidated."""
+        for name in ("transaction_costs", "management_fees"):
+            value = getattr(self, name)
+            rates = np.asarray(
+                list(value.values()) if isinstance(value, dict) else value, dtype=float
+            )
+            if not np.isfinite(rates).all() or np.any(rates < 0):
+                raise ValueError(f"{name} must contain finite nonnegative rates")
+            if name == "management_fees" and np.any(rates >= 1.0):
+                raise ValueError("All management_fees values must be < 1.0 per period")
 
     def _initialize_algorithm(self, n_assets: int) -> None:
         """Initialize numerical components without observing returns."""
@@ -858,6 +845,7 @@ class BaseOnlineOptimization(BaseOptimization, OnlineParameterConstraintsMixin):
                 "A previous update failed; call fit to reset before reuse"
             )
         check_is_fitted(self, "weights_")
+        self._validate_cost_rates()
         # The final evaluation row may never reach partial_fit. Validate values
         # here too, retaining the original input for names and portfolio metadata.
         returns = check_array(
@@ -872,15 +860,25 @@ class BaseOnlineOptimization(BaseOptimization, OnlineParameterConstraintsMixin):
             )
         portfolio = super().predict(X)
         assert isinstance(portfolio, Portfolio)
+        # A solvent target can still be wiped out by trading costs at entry.
+        realized = np.asarray(portfolio.returns, dtype=float)
+        if not np.isfinite(realized).all() or np.any(realized <= -1):
+            raise ValueError(
+                "Portfolio gross returns after costs must be finite and strictly positive"
+            )
         return portfolio
 
     def _initialize_for_evaluation(self, X: npt.ArrayLike) -> None:
         """Initialize before the first return without consuming that observation."""
-        if self._distribution_config() is not None:
-            raise ValueError(
-                "Distribution constraints require causal warmup; use online_predict with warmup_size"
-            )
         self._validate_params()
+        self._validate_prior()
+        if self._distribution_config() is not None or (
+            self.max_variance is not None and self.prior_estimator is not None
+        ):
+            raise ValueError(
+                "Prior-dependent risk or return constraints require causal warmup; "
+                "use online_predict with warmup_size"
+            )
         if (self.left_inequality is None) != (self.right_inequality is None):
             raise ValueError(
                 "left_inequality and right_inequality must be provided together"

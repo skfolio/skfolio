@@ -8,7 +8,9 @@ from dataclasses import dataclass, field
 import cvxpy as cp
 import numpy as np
 
+import skfolio.typing as skt
 from skfolio.measures import RiskMeasure
+from skfolio.optimization._base import _has_transaction_cost
 from skfolio.optimization.convex import MeanRisk
 from skfolio.prior import ReturnDistribution
 from skfolio.utils.tools import args_names
@@ -33,7 +35,7 @@ RISK_LIMITS = (
 
 @dataclass
 class DistributionConstraintConfig:
-    """Scalar limits and aligned cost inputs for one causal decision."""
+    """Scalar limits and original execution inputs for one causal decision."""
 
     min_return: float | None = None
     risk_limits: dict[RiskMeasure, float] = field(default_factory=dict)
@@ -43,9 +45,10 @@ class DistributionConstraintConfig:
     evar_beta: float = 0.95
     cdar_beta: float = 0.95
     edar_beta: float = 0.95
-    transaction_costs: float | np.ndarray = 0.0
-    management_fees: float | np.ndarray = 0.0
-    previous_weights: np.ndarray | None = None
+    transaction_costs: skt.MultiInput = 0.0
+    management_fees: skt.MultiInput = 0.0
+    previous_weights: skt.MultiInput | None = None
+    assets_names: skt.StrArray | None = None
 
     def validate(self) -> None:
         """Check scalar limits before constructing or updating an optimizer."""
@@ -106,7 +109,7 @@ def distribution_constraints(
             "Distribution constraints require a ready causal prior distribution"
         )
     if (
-        np.any(np.asarray(config.transaction_costs) != 0)
+        _has_transaction_cost(config.transaction_costs)
         and config.previous_weights is None
     ):
         raise ValueError("Cost-aware distribution constraints require previous_weights")
@@ -122,6 +125,8 @@ def distribution_constraints(
         cdar_beta=config.cdar_beta,
         edar_beta=config.edar_beta,
     )
+    if config.assets_names is not None:
+        context.feature_names_in_ = config.assets_names
     context._set_scale_constraints(default=1.0)
     factor = cp.Constant(1.0)
     constraints = []
