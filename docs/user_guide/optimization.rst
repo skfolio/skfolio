@@ -1300,6 +1300,9 @@ mean-reversion predictor and passive-aggressive strategy.
 :class:`~skfolio.optimization.online.PassiveAggressiveMeanReversion`
 exposes the PAMR kernel. PAMR uses the latest price relatives directly. Its ``variant`` selects the
 original update or linear/quadratic slack, controlled by ``aggressiveness``.
+Both mean-reversion margins include residual cash or borrowing at zero return.
+For example, with 25% in each of two assets returning 20% and -10%, the
+portfolio price relative is 1.025, including 50% in cash.
 
 ``fit(X)`` resets all learned state. ``partial_fit(X)`` continues, processing one
 row or a block sequentially. After observing row t, ``weights_`` is the target for
@@ -1313,13 +1316,18 @@ past prices; its predictor is neutral until that history is available.
 Algorithm state, statistical estimates and account holdings have separate owners.
 An optional ``prior_estimator`` must implement ``partial_fit``. It is cloned and
 updated once per observed row, with metadata sliced to that row. No prior is
-created by default. ``max_variance`` uses either this prior's covariance or a fixed
-``covariance``; gradient curvature is never interpreted as return covariance.
+created by default. A fixed ``covariance`` can enforce ``max_variance`` from the
+first trade. A prior-based variance limit requires historical warmup before
+execution. Each prior update constrains the next target and leaves the
+allocation used for the observed return unchanged.
 
 **Minimum return and distribution risk limits**
 
 ``min_return`` constrains expected return after transaction costs and management
-fees. In addition to ``max_variance``, online estimators support
+fees, including costs of liquidating named entry positions outside the current
+universe. Rates must be finite and nonnegative. Per-period management fees must
+be below one. Execution requires strictly positive wealth after costs.
+In addition to ``max_variance``, online estimators support
 ``max_standard_deviation``, ``max_semi_variance``, ``max_semi_deviation``,
 ``max_mean_absolute_deviation``, ``max_first_lower_partial_moment``,
 ``max_worst_realization``, ``max_cvar``, ``max_evar``, ``max_max_drawdown``,
@@ -1356,14 +1364,20 @@ at the second observation. Before then only the other configured constraints
 apply. Use at least two warmup observations before evaluating constrained targets.
 Block updates consume one row at a time, so future benchmark values cannot affect
 earlier targets. Tracking history is retained even with ``store_weights=False``
-and grows with the stream.
+or a temporarily disabled entry limit, and grows with the stream.
+Pass the same benchmark as ``y`` to ``regret`` for a tracked online strategy.
+The benchmark affects only the strategy. A static hindsight comparator must
+return a single vector of portfolio weights.
 
 Continuous projections use the selected ``solver`` and ``solver_params`` without
 retrying with another solver or dropping options. Solver errors retain their
 original cause; invalid options and modeling errors propagate directly.
 Continuous solutions require an optimal or optimal-inaccurate status and finite
-weights. CVXPY may warn for inaccurate solutions. Infeasible, unbounded and
-interrupted results are rejected even if the solver returns candidate weights.
+weights. Online projections and dynamic regret also check the returned primal
+values against the constraints with an absolute tolerance of 1e-6. Variance
+limits and their covariance matrices are scaled together before solving.
+CVXPY may warn for inaccurate solutions. Infeasible, unbounded and interrupted
+results are rejected even if the solver returns candidate weights.
 
 **Cardinality constraints**
 
@@ -1466,6 +1480,12 @@ is learning-only, and turnover applies to the final entry target. Outside warmup
 execution-constrained calls must contain one row. Diagnostic ``all_weights_`` is
 available with ``store_weights=True`` and is not a record of executed trades.
 The default is False to avoid accumulating unbounded target history.
+
+After ``fit_predict``, ``predict_online`` evaluates a copy from the last executed
+holdings. Assigning ``previous_weights`` explicitly or learning more observations
+outside evaluation clears this snapshot. Entry overrides can change the learning
+rate temporarily. Set the algorithm variant, its initialization parameters and
+the prior on the estimator itself before warmup.
 
 Current scope is a fixed asset universe, finite returns strictly greater than -1,
 and contiguous one-period evaluation. Larger windows and purged gaps raise.
