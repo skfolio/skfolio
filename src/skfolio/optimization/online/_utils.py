@@ -7,10 +7,41 @@
 
 from collections.abc import Callable
 
+import cvxpy as cp
 import numpy as np
 from numpy.typing import ArrayLike
+from scipy.special import rel_entr
 
 CLIP_EPSILON = 1e-12
+
+
+def check_primal_feasibility(
+    problem: cp.Problem, *, context: str, tolerance: float = 1e-6
+) -> None:
+    """Check returned primal values, including implicit variable domains."""
+    for variable in problem.variables():
+        value = variable.value
+        if value is None or not np.isfinite(np.asarray(value)).all():
+            raise RuntimeError(f"{context} has missing or nonfinite constraint values.")
+        if np.max(np.abs(value - variable.project(value))) > tolerance:
+            raise RuntimeError(f"{context} violates a variable domain constraint.")
+
+    for constraint in problem.constraints:
+        if isinstance(constraint, cp.ExpCone):
+            # CVXPY computes an exponential cone distance via a second solve.
+            # Test the closed cone directly in log space, including y == 0.
+            x, y, z = (np.asarray(arg.value, dtype=float) for arg in constraint.args)
+            residual = np.maximum.reduce(
+                [-y, -z, x + rel_entr(np.maximum(y, 0), np.maximum(z, 0) + tolerance)]
+            )
+        else:
+            residual = constraint.violation()
+        error = float(np.max(residual))
+        if not np.isfinite(error) or error > tolerance:
+            raise RuntimeError(
+                f"{context} violates a constraint (residual {error:.6g}, "
+                f"tolerance {tolerance:.6g})."
+            )
 
 
 def relatives_to_net(X: ArrayLike) -> np.ndarray:

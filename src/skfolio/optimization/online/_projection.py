@@ -40,6 +40,7 @@ from skfolio.optimization.online._mirror_maps import (
     EntropyMirrorMap,
     EuclideanMirrorMap,
 )
+from skfolio.optimization.online._utils import check_primal_feasibility
 from skfolio.prior import ReturnDistribution
 from skfolio.utils.tools import input_to_array
 
@@ -171,6 +172,7 @@ class FastProjector(_ConfiguredProjector):
             lower=0.0 if self.config.lower is None else self.config.lower,
             upper=1.0 if self.config.upper is None else self.config.upper,
             budget=self.config.budget,
+            solver_params=self.config.solver_params,
         )
 
 
@@ -480,6 +482,8 @@ def project_with_turnover(
     lower: ArrayLike | float | None = None,
     upper: ArrayLike | float | None = None,
     budget: float | None = 1.0,
+    *,
+    solver_params: dict[str, Any] | None = None,
 ) -> np.ndarray:
     """
     Project with box/budget and optional L1 turnover cap.
@@ -496,6 +500,8 @@ def project_with_turnover(
         Box bounds; broadcasted if float. Defaults to [0, 1].
     budget : float, default=1.0
         Target sum of weights.
+    solver_params : dict, optional
+        Solver and options for the joint projection when the turnover limit binds.
 
     Returns
     -------
@@ -537,6 +543,7 @@ def project_with_turnover(
         upper=u,
         previous_weights=prev,
         max_turnover=max_turnover,
+        solver_params=solver_params,
     )
 
 
@@ -608,9 +615,6 @@ def project_convex(
     u = _bound_array(upper, n_assets=n, default=1.0, name="upper_bounds")
 
     w = cp.Variable(n)
-    minimization = cp.Minimize(
-        0.5 * cp.sum_squares(w - w0) if objective is None else objective(w)
-    )
     constraints = weight_constraints(
         w=w,
         factor=1.0,
@@ -658,9 +662,12 @@ def project_convex(
             <= float(max_tracking_error)
         )
     if covariance is not None and variance_bound is not None:
-        # Variance-style bound alternative
+        # Express the quadratic and its limit in the same dimensionless
+        # units so absolute solver tolerances cannot swamp tiny variances.
         Sigma = np.asarray(covariance, dtype=float)
-        constraints.append(cp.quad_form(w, Sigma) <= float(variance_bound))
+        limit = float(variance_bound)
+        scale = max(float(np.max(np.abs(Sigma))), limit) or 1.0
+        constraints.append(cp.quad_form(w, Sigma / scale) <= limit / scale)
 
     if distribution_config is not None:
         constraints.extend(
@@ -714,6 +721,17 @@ def project_convex(
             raise ValueError("previous_weights must be finite and have shape (n,)")
         constraints.append(cp.norm1(w - w_prev) <= float(max_turnover))
 
+    if objective is not None:
+        loss = objective(w)
+    elif discrete:
+        # Preserve the nonnegative distance used for mixed-integer gap tests.
+        loss = 0.5 * cp.sum_squares(w - w0)
+    else:
+        # Drop the constant ||w0||² / 2. A large raw reversion step can otherwise
+        # dominate the relative gap while turnover is still infeasible.
+        loss = 0.5 * cp.sum_squares(w) - w0 @ w
+    minimization = cp.Minimize(loss)
+    prob = cp.Problem(minimization, constraints)
     # Zero turnover leaves a singleton feasible set. Preserve the supplied
     # holdings exactly instead of introducing solver-sized artificial trades.
     if (
@@ -725,18 +743,18 @@ def project_convex(
     ):
         anchor = np.asarray(previous_weights, dtype=float)
         w.value = anchor
-        if any(np.max(constraint.violation()) > 1e-10 for constraint in constraints):
-            raise RuntimeError(
-                "Convex projection failed: zero turnover holdings violate constraints."
-            )
+        check_primal_feasibility(
+            prob,
+            context="Convex projection failed: zero turnover holdings",
+            tolerance=1e-10,
+        )
         with np.errstate(divide="ignore", invalid="ignore"):
-            if not np.isfinite(minimization.value):
+            if not np.isfinite(np.asarray(minimization.value, dtype=float)).all():
                 raise RuntimeError(
                     "Convex projection failed: holdings lie outside the mirror domain."
                 )
         return anchor.copy()
 
-    prob = cp.Problem(minimization, constraints)
     if add_constraints is not None:
         if not prob.is_dcp():
             raise ValueError("add_constraints must define a convex DCP problem")
@@ -747,6 +765,10 @@ def project_convex(
     solver_params = {"solver": cp.CLARABEL, "verbose": False, **(solver_params or {})}
 
     if discrete:
+        if solver_params["solver"] == cp.SCIP:
+            # Use MeanRisk's precision for the mixed-integer quadratic problem.
+            solver_params.setdefault("numerics/feastol", 1e-8)
+            solver_params.setdefault("limits/gap", 1e-8)
         try:
             prob.solve(**solver_params)
         except cp.SolverError as err:
@@ -769,8 +791,10 @@ def project_convex(
                 f"Convex projection failed with solver {solver_params['solver']}: {prob.status}"
             )
 
-    if w.value is None or not np.isfinite(w.value).all():
+    if w.value is None or not np.isfinite(np.asarray(w.value, dtype=float)).all():
         raise RuntimeError("Convex projection failed to return finite weights.")
     if max_turnover == 0 and previous_weights is not None:
-        return np.asarray(previous_weights, dtype=float).copy()
-    return w.value
+        # Check the exact holdings we return against the solved auxiliaries.
+        w.value = np.asarray(previous_weights, dtype=float).copy()
+    check_primal_feasibility(prob, context="Convex projection")
+    return np.asarray(w.value, dtype=float)
