@@ -1179,37 +1179,42 @@ def gini_mean_difference(
         \frac{\sum_{i < j} w_i w_j |r_i - r_j|}{\sum_{i < j} w_i w_j}.
 
     NaN returns and observations with zero weight are excluded separately for each
-    asset. The weighted GMD is NaN if fewer than two observations remain.
+    asset. The GMD is NaN if fewer than two observations remain.
     """
     returns = np.asarray(returns, dtype=float)
     if sample_weight is not None:
         return _weighted_gini_mean_difference(returns, sample_weight=sample_weight)
 
-    # No NaNs
+    def _unweighted(values: FloatArray) -> float | FloatArray:
+        """Compute the unweighted GMD using sorted adjacent differences."""
+        n = values.shape[0]
+        if n < 2:
+            return np.full(values.shape[1:], np.nan)[()]
+
+        ordered = np.sort(values, axis=0)
+        i = np.arange(1, n, dtype=float)
+
+        # Each adjacent gap is spanned by i * (n - i) distinct pairs.
+        # Using gaps avoids cancellation between large weighted returns.
+        weights = 2.0 * i * (n - i) / (n * (n - 1))
+
+        with np.errstate(over="ignore", invalid="ignore"):
+            gaps = np.diff(ordered, axis=0)
+
+        if not np.isfinite(gaps).all():
+            if values.ndim == 1:
+                return owa_gmd_weights(n) @ ordered
+            return np.array([_unweighted(col) for col in values.T])
+
+        return weights @ gaps
+
     if not np.isnan(returns).any():
-        w = owa_gmd_weights(returns.shape[0])
-        return w @ np.sort(returns, axis=0)
+        return _unweighted(returns)
 
-    # 1D with NaN
     if returns.ndim == 1:
-        v = returns[~np.isnan(returns)]
-        if v.size == 0:
-            return np.nan
-        w = owa_gmd_weights(v.size)
-        return w @ np.sort(v)
+        return _unweighted(returns[~np.isnan(returns)])
 
-    # 2D with NaNs
-    n_assets = returns.shape[1]
-    out = np.full(n_assets, np.nan, dtype=float)
-    isnan = np.isnan(returns)
-    for j in range(n_assets):
-        col = returns[:, j]
-        v = col[~isnan[:, j]]
-        if v.size == 0:
-            continue  # leave NaN
-        w = owa_gmd_weights(v.size)
-        out[j] = w @ np.sort(v)
-    return out
+    return np.array([_unweighted(col[~np.isnan(col)]) for col in returns.T])
 
 
 def _weighted_gini_mean_difference(

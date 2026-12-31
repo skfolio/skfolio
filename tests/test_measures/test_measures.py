@@ -1900,3 +1900,66 @@ def test_invalid_beta_raises(measure, beta):
 def test_valid_beta_boundaries(measure, beta):
     values = np.random.default_rng(0).normal(0.0, 0.01, size=50)
     assert not np.isnan(measure(values, beta=beta))
+
+
+@pytest.mark.parametrize("shift", [2.0**40, -(2.0**40)])
+def test_gini_mean_difference_translation_invariance(shift):
+    returns = np.arange(4) * 2.0**-10
+
+    i, j = np.triu_indices(len(returns), k=1)
+    expected = np.mean(np.abs(returns[i] - returns[j]))
+
+    np.testing.assert_allclose(
+        skm.gini_mean_difference(returns + shift),
+        expected,
+        rtol=1e-12,
+        atol=0,
+    )
+
+
+@pytest.mark.parametrize(
+    "returns",
+    [np.array([]), np.array([0.02])],
+)
+def test_gini_mean_difference_insufficient_observations(returns):
+    with np.errstate(divide="raise", invalid="raise"):
+        assert np.isnan(skm.gini_mean_difference(returns))
+
+
+def test_gini_mean_difference_shifted_columns():
+    x = np.arange(4) * 2.0**-10
+    returns = np.column_stack([x + 2.0**40, x - 2.0**40])
+    expected = 5.0 / 3072
+
+    np.testing.assert_allclose(
+        skm.gini_mean_difference(returns),
+        [expected, expected],
+        rtol=1e-12,
+        atol=0,
+    )
+
+
+def test_gini_mean_difference_missing_observations():
+    returns = np.array(
+        [
+            [1.0, np.nan, np.nan],
+            [3.0, 2.0, np.nan],
+            [np.nan, np.nan, np.nan],
+        ]
+    )
+
+    with np.errstate(divide="raise", invalid="raise"):
+        np.testing.assert_allclose(
+            skm.gini_mean_difference(returns),
+            [2.0, np.nan, np.nan],
+        )
+
+
+def test_gini_mean_difference_overflowing_gap():
+    returns = np.array([-1e308, -1e308, 1e308, 1e308])
+
+    np.testing.assert_allclose(
+        skm.gini_mean_difference(returns),
+        1e308 * (4.0 / 3.0),
+        rtol=1e-12,
+    )
