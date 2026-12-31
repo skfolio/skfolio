@@ -96,11 +96,11 @@ class PAMRStrategy(BaseStrategy):
     ) -> np.ndarray:
         """Reduce the margin when it exceeds epsilon, then project the weights.
 
-        The passive-aggressive loss is max(0, w^T x - epsilon).
+        The loss is max(0, 1 + w^T (x - 1) - epsilon), with zero-return cash.
         """
         x_t = arr
 
-        margin = float(np.dot(trade_w, x_t))
+        margin = 1.0 + float(trade_w @ (x_t - 1.0))
         loss = max(0.0, margin - self.epsilon)
 
         if loss <= 0.0:  # passive case, no update
@@ -373,21 +373,21 @@ class OLMARStrategy(BaseStrategy):
     ) -> np.ndarray:
         """OLMAR passive-aggressive step using objective.
 
-        OLMAR wants phi^T w >= epsilon, so loss = max(0, epsilon - phi^T w).
-        The PA update moves toward phi to increase phi^T w.
+        OLMAR targets a predicted gross return of at least epsilon, including
+        residual cash at a price relative of one.
         """
-        # Compute loss using objective
-        loss = self.objective.loss(trade_w, phi_eff)
+        weights = trade_w
+        cash = 1.0 - trade_w.sum()
+        if self.olmar_order != "rmr" and cash != 0.0:
+            weights = np.append(trade_w, cash)
+            phi_eff = np.append(phi_eff, 1.0)
+        loss = self.objective.loss(weights, phi_eff)
         if loss <= 0.0:
             return projector.project(trade_w)
 
-        # Compute gradient using objective
-        # Objective grad = -phi (loss decrease direction)
-        # But PA wants to move toward +phi (increase phi^T w)
-        # So negate the gradient
-        g = -self.objective.grad(trade_w, phi_eff)
-
-        # Center for simplex tangent space
+        # Center only the risky assets. Their total weight stays fixed during
+        # the PA step, so cash contributes to the margin but not the direction.
+        g = -self.objective.grad(weights, phi_eff)[: trade_w.size]
         c = g - np.mean(g)
 
         # Trading penalties affect decisions; Portfolio books actual costs once.

@@ -19,6 +19,7 @@ import skfolio.typing as skt
 from skfolio.exceptions import OnlineStrategyNotFoundError
 from skfolio.optimization.online._autograd_objectives import (
     BaseObjective,
+    _log_wealth_gross_returns,
     create_mean_reversion_objective,
 )
 from skfolio.optimization.online._base import BaseOnlineOptimization
@@ -48,7 +49,6 @@ from skfolio.optimization.online._strategies import (
     OLMARStrategy,
     PAMRStrategy,
 )
-from skfolio.optimization.online._utils import CLIP_EPSILON
 from skfolio.prior import BasePrior
 
 
@@ -540,9 +540,10 @@ class FollowTheLoser(BaseOnlineOptimization):
         )
 
         if not self._weights_initialized:
+            # A causal prior can refresh the projector before the first update.
+            # Its new constraints apply to the next target only.
             self._initialize_weights(d)
-
-        self._apply_initial_projection()
+            self._apply_initial_projection()
 
         # Initialize predictor and surrogate
         match self.strategy:
@@ -744,11 +745,6 @@ class FollowTheLoser(BaseOnlineOptimization):
             projector=self._projector,
         )
 
-    def _compute_loss(self, trade_w: np.ndarray, x_t: np.ndarray) -> float:
-        """Compute realized loss for the period."""
-        final_return = 1.0 + float(np.dot(trade_w, x_t - 1.0))
-        return -np.log(max(final_return, CLIP_EPSILON))
-
     def _update_one(self, gross_relatives: np.ndarray) -> None:
         """Update the mean-reversion strategy with one validated observation."""
         d = int(gross_relatives.shape[0])
@@ -757,9 +753,6 @@ class FollowTheLoser(BaseOnlineOptimization):
         if not self._is_initialized:
             self.n_features_in_ = d
             self._is_initialized = True
-        if not self._weights_initialized:
-            self._initialize_weights(d)
-        # initialize projector if needed and engine if needed
         self._initialize_components(d)
 
         # Apply management fees to gross relatives
@@ -767,6 +760,7 @@ class FollowTheLoser(BaseOnlineOptimization):
 
         # Retain the previous algorithm target; this does not execute a trade.
         trade_w = self.weights_.copy()
+        gross_return = _log_wealth_gross_returns(trade_w, x_t - 1.0)
         self._previous_target_ = trade_w
 
         # Compute effective predictor (OLMAR only)
@@ -798,7 +792,7 @@ class FollowTheLoser(BaseOnlineOptimization):
 
         # Update state
         self.weights_ = next_w
-        self.loss_ = self._compute_loss(trade_w, x_t)
+        self.loss_ = -float(np.log(gross_return))
 
         self._t += 1
 

@@ -558,7 +558,8 @@ class OnlineMovingAverageReversion(FollowTheLoser):
     window : int, default=5
         Number of prices in the moving average, including the current price.
     epsilon : float, default=2.0
-        Positive reversion margin threshold.
+        Positive lower margin on the predicted portfolio price relative.
+        Residual cash earns zero and borrowing incurs no financing cost.
     initial_weights : skt.MultiInput | None, default=None
         Initial learning allocation. None uses uniform weights; named inputs follow X columns.
     previous_weights : skt.MultiInput | None, default=None
@@ -842,6 +843,7 @@ class PassiveAggressiveMeanReversion(FollowTheLoser):
         Positive slack penalty C. Used only by the two slack variants.
     epsilon : float, default=1.0
         Upper margin on the observed portfolio price relative.
+        Residual cash earns zero and borrowing incurs no financing cost.
     initial_weights : skt.MultiInput | None, default=None
         Initial learning allocation. None uses uniform weights; named inputs follow X columns.
     previous_weights : skt.MultiInput | None, default=None
