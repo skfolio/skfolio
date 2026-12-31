@@ -297,9 +297,6 @@ def test_risk_free_rate_does_not_change_absolute_return_measures(measure):
     )
 
 
-@pytest.mark.xfail(
-    strict=True, reason="The analytical gradient broadcasts across assets"
-)
 @pytest.mark.parametrize("n_rows", [1, 2, 3])
 def test_log_wealth_batch_gradient_matches_cumulative_loss(n_rows):
     returns = np.array([[0.2, 0.0], [0.0, 0.1], [0.02, -0.03]])[:n_rows]

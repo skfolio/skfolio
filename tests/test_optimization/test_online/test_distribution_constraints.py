@@ -248,7 +248,6 @@ def test_infeasible_minimum_return_fails(distribution):
         ).project(np.array([0.5, 0.5]))
 
 
-@pytest.mark.xfail(strict=True, reason="initial execution skips the prior variance cap")
 def test_prior_variance_requires_warmup_before_execution():
     model = ExponentiatedGradient(prior_estimator=HistoryPrior(), max_variance=0.006)
     with pytest.raises(ValueError, match="causal warmup"):
@@ -264,9 +263,6 @@ def test_fixed_variance_is_enforced_on_initial_execution():
 
 
 @pytest.mark.parametrize("rates", [0.01, {"a": 0.01, "b": 0.01, "closed": 0.01}])
-@pytest.mark.xfail(
-    strict=True, reason="minimum net return omits forced liquidation cost"
-)
 def test_net_return_floor_accounts_for_liquidated_holdings(rates):
     X = pd.DataFrame(np.full((4, 2), 0.01), columns=["a", "b"])
     model = ExponentiatedGradient(

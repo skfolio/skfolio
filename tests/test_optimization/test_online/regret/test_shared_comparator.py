@@ -147,9 +147,6 @@ def test_symmetric_comparator_matches_optimal_total_log_wealth(comparator_option
     assert actual[-1] == pytest.approx(expected_final, abs=1e-8, rel=0)
 
 
-@pytest.mark.xfail(
-    strict=True, reason="static regret confuses frontier portfolios with dates"
-)
 def test_static_regret_requires_one_portfolio_even_when_frontier_has_t_rows():
     returns = np.array([[0.2, 0.0], [0.1, 0.1], [-0.05, 0.05]])
     frontier = MeanRisk(min_return=[0.0, 0.05, 0.08])
@@ -158,9 +155,6 @@ def test_static_regret_requires_one_portfolio_even_when_frontier_has_t_rows():
         regret(ExponentiatedGradient(), returns, comparator=frontier)
 
 
-@pytest.mark.xfail(
-    strict=True, reason="dynamic regret accepts invalid comparator paths"
-)
 @pytest.mark.parametrize(
     "weights",
     [
@@ -183,7 +177,6 @@ def test_dynamic_comparator_requires_feasible_path(monkeypatch, weights, norm):
         _universal_dynamic_weights(np.ones((2, 2)), path_length=0.1, norm=norm)
 
 
-@pytest.mark.xfail(strict=True, reason="Regret cannot forward a tracking benchmark")
 def test_regret_tracks_a_benchmark_without_changing_the_comparator():
     from skfolio.optimization import EqualWeighted
 

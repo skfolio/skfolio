@@ -100,9 +100,6 @@ def test_prior_failure_contract_applies_to_solver_failures():
     assert model.weights_[0] <= 0.6 + 1e-6
 
 
-@pytest.mark.xfail(
-    strict=True, reason="solver status alone does not certify feasibility"
-)
 @pytest.mark.parametrize("status", [cp.OPTIMAL, cp.OPTIMAL_INACCURATE])
 @pytest.mark.parametrize(
     "candidate",
@@ -122,9 +119,6 @@ def test_projection_checks_primal_constraints(monkeypatch, status, candidate):
         project_convex([0.2, 0.8], left_inequality=[[1, 0]], right_inequality=[0.3])
 
 
-@pytest.mark.xfail(
-    strict=True, reason="missing or invalid auxiliary values are ignored"
-)
 @pytest.mark.parametrize("auxiliary", [None, np.nan, 0.9])
 def test_projection_checks_custom_auxiliary_constraints(monkeypatch, auxiliary):
     slack = cp.Variable()
@@ -141,9 +135,6 @@ def test_projection_checks_custom_auxiliary_constraints(monkeypatch, auxiliary):
         )
 
 
-@pytest.mark.xfail(
-    strict=True, reason="returned anchor is not checked against custom limits"
-)
 def test_zero_turnover_checks_the_exact_returned_holdings(monkeypatch):
     def solve(problem, **kwargs):
         problem._status = cp.OPTIMAL_INACCURATE
@@ -159,7 +150,6 @@ def test_zero_turnover_checks_the_exact_returned_holdings(monkeypatch):
         )
 
 
-@pytest.mark.xfail(strict=True, reason="turnover fallback drops solver and options")
 def test_only_binding_turnover_uses_the_configured_solver(monkeypatch):
     from skfolio.optimization.online._projection import AutoProjector, ProjectionConfig
 
@@ -185,7 +175,6 @@ def test_only_binding_turnover_uses_the_configured_solver(monkeypatch):
     assert calls == [{"verbose": False, **opts}]
 
 
-@pytest.mark.xfail(strict=True, reason="variance tolerance depends on covariance units")
 def test_scaling_covariance_and_limit_preserves_feasible_set():
     from skfolio.optimization.online import AdaGrad
 
@@ -202,7 +191,6 @@ def test_scaling_covariance_and_limit_preserves_feasible_set():
     assert_allclose(*weights, atol=1e-5, rtol=0)
 
 
-@pytest.mark.xfail(strict=True, reason="Implicit auxiliary domains are unchecked")
 def test_projection_checks_implicit_variable_domain(monkeypatch):
     slack = cp.Variable(nonneg=True)
 
@@ -216,7 +204,6 @@ def test_projection_checks_implicit_variable_domain(monkeypatch):
         project_convex([0.4, 0.6], add_constraints=lambda w: slack <= w[0])
 
 
-@pytest.mark.xfail(strict=True, reason="Exponential-cone violations are unchecked")
 @pytest.mark.parametrize("side", [0.0, 1.0])
 def test_projection_checks_closed_exponential_cone_without_resolving(monkeypatch, side):
     calls = []
@@ -237,9 +224,6 @@ def test_projection_checks_closed_exponential_cone_without_resolving(monkeypatch
     assert len(calls) == 2
 
 
-@pytest.mark.xfail(
-    strict=True, reason="Discrete SCIP projection lacks MeanRisk precision"
-)
 def test_discrete_scip_precision_and_user_options(monkeypatch):
     import skfolio.optimization.online._discrete_constraints as discrete
 

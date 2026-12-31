@@ -54,9 +54,6 @@ def test_pamr_public_parameter_validation(params):
         PassiveAggressiveMeanReversion(**params).fit([[0.01, -0.01]])
 
 
-@pytest.mark.xfail(
-    strict=True, reason="First prior update rewrites the initial weights"
-)
 def test_prior_preserves_pre_observation_target(estimator_cls, prior):
     model = estimator_cls(prior_estimator=prior, min_return=0.08, store_weights=True)
     for row in ([0.1, 0.0], [0.0, 0.1]):
@@ -67,9 +64,6 @@ def test_prior_preserves_pre_observation_target(estimator_cls, prior):
         assert_allclose(model.loss_, -np.log1p(0.05), atol=1e-7)
 
 
-@pytest.mark.xfail(
-    strict=True, reason="The first PAMR step starts from the new constraint"
-)
 def test_executed_pamr_target_is_the_center_of_the_first_update(prior):
     def limit(w, model):
         if not hasattr(model, "prior_estimator_"):
@@ -90,7 +84,6 @@ def test_executed_pamr_target_is_the_center_of_the_first_update(prior):
     assert_allclose(model.weights_, [0.4, 0.6], atol=1e-6)
 
 
-@pytest.mark.xfail(strict=True, reason="Nonpositive portfolio wealth is clipped")
 @pytest.mark.parametrize("asset_return", [-0.5, -0.75])
 def test_insolvent_leveraged_position_requires_reset(estimator_cls, asset_return):
     model = estimator_cls(budget=2, max_weights=2)
@@ -103,14 +96,12 @@ def test_insolvent_leveraged_position_requires_reset(estimator_cls, asset_return
     assert model.loss_ == pytest.approx(0.0)
 
 
-@pytest.mark.xfail(strict=True, reason="Positive gross returns are floored")
 def test_tiny_positive_wealth_preserves_exact_loss(estimator_cls):
     r = -1.0 + 5e-14
     model = estimator_cls().fit([[r, r]])
     assert_allclose(model.loss_, -np.log1p(r))
 
 
-@pytest.mark.xfail(strict=True, reason="The PA margin omits cash or financing")
 @pytest.mark.parametrize("budget", [0.5, 1.2])
 @pytest.mark.parametrize(
     "model,expected",

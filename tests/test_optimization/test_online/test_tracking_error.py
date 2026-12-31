@@ -83,7 +83,6 @@ def test_online_evaluation_routes_benchmark_after_observation():
     np.testing.assert_allclose(result.returns, expected)
 
 
-@pytest.mark.xfail(strict=True, reason="The initial allocation has no tracking history")
 @pytest.mark.parametrize("estimator", ESTIMATORS)
 def test_fit_predict_starts_tracking_after_two_observations(estimator):
     X = np.array([[0.1, 0.0], [0.1, 0.0], [0.0, 0.0]])
@@ -99,7 +98,6 @@ def test_fit_predict_starts_tracking_after_two_observations(estimator):
         model.fit_predict(X)
 
 
-@pytest.mark.xfail(strict=True, reason="An entry override drops the warmup benchmark")
 @pytest.mark.parametrize("estimator", ESTIMATORS)
 def test_relaxed_entry_keeps_tracking_history(estimator):
     X = np.array([[0.1, 0.0], [0.1, 0.0], [0.0, 0.0], [0.0, 0.0]])

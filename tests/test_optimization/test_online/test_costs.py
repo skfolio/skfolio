@@ -125,22 +125,7 @@ def test_turnover_uses_actual_drift_instead_of_old_target():
         ("management_fees", 1.0),
     ],
 )
-@pytest.mark.parametrize(
-    "form",
-    [
-        "scalar",
-        pytest.param(
-            "vector",
-            marks=pytest.mark.xfail(
-                strict=True, reason="vector rates bypass preflight"
-            ),
-        ),
-        pytest.param(
-            "named",
-            marks=pytest.mark.xfail(strict=True, reason="named rates bypass preflight"),
-        ),
-    ],
-)
+@pytest.mark.parametrize("form", ["scalar", "vector", "named"])
 def test_invalid_rates_do_not_consume_a_live_stream(field, value, form):
     X = pd.DataFrame([[0.01, 0.02]], columns=["a", "b"])
     model = ExponentiatedGradient().fit(X)
@@ -152,7 +137,6 @@ def test_invalid_rates_do_not_consume_a_live_stream(field, value, form):
     assert model.n_observations_ == 2
 
 
-@pytest.mark.xfail(strict=True, reason="alignment drops invalid liquidation rates")
 def test_invalid_rate_for_liquidated_asset_is_rejected():
     X = pd.DataFrame([[0.01, 0.02]], columns=["a", "b"])
     with pytest.raises(ValueError, match="transaction_costs"):
@@ -161,7 +145,6 @@ def test_invalid_rate_for_liquidated_asset_is_rejected():
         ).fit(X)
 
 
-@pytest.mark.xfail(strict=True, reason="Execution can exhaust wealth after costs")
 @pytest.mark.parametrize("cost", [0.25, 0.30])
 def test_execution_requires_positive_wealth_after_costs(cost):
     model = ExponentiatedGradient(previous_weights=[0.0, 0.0], transaction_costs=cost)

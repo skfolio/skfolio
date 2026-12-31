@@ -276,7 +276,6 @@ def test_public_infeasible_budget_bounds(factory, bounds):
         factory(budget=None, **bounds).fit([[0.01, -0.01]])
 
 
-@pytest.mark.xfail(strict=True, reason="Entropy gradient floors small positive weights")
 def test_eg_omd_keeps_representable_positive_weights():
     model = ExponentiatedGradient(
         update_mode="omd", learning_rate=100, store_weights=True

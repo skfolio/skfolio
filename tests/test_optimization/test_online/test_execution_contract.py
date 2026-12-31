@@ -402,9 +402,6 @@ def test_nonfinite_candidate_invalidates_stream(monkeypatch):
         model.predict([[0.0, 0.0]])
 
 
-@pytest.mark.xfail(
-    strict=True, reason="Continuation restores the original entry holdings"
-)
 @pytest.mark.parametrize(
     "estimator",
     [
@@ -450,9 +447,6 @@ def test_explicit_holdings_or_new_learning_supersede_continuation(reset):
     assert_allclose(model.predict_online(X.iloc[1:])[0].previous_weights, [0.5, 0.5])
 
 
-@pytest.mark.xfail(
-    strict=True, reason="Entry learning rate remains cached by the engine"
-)
 @pytest.mark.parametrize("estimator", [ExponentiatedGradient, AdaGrad])
 def test_learning_rate_override_ends_at_first_rebalance(estimator):
     # A neutral warmup leaves the same gradient history and entry weights.
@@ -466,9 +460,6 @@ def test_learning_rate_override_ends_at_first_rebalance(estimator):
     assert_allclose(temporary[1].weights, regular[1].weights, atol=1e-8)
 
 
-@pytest.mark.xfail(
-    strict=True, reason="Entry-only settings can alter the entire learner"
-)
 @pytest.mark.parametrize(
     "model, overrides",
     [

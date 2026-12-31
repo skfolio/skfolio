@@ -208,9 +208,6 @@ def test_entropy_free_budget_clips_in_log_space():
     assert_allclose(result, [1.0, 1.0, 0.0], atol=0, rtol=0)
 
 
-@pytest.mark.xfail(
-    strict=True, reason="small AdaGrad curvature introduces trades on a flat market"
-)
 @pytest.mark.parametrize("initial, budget", [([1.0, 0.0], 1.0), ([0.0, 0.0], None)])
 def test_adagrad_zero_signal_preserves_feasible_center_and_costs(initial, budget):
     from skfolio.optimization.online import AdaGrad
