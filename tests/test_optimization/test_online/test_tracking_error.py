@@ -5,6 +5,7 @@ import pandas as pd
 import pytest
 from sklearn.base import clone
 
+from skfolio.model_selection import online_predict
 from skfolio.optimization.online import (
     AdaGrad,
     ExponentiatedGradient,
@@ -12,16 +13,15 @@ from skfolio.optimization.online import (
     PassiveAggressiveMeanReversion,
 )
 
+ESTIMATORS = [
+    ExponentiatedGradient,
+    AdaGrad,
+    OnlineMovingAverageReversion,
+    PassiveAggressiveMeanReversion,
+]
 
-@pytest.mark.parametrize(
-    "estimator",
-    [
-        ExponentiatedGradient,
-        AdaGrad,
-        OnlineMovingAverageReversion,
-        PassiveAggressiveMeanReversion,
-    ],
-)
+
+@pytest.mark.parametrize("estimator", ESTIMATORS)
 def test_tracking_error_stream_matches_blocks_and_reset(estimator):
     X = np.array([[0.03, -0.01], [-0.02, 0.04], [0.01, -0.03], [0.02, 0.01]])
     y = X @ np.array([0.8, 0.2])
@@ -71,8 +71,6 @@ def test_named_benchmark_alignment_and_single_column():
 
 
 def test_online_evaluation_routes_benchmark_after_observation():
-    from skfolio.model_selection import online_predict
-
     X = np.random.default_rng(421).normal(0, 0.01, (8, 2))
     y = X @ np.array([0.8, 0.2])
     model = ExponentiatedGradient(max_tracking_error=0.001)
@@ -83,3 +81,36 @@ def test_online_evaluation_routes_benchmark_after_observation():
         expected.append(X[i] @ manual.weights_)
         manual.partial_fit(X[i : i + 1], y[i : i + 1])
     np.testing.assert_allclose(result.returns, expected)
+
+
+@pytest.mark.xfail(strict=True, reason="The initial allocation has no tracking history")
+@pytest.mark.parametrize("estimator", ESTIMATORS)
+def test_fit_predict_starts_tracking_after_two_observations(estimator):
+    X = np.array([[0.1, 0.0], [0.1, 0.0], [0.0, 0.0]])
+    y = X @ [0.8, 0.2]
+    model = estimator(max_tracking_error=0.001)
+    path = model.fit_predict(X, y)
+    np.testing.assert_allclose(path[0].weights, [0.5, 0.5], atol=1e-7)
+    np.testing.assert_allclose(
+        path[1].weights, estimator().fit(X[:1]).weights_, atol=1e-7
+    )
+    assert np.linalg.norm(X[:2] @ path[2].weights - y[:2]) <= 0.001 + 1e-7
+    with pytest.raises(ValueError, match="benchmark returns in y"):
+        model.fit_predict(X)
+
+
+@pytest.mark.xfail(strict=True, reason="An entry override drops the warmup benchmark")
+@pytest.mark.parametrize("estimator", ESTIMATORS)
+def test_relaxed_entry_keeps_tracking_history(estimator):
+    X = np.array([[0.1, 0.0], [0.1, 0.0], [0.0, 0.0], [0.0, 0.0]])
+    y = X @ [0.8, 0.2]
+    path = online_predict(
+        estimator(max_tracking_error=0.001),
+        X,
+        y,
+        warmup_size=2,
+        entry_rebalancing_params={"max_tracking_error": None},
+    )
+    # Only the two warmup rows carry information about benchmark exposures.
+    assert np.linalg.norm(X[:2] @ path[0].weights - y[:2]) > 0.001
+    assert np.linalg.norm(X[:3] @ path[1].weights - y[:3]) / np.sqrt(2) <= 0.001 + 1e-7

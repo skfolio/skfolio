@@ -295,3 +295,15 @@ def test_risk_free_rate_does_not_change_absolute_return_measures(measure):
     assert_allclose(
         objective.loss(weights, returns), sign * reference(returns @ weights)
     )
+
+
+@pytest.mark.xfail(
+    strict=True, reason="The analytical gradient broadcasts across assets"
+)
+@pytest.mark.parametrize("n_rows", [1, 2, 3])
+def test_log_wealth_batch_gradient_matches_cumulative_loss(n_rows):
+    returns = np.array([[0.2, 0.0], [0.0, 0.1], [0.02, -0.03]])[:n_rows]
+    weights = np.array([0.4, 0.6])
+    objective = MeasureObjective(PerfMeasure.LOG_WEALTH)
+    expected = numerical_jacobian(lambda w: -np.log1p(returns @ w).sum(), weights)
+    assert_allclose(objective.grad(weights, returns), expected, atol=1e-9)

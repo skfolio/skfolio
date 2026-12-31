@@ -206,3 +206,34 @@ def test_entropy_free_budget_clips_in_log_space():
         EntropyMirrorMap(), np.array([1000.0, 1.0, -1000.0])
     )
     assert_allclose(result, [1.0, 1.0, 0.0], atol=0, rtol=0)
+
+
+@pytest.mark.xfail(
+    strict=True, reason="small AdaGrad curvature introduces trades on a flat market"
+)
+@pytest.mark.parametrize("initial, budget", [([1.0, 0.0], 1.0), ([0.0, 0.0], None)])
+def test_adagrad_zero_signal_preserves_feasible_center_and_costs(initial, budget):
+    from skfolio.optimization.online import AdaGrad
+
+    model = AdaGrad(
+        initial_weights=initial,
+        previous_weights=initial,
+        transaction_costs=0.001,
+        budget=budget,
+    )
+    path = model.fit_predict(np.zeros((5, 2)))
+    assert_allclose(model.weights_, initial, atol=1e-10, rtol=0)
+    assert_allclose(path.returns, 0, atol=1e-12)
+    model.set_params(max_weights=[0.6, 1.0] if budget else 1.0, min_weights=[0.0, 0.2])
+    model.partial_fit([0.0, 0.0])
+    expected = [0.6, 0.4] if budget else [0.0, 0.2]
+    assert_allclose(model.weights_, expected, atol=1e-7, rtol=0)
+
+
+def test_adagrad_diagonal_projection_has_correct_active_set():
+    mirror = AdaptiveMahalanobisMap(eps=1e-8)
+    mirror.update_state(np.array([1.0, 2.0, 4.0]))
+    projector = AutoProjector(ProjectionConfig(upper=[0.4, 1.0, 1.0]))
+    dual = mirror.grad_psi(np.array([0.7, 0.2, 0.1]))
+    # The first asset loses 0.3, split in inverse curvature proportions 2:1.
+    assert_allclose(projector.solve_update(mirror, dual), [0.4, 0.4, 0.2], atol=1e-6)

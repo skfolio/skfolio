@@ -1,11 +1,13 @@
 """Distribution limits share convex definitions and consume only observed rows."""
 
 import numpy as np
+import pandas as pd
 import pytest
 from numpy.testing import assert_allclose
 from sklearn.base import clone
 
 from skfolio.measures import RiskMeasure
+from skfolio.model_selection import online_predict
 from skfolio.optimization.online import (
     AdaGrad,
     ExponentiatedGradient,
@@ -198,7 +200,6 @@ def test_risk_caps_apply_to_native_mirror_updates(distribution, geometry, measur
 
 
 def test_empirical_prior_evaluation_with_causal_warmup():
-    from skfolio.model_selection import online_predict
     from skfolio.moments import EWCovariance, EWMu
     from skfolio.prior import EmpiricalPrior
 
@@ -245,3 +246,39 @@ def test_infeasible_minimum_return_fails(distribution):
                 return_distribution=distribution, distribution_config=config
             )
         ).project(np.array([0.5, 0.5]))
+
+
+@pytest.mark.xfail(strict=True, reason="initial execution skips the prior variance cap")
+def test_prior_variance_requires_warmup_before_execution():
+    model = ExponentiatedGradient(prior_estimator=HistoryPrior(), max_variance=0.006)
+    with pytest.raises(ValueError, match="causal warmup"):
+        model.fit_predict([[0.01, 0.02]])
+    assert not hasattr(model, "prior_estimator_")
+
+
+def test_fixed_variance_is_enforced_on_initial_execution():
+    covariance = np.diag([0.1, 0.001])
+    model = ExponentiatedGradient(covariance=covariance, max_variance=0.005)
+    first = model.fit_predict([[0.01, 0.02]])[0]
+    assert first.weights @ covariance @ first.weights <= 0.005 + 1e-7
+
+
+@pytest.mark.parametrize("rates", [0.01, {"a": 0.01, "b": 0.01, "closed": 0.01}])
+@pytest.mark.xfail(
+    strict=True, reason="minimum net return omits forced liquidation cost"
+)
+def test_net_return_floor_accounts_for_liquidated_holdings(rates):
+    X = pd.DataFrame(np.full((4, 2), 0.01), columns=["a", "b"])
+    model = ExponentiatedGradient(
+        prior_estimator=HistoryPrior(),
+        transaction_costs=rates,
+        previous_weights={"a": 0.4, "b": 0.4, "closed": 0.2},
+        min_return=0.005,
+    )
+    # Selling 20% and buying 20% costs 40 bp. Warmup rows incur no trades.
+    first = online_predict(model, X, warmup_size=3)[0]
+    assert_allclose(first.total_cost, 0.004, atol=1e-7)
+    assert_allclose(first.returns, [0.006], atol=1e-7)
+    model.set_params(min_return=0.007)
+    with pytest.raises(RuntimeError, match="infeasible"):
+        online_predict(model, X, warmup_size=3)

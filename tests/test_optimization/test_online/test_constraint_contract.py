@@ -185,3 +185,14 @@ def test_invalid_budget_domain_fails_before_update(factory, name, value):
 def test_reversed_weight_bounds_raise(factory):
     with pytest.raises(ValueError, match="min_weights must not exceed"):
         factory(min_weights=[0.7, 0], max_weights=[0.6, 1]).fit([[0.01, 0.02]])
+
+
+@pytest.mark.parametrize("factory", ESTIMATORS)
+@pytest.mark.xfail(strict=True, reason="array groups hide asset names")
+def test_array_groups_and_asset_names_can_share_constraints(factory):
+    X = pd.DataFrame([[0.02, 0.01, 0.0]], columns=["A", "B", "C"])
+    model = factory(
+        groups=[["Tech", "Tech", "Energy"]],
+        linear_constraints=["A == 0.1", "Tech == 0.6"],
+    ).fit(X)
+    assert_allclose(model.weights_, [0.1, 0.5, 0.4], atol=1e-6)

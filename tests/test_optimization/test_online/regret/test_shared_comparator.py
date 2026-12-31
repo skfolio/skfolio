@@ -145,3 +145,54 @@ def test_symmetric_comparator_matches_optimal_total_log_wealth(comparator_option
     # linear. Objective convergence therefore does not imply matching prefixes.
     expected_final = 2 * np.log1p(0.05) - np.log1p(online_returns).sum()
     assert actual[-1] == pytest.approx(expected_final, abs=1e-8, rel=0)
+
+
+@pytest.mark.xfail(
+    strict=True, reason="static regret confuses frontier portfolios with dates"
+)
+def test_static_regret_requires_one_portfolio_even_when_frontier_has_t_rows():
+    returns = np.array([[0.2, 0.0], [0.1, 0.1], [-0.05, 0.05]])
+    frontier = MeanRisk(min_return=[0.0, 0.05, 0.08])
+    assert frontier.fit(returns).weights_.shape == returns.shape
+    with pytest.raises(ValueError, match="single"):
+        regret(ExponentiatedGradient(), returns, comparator=frontier)
+
+
+@pytest.mark.xfail(
+    strict=True, reason="dynamic regret accepts invalid comparator paths"
+)
+@pytest.mark.parametrize(
+    "weights",
+    [
+        pytest.param([[0.4, 0.5], [0.4, 0.5]], id="budget"),
+        pytest.param([[-0.1, 1.1], [-0.1, 1.1]], id="short"),
+        pytest.param([[0.4, 0.6], [0.6, 0.4]], id="path-length"),
+        pytest.param([[0.5, 0.5], [np.nan, 0.5]], id="nonfinite"),
+    ],
+)
+@pytest.mark.parametrize("norm", ["l1", "l2"])
+def test_dynamic_comparator_requires_feasible_path(monkeypatch, weights, norm):
+    import cvxpy as cp
+
+    def solve(problem, **kwargs):
+        problem._status = cp.OPTIMAL_INACCURATE
+        problem.variables()[0].save_value(np.array(weights))
+
+    monkeypatch.setattr(cp.Problem, "solve", solve)
+    with pytest.raises(RuntimeError, match="comparator"):
+        _universal_dynamic_weights(np.ones((2, 2)), path_length=0.1, norm=norm)
+
+
+@pytest.mark.xfail(strict=True, reason="Regret cannot forward a tracking benchmark")
+def test_regret_tracks_a_benchmark_without_changing_the_comparator():
+    from skfolio.optimization import EqualWeighted
+
+    X = np.array([[0.1, 0.0], [0.1, 0.0], [0.0, 0.1]])
+    y = X @ [0.8, 0.2]
+    model = ExponentiatedGradient(max_tracking_error=0.001)
+    actual = regret(model, X, y=y, comparator=EqualWeighted())
+    assert not hasattr(model, "weights_")
+    path = model.fit_predict(X, y)
+    expected = np.cumsum(np.log1p(X.mean(axis=1)) - np.log1p(path.returns))
+    np.testing.assert_allclose(actual, expected, atol=1e-12)
+    assert actual[-1] > 0.02

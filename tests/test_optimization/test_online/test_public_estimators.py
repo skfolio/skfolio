@@ -274,3 +274,14 @@ def test_public_budget_bound_rejects_equality_budget(factory, bound):
 def test_public_infeasible_budget_bounds(factory, bounds):
     with pytest.raises(RuntimeError, match="Convex projection failed"):
         factory(budget=None, **bounds).fit([[0.01, -0.01]])
+
+
+@pytest.mark.xfail(strict=True, reason="Entropy gradient floors small positive weights")
+def test_eg_omd_keeps_representable_positive_weights():
+    model = ExponentiatedGradient(
+        update_mode="omd", learning_rate=100, store_weights=True
+    )
+    model.fit([[1.0, 0.0], [0.0, 2 / 3]])
+    assert 0.0 < model.all_weights_[1, 1] < 1e-16
+    # Equal and opposite changes in log odds recover the original allocation.
+    assert_allclose(model.weights_, [0.5, 0.5], atol=1e-10)

@@ -6,8 +6,13 @@ import pytest
 from numpy.testing import assert_allclose
 
 from skfolio.measures import PerfMeasure
-from skfolio.model_selection import OnlineGridSearch
-from skfolio.optimization.online import ExponentiatedGradient
+from skfolio.model_selection import OnlineGridSearch, online_predict
+from skfolio.optimization.online import (
+    AdaGrad,
+    ExponentiatedGradient,
+    OnlineMovingAverageReversion,
+    PassiveAggressiveMeanReversion,
+)
 from skfolio.optimization.online._loser import FollowTheLoser
 from skfolio.optimization.online._winner import FollowTheWinner
 
@@ -129,7 +134,7 @@ def test_evaluator_matches_manual_execution_with_drift_costs_and_turnover(kind):
     from sklearn.base import clone
 
     from skfolio.measures import RatioMeasure
-    from skfolio.model_selection import online_predict, online_score
+    from skfolio.model_selection import online_score
     from skfolio.portfolio import Portfolio
 
     model = (
@@ -233,8 +238,6 @@ def test_named_holdings_align_to_feature_order_and_are_not_mutated():
 
 
 def test_entry_override_is_not_applied_to_later_rebalances():
-    from skfolio.model_selection import online_predict
-
     model = FollowTheWinner(
         learning_rate=0.5,
         max_turnover=0,
@@ -267,8 +270,6 @@ def test_cost_aware_blocks_require_execution_context():
 
 
 def test_purged_evaluation_rejected_before_learning():
-    from skfolio.model_selection import online_predict
-
     with pytest.raises(ValueError, match="purged"):
         online_predict(
             FollowTheWinner(),
@@ -281,8 +282,6 @@ def test_purged_evaluation_rejected_before_learning():
 
 @pytest.mark.parametrize("kind", ["winner", "loser"])
 def test_grid_search_refits_last_without_extra_execution(kind):
-    from skfolio.model_selection import OnlineGridSearch, online_predict
-
     model = (
         FollowTheWinner(learning_rate=0.1)
         if kind == "winner"
@@ -401,3 +400,86 @@ def test_nonfinite_candidate_invalidates_stream(monkeypatch):
         model.partial_fit([0.0, 0.0])
     with pytest.raises(RuntimeError, match="reset"):
         model.predict([[0.0, 0.0]])
+
+
+@pytest.mark.xfail(
+    strict=True, reason="Continuation restores the original entry holdings"
+)
+@pytest.mark.parametrize(
+    "estimator",
+    [
+        ExponentiatedGradient,
+        AdaGrad,
+        OnlineMovingAverageReversion,
+        PassiveAggressiveMeanReversion,
+    ],
+)
+def test_predict_online_continues_from_executed_holdings(estimator):
+    X = np.array([[0.2, -0.2], [0.0, 0.0], [0.01, -0.02]])
+    params = dict(
+        previous_weights=[0.5, 0.5],
+        transaction_costs=0.01,
+        max_turnover=0,
+        portfolio_params={"weight_drift": True},
+    )
+    whole = estimator(**params).fit_predict(X)
+    model = estimator(**params)
+    entry = model.fit_predict(X[:1])
+    continuation = model.predict_online(X[1:])
+    assert_allclose(entry[0].ending_weights, [0.6, 0.4])
+    assert_allclose(continuation.returns, whole.returns[1:], atol=1e-12)
+    assert_allclose(continuation[0].previous_weights, entry[0].ending_weights)
+    assert continuation[0].turnover == pytest.approx(0)
+    assert model.n_observations_ == 1
+    assert model.previous_weights is params["previous_weights"]
+
+
+@pytest.mark.parametrize("reset", ["set_params", "fit", "partial_fit"])
+def test_explicit_holdings_or_new_learning_supersede_continuation(reset):
+    X = pd.DataFrame([[0.2, -0.2], [0.0, 0.0]], columns=["a", "b"])
+    holdings = {"a": 0.5, "b": 0.5}
+    model = ExponentiatedGradient(
+        previous_weights=holdings, portfolio_params={"weight_drift": True}
+    )
+    model.fit_predict(X.iloc[:1])
+    if reset == "set_params":
+        # Explicitly supplying the original holdings still replaces the drifted ones.
+        model.set_params(previous_weights=holdings)
+    else:
+        getattr(model, reset)(X.iloc[:1])
+    assert_allclose(model.predict_online(X.iloc[1:])[0].previous_weights, [0.5, 0.5])
+
+
+@pytest.mark.xfail(
+    strict=True, reason="Entry learning rate remains cached by the engine"
+)
+@pytest.mark.parametrize("estimator", [ExponentiatedGradient, AdaGrad])
+def test_learning_rate_override_ends_at_first_rebalance(estimator):
+    # A neutral warmup leaves the same gradient history and entry weights.
+    X = np.array([[0.0, 0.0], [0.1, -0.1], [0.1, 0.0]])
+    model = estimator(learning_rate=0.05)
+    regular = online_predict(model, X, warmup_size=1)
+    temporary = online_predict(
+        model, X, warmup_size=1, entry_rebalancing_params={"learning_rate": 10.0}
+    )
+    assert_allclose(temporary[0].weights, regular[0].weights)
+    assert_allclose(temporary[1].weights, regular[1].weights, atol=1e-8)
+
+
+@pytest.mark.xfail(
+    strict=True, reason="Entry-only settings can alter the entire learner"
+)
+@pytest.mark.parametrize(
+    "model, overrides",
+    [
+        (ExponentiatedGradient(), {"update_mode": "omd"}),
+        (AdaGrad(), {"adagrad_eps": 1e-4}),
+        (OnlineMovingAverageReversion(), {"window": 2}),
+        (PassiveAggressiveMeanReversion(), {"variant": "slack_linear"}),
+    ],
+)
+def test_entry_override_rejects_changes_to_algorithm_state(model, overrides):
+    with pytest.raises(ValueError, match="entry_rebalancing_params"):
+        online_predict(
+            model, np.zeros((3, 2)), warmup_size=1, entry_rebalancing_params=overrides
+        )

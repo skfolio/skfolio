@@ -1,8 +1,10 @@
 import warnings
 
 import numpy as np
+import pandas as pd
 import pytest
 
+from skfolio.optimization.online import ExponentiatedGradient
 from skfolio.optimization.online._loser import FollowTheLoser
 from skfolio.optimization.online._mixins import FTLStrategy, FTWStrategy
 from skfolio.optimization.online._winner import FollowTheWinner
@@ -112,3 +114,60 @@ def test_turnover_uses_actual_drift_instead_of_old_target():
     path = online_predict(model, X, warmup_size=1, test_size=1)
     np.testing.assert_allclose(path[1].weights, path[0].ending_weights)
     assert not np.allclose(path[1].weights, path[0].weights)
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("transaction_costs", -0.01),
+        ("transaction_costs", np.inf),
+        ("management_fees", -0.01),
+        ("management_fees", 1.0),
+    ],
+)
+@pytest.mark.parametrize(
+    "form",
+    [
+        "scalar",
+        pytest.param(
+            "vector",
+            marks=pytest.mark.xfail(
+                strict=True, reason="vector rates bypass preflight"
+            ),
+        ),
+        pytest.param(
+            "named",
+            marks=pytest.mark.xfail(strict=True, reason="named rates bypass preflight"),
+        ),
+    ],
+)
+def test_invalid_rates_do_not_consume_a_live_stream(field, value, form):
+    X = pd.DataFrame([[0.01, 0.02]], columns=["a", "b"])
+    model = ExponentiatedGradient().fit(X)
+    setting = {"scalar": value, "vector": [0.0, value], "named": {"b": value}}[form]
+    model.set_params(**{field: setting})
+    with pytest.raises(ValueError, match=field):
+        model.partial_fit(X)
+    model.set_params(**{field: 0.0}).partial_fit(X)
+    assert model.n_observations_ == 2
+
+
+@pytest.mark.xfail(strict=True, reason="alignment drops invalid liquidation rates")
+def test_invalid_rate_for_liquidated_asset_is_rejected():
+    X = pd.DataFrame([[0.01, 0.02]], columns=["a", "b"])
+    with pytest.raises(ValueError, match="transaction_costs"):
+        ExponentiatedGradient(
+            previous_weights={"closed": 1.0}, transaction_costs={"closed": -0.01}
+        ).fit(X)
+
+
+@pytest.mark.xfail(strict=True, reason="Execution can exhaust wealth after costs")
+@pytest.mark.parametrize("cost", [0.25, 0.30])
+def test_execution_requires_positive_wealth_after_costs(cost):
+    model = ExponentiatedGradient(previous_weights=[0.0, 0.0], transaction_costs=cost)
+    with pytest.raises(ValueError, match="strictly positive"):
+        model.fit_predict([[-0.75, -0.75]])
+    with pytest.raises(RuntimeError, match="reset"):
+        model.predict_online([[0.0, 0.0]])
+    # Resetting permits the same cost if the portfolio retains positive wealth.
+    np.testing.assert_allclose(model.fit_predict([[0.0, 0.0]]).returns, [-cost])
