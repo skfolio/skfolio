@@ -18,7 +18,10 @@ from skfolio.measures import RiskMeasure
 from skfolio.optimization._base import BaseOptimization
 from skfolio.optimization.convex import MeanRisk, ObjectiveFunction
 from skfolio.optimization.online._base import BaseOnlineOptimization
-from skfolio.optimization.online._utils import relatives_to_net
+from skfolio.optimization.online._utils import (
+    check_primal_feasibility,
+    relatives_to_net,
+)
 from skfolio.prior import BasePrior, ReturnDistribution
 from skfolio.utils.tools import AutoEnum
 
@@ -316,6 +319,7 @@ def _universal_dynamic_weights(
             "Universal dynamic comparator optimization failed to converge."
         )
 
+    check_primal_feasibility(prob, context="Universal dynamic comparator")
     return np.asarray(W.value, dtype=float)
 
 
@@ -323,6 +327,7 @@ def regret(
     estimator: BaseOptimization,
     X: ArrayLike,
     *,
+    y: ArrayLike | None = None,
     comparator: BaseOptimization | None = None,
     regret_type: RegretType | str = RegretType.STATIC,
     average: bool | str = False,
@@ -339,8 +344,12 @@ def regret(
         ``all_weights_`` of shape (T, n) after fitting. Inputs are not mutated.
     X : array-like of shape (T, n)
         Net returns per period. Internally converted to gross relatives via `1 + r`.
+    y : array-like of shape (T,), optional
+        Benchmark returns for an online estimator with tracking error limits.
+        Passed to its ``fit_predict`` only. Hindsight comparators use ``X``.
     comparator : BaseOptimization, optional
-        For STATIC, fits the supplied comparator on a copy. Equal-weight
+        For STATIC, fits a copy and requires a single vector of weights
+        of shape (n_assets,). A portfolio frontier is ambiguous. Equal-weight
         comparisons can use :class:`~skfolio.optimization.EqualWeighted` directly;
         no ``partial_fit`` or wealth history is required. If None, solves
         the best fixed long-only, fully invested log-wealth portfolio.
@@ -400,14 +409,11 @@ def regret(
     relatives = 1.0 + values
     est = deepcopy(estimator)
     if isinstance(est, BaseOnlineOptimization):
-        portfolio = est.fit_predict(X)
-        gross = 1.0 + np.asarray(portfolio.returns)
-        if not np.all(np.isfinite(gross)) or np.any(gross <= 0):
-            raise ValueError(
-                "Portfolio gross returns must be finite and strictly positive"
-            )
-        online_losses = -np.log(gross)
+        portfolio = est.fit_predict(X, y=y)
+        online_losses = -np.log1p(portfolio.returns)
     else:
+        if y is not None:
+            raise ValueError("Benchmark returns in y require an online estimator")
         est.fit(X)
         if not hasattr(est, "all_weights_"):
             raise ValueError("estimator must expose pre-observation all_weights_")
@@ -421,6 +427,11 @@ def regret(
         if comparator is not None:
             comp = deepcopy(comparator).fit(X)
             w_star = np.asarray(comp.weights_, dtype=float)
+            if w_star.shape != (values.shape[1],):
+                raise ValueError(
+                    "Static regret requires a single comparator portfolio "
+                    "with weights_ of shape (n_assets,)."
+                )
         else:
             w_star = _solve_best_constant_weights(relatives)
         comp_losses = _losses_from_weights(relatives, w_star)
