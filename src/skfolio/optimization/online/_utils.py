@@ -31,9 +31,8 @@ def check_primal_feasibility(
             # CVXPY computes an exponential cone distance via a second solve.
             # Test the closed cone directly in log space, including y == 0.
             x, y, z = (np.asarray(arg.value, dtype=float) for arg in constraint.args)
-            residual = np.maximum.reduce(
-                [-y, -z, x + rel_entr(np.maximum(y, 0), np.maximum(z, 0) + tolerance)]
-            )
+            log_residual = x + rel_entr(np.maximum(y, 0), np.maximum(z, 0) + tolerance)
+            residual = np.maximum(np.maximum(-y, -z), log_residual)
         else:
             residual = constraint.violation()
         error = float(np.max(residual))
