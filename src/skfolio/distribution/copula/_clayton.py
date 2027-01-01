@@ -438,9 +438,9 @@ def _base_sample_scores(X: FloatArray, theta: float) -> FloatArray:
     if theta <= 0:
         raise ValueError("Theta must be greater than 1 for the Clayton copula.")
 
-    log_X = np.log(X)
-    log_smaller = np.min(log_X, axis=1)
-    log_larger = np.max(log_X, axis=1)
+    log_u, log_v = np.log(X).T
+    log_smaller = np.minimum(log_u, log_v)
+    log_larger = np.maximum(log_u, log_v)
 
     log_density = (
         np.log1p(theta)
@@ -486,9 +486,23 @@ def _base_cdf(X: FloatArray, theta: float) -> FloatArray:
 
     .. math::
         C(u,v) = \Bigl(u^{-\theta}+v^{-\theta}-1\Bigr)^{-1/\theta}.
+
+    Parameters
+    ----------
+    X : ndarray of shape (n_observations, 2)
+        Bivariate samples `(u, v)` with both margins in (0, 1).
+
+    theta : float
+        The dependence parameter (must be greater than 0).
+
+    Returns
+    -------
+    cdf : ndarray of shape (n_observations,)
+        CDF values for each observation.
     """
-    smaller = np.min(X, axis=1)
-    larger = np.max(X, axis=1)
+    u, v = X.T
+    smaller = np.minimum(u, v)
+    larger = np.maximum(u, v)
     log_sum = _log_scaled_sum(np.log(smaller), np.log(larger), theta=theta)
     return smaller * np.exp(-log_sum / theta)
 

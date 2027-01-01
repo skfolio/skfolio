@@ -393,3 +393,20 @@ def test_gumbel_strong_dependence_inverse(fitted_model, x, expected):
     fitted_model.theta_ = 80.0
     u = fitted_model.inverse_partial_derivative([x])
     np.testing.assert_allclose(1 - u, [expected], rtol=1e-6)
+
+
+def test_gumbel_inverse_partial_derivative_upper_tail(fitted_model):
+    """The inverse recovers the target probability both alone and in a batch.
+
+    Parameters
+    ----------
+    fitted_model : GumbelCopula
+        Fitted Gumbel copula without rotation.
+    """
+    fitted_model.theta_ = 12.0
+    p, v = 0.1, 1 - 1e-8
+    u_single = fitted_model.inverse_partial_derivative([[p, v]])[0]
+    u_batch = fitted_model.inverse_partial_derivative([[p, v], [0.3, 0.25]])[0]
+
+    recovered = fitted_model.partial_derivative([[u_single, v], [u_batch, v]])
+    np.testing.assert_allclose(recovered, p, rtol=1e-6)
