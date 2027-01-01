@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v1.18.11 (2027-01-01)
+
+### Bug Fixes
+
+- **model-selection**: Keep the whole benchmark when selecting asset columns
+  ([#620](https://github.com/skfolio/skfolio/pull/620),
+  [`d8feaed`](https://github.com/skfolio/skfolio/commit/d8feaed840db5051ccf91dac139d5de8c8bea760))
+
+
 ## v1.18.10 (2027-01-01)
 
 ### Bug Fixes
