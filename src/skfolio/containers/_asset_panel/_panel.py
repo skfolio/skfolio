@@ -1623,17 +1623,17 @@ def _info_categorical_lines(panel: AssetPanel) -> list[str]:
 
         lines.append("  Min number of assets per level (over time):")
         for lower, upper in buckets:
-            if lower == 0:
-                in_bucket = min_assets_per_level < upper  # ty: ignore[unsupported-operator]
+            if upper is None:
+                in_bucket = min_assets_per_level >= lower
+                label = f">= {lower}"
+            elif lower == 0:
+                in_bucket = min_assets_per_level < upper
                 label = f"< {upper}"
-            elif upper is not None:
+            else:
                 in_bucket = (min_assets_per_level >= lower) & (
                     min_assets_per_level < upper
                 )
                 label = f"{lower} - {upper}"
-            else:
-                in_bucket = min_assets_per_level >= lower
-                label = f">= {lower}"
 
             levels_in_bucket = levels[in_bucket]
             n_levels_in_bucket = len(levels_in_bucket)

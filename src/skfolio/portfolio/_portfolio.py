@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import numbers
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import numpy as np
 import pandas as pd
@@ -603,9 +603,10 @@ class Portfolio(BasePortfolio):
         if previous_weights is None:
             previous_weights = np.zeros(n_assets)
         elif np.isscalar(previous_weights):
-            if not np.isfinite(previous_weights):
+            previous_weight = cast(skt.RealScalar, previous_weights)
+            if not np.isfinite(previous_weight):
                 raise ValueError("previous_weights must be finite.")
-            previous_weights = np.full(n_assets, previous_weights, dtype=float)
+            previous_weights = np.full(n_assets, previous_weight, dtype=float)
         else:
             previous_weights = input_to_array(
                 items=previous_weights,
@@ -1002,7 +1003,7 @@ class Portfolio(BasePortfolio):
             return np.nan
         rets = _nan_to_zero(_to_numpy_returns(self.X))
         assets_std = standard_deviation(rets, sample_weight=self.sample_weight)
-        return self.weights @ assets_std / self.standard_deviation
+        return np.dot(self.weights, assets_std) / self.standard_deviation
 
     @property
     def sric(self) -> float:

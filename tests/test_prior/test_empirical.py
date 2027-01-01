@@ -68,6 +68,11 @@ def test_empirical_prior_log_normal(X):
     model1.fit(X)
     model2.fit(X)
 
+    np.testing.assert_array_equal(model2.mu_estimator_.feature_names_in_, X.columns)
+    np.testing.assert_array_equal(
+        model2.covariance_estimator_.feature_names_in_, X.columns
+    )
+
     np.testing.assert_almost_equal(
         model1.return_distribution_.mu, model2.return_distribution_.mu, 4
     )

@@ -3539,7 +3539,7 @@ def _measure_reported_risk(
         non_finite_message = "Optimization produced a non-finite 'risk' value."
         try:
             with np.errstate(over="raise", invalid="raise"):
-                returns = scenario_returns.value
+                returns = np.asarray(scenario_returns.value)
                 if drawdowns:
                     returns = mt.get_drawdowns(returns)
                 # Measures skip NaNs, which would hide a failed calculation.

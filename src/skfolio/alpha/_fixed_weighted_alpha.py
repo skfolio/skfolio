@@ -260,7 +260,7 @@ class FixedWeightedAlpha(BaseAlphaDescriptorComposition, BaseAlpha):
     ) -> FloatArray:
         """Convert composite scores to alpha in expected return units."""
         forecast = self.forecast_scale * composite_score
-        if self.forecast_unit is not ForecastUnit.IDIO_SHARPE:
+        if idio_variances is None:
             return forecast
         return forecast * np.sqrt(idio_variances)
 

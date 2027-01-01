@@ -1538,7 +1538,7 @@ def _plot_contribution_chart(
 
         for i in range(len(names)):
             name = names[i]
-            if has_unc_hover and not is_risk:
+            if has_unc_hover:
                 if hovertexts is None:
                     hovertexts = []
                 custom_data = np.column_stack([values[attr][:, i] for attr in attrs])
@@ -1567,17 +1567,11 @@ def _plot_contribution_chart(
                     _hover_template(name, contrib_names, show_exposure)
                 )
 
-        show_unc_band = (
-            has_unc_hover
-            and not is_risk
-            and confidence_level is not None
-            and z is not None
-        )
         layout_title: str | dict[str, Any] = title_rolling
-        if show_unc_band:
+        if has_unc_hover and confidence_level is not None and z is not None:
             band_width = np.where(
-                np.isfinite(se_matrix) & (se_matrix >= 0),  # ty: ignore[unsupported-operator]
-                z * se_matrix,  # ty: ignore[unsupported-operator]
+                np.isfinite(se_matrix) & (se_matrix >= 0),
+                z * se_matrix,
                 np.nan,
             )
             ci_pct = round(confidence_level * 100)
@@ -1604,7 +1598,7 @@ def _plot_contribution_chart(
             band_label=band_label,
         )
 
-    elif has_unc_hover and not is_risk:
+    elif has_unc_hover:
         mu_row = values[attrs[0]][0]
         se_row = se_matrix[0]
         hover_texts = [

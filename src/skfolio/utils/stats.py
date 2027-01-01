@@ -26,7 +26,7 @@ import scipy.spatial.distance as scd
 import scipy.special as scs
 from scipy.sparse import csr_matrix
 
-from skfolio.typing import ArrayLike, BoolArray, FloatArray, IntArray
+from skfolio.typing import ArrayLike, BoolArray, FloatArray, IntArray, RealScalar
 from skfolio.utils.tools import (
     AutoEnum,
     _validate_non_negative_integer,
@@ -109,14 +109,18 @@ class NBinsMethod(AutoEnum):
 
 @overload
 def safe_divide(  # numpydoc ignore=GL08
-    numerator: float, denominator: float, fill_value: float = 0.0, *, atol: float = 0.0
+    numerator: RealScalar,
+    denominator: RealScalar,
+    fill_value: float = 0.0,
+    *,
+    atol: float = 0.0,
 ) -> float: ...
 
 
 @overload
 def safe_divide(  # numpydoc ignore=GL08
-    numerator: float | FloatArray | IntArray,
-    denominator: float | FloatArray | IntArray,
+    numerator: RealScalar | FloatArray | IntArray,
+    denominator: RealScalar | FloatArray | IntArray,
     fill_value: float = 0.0,
     *,
     atol: float = 0.0,
@@ -124,8 +128,8 @@ def safe_divide(  # numpydoc ignore=GL08
 
 
 def safe_divide(
-    numerator: float | FloatArray | IntArray,
-    denominator: float | FloatArray | IntArray,
+    numerator: RealScalar | FloatArray | IntArray,
+    denominator: RealScalar | FloatArray | IntArray,
     fill_value: float = 0.0,
     *,
     atol: float = 0.0,
@@ -133,14 +137,14 @@ def safe_divide(
     """Safely divide arrays or scalars.
 
     Division is performed elementwise where `abs(denominator) > atol`. Elsewhere and for
-    any non-finite output produced by the division,`fill_value` is returned.
+    any non-finite output produced by the division, `fill_value` is returned.
 
     Parameters
     ----------
-    numerator : float or ndarray
+    numerator : real scalar or ndarray
         Numerator values.
 
-    denominator : float or ndarray
+    denominator : real scalar or ndarray
         Denominator values.
 
     fill_value : float, default=0.0

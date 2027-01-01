@@ -381,10 +381,9 @@ class CombinatorialPurgedCV(BaseCombinatorialCV):
             ] = -1
         self.index_train_test_ = index_train_test
 
-        fold_index = {
-            fold_id: np.argwhere(fold_index_num == fold_id).reshape(-1)
-            for fold_id in range(self.n_folds)
-        }
+        fold_index = [
+            np.flatnonzero(fold_index_num == fold_id) for fold_id in range(self.n_folds)
+        ]
         for i in range(self.n_splits):
             train_index = np.argwhere(index_train_test[:, i] == 0).reshape(-1)
             test_index_list: list[IntArray] = [

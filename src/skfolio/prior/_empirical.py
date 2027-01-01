@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import numbers
 import warnings
-from typing import Any
+from collections.abc import Callable
+from typing import Any, cast
 
 import numpy as np
 import sklearn.utils.metadata_routing as skm
@@ -18,7 +19,7 @@ import skfolio.typing as skt
 from skfolio.moments import BaseCovariance, BaseMu, EmpiricalCovariance, EmpiricalMu
 from skfolio.prior._base import BasePrior
 from skfolio.prior._model import ReturnDistribution
-from skfolio.typing import ArrayLike, BoolArray, StrArray
+from skfolio.typing import ArrayLike, BoolArray, FloatArray, StrArray
 from skfolio.utils._array_buffer import _ArrayBuffer
 from skfolio.utils.tools import _call_estimator, check_estimator
 
@@ -271,8 +272,10 @@ class EmpiricalPrior(BasePrior):
             self._initialize()
 
         if self.is_log_normal:
-            X_fit = np.log1p(X)
-            y_fit = np.log1p(y) if y is not None else None
+            # Applying log1p directly preserves pandas labels for the sub-estimators.
+            log1p = cast(Callable[[ArrayLike], ArrayLike], np.log1p)
+            X_fit = log1p(X)
+            y_fit = log1p(y) if y is not None else None
         else:
             X_fit = X
             y_fit = y
@@ -298,10 +301,10 @@ class EmpiricalPrior(BasePrior):
         covariance = self.covariance_estimator_.covariance_
 
         # Transform log moments to linear if needed
-        if self.is_log_normal:
-            # Scale copies so that the fitted sub-estimators keep the log moments.
-            mu = mu * self.investment_horizon  # ty: ignore[unsupported-operator]
-            covariance = covariance * self.investment_horizon  # ty: ignore[unsupported-operator]
+        if self.investment_horizon is not None:
+            # We scale copies so that the fitted sub-estimators keep the log moments.
+            mu = mu * self.investment_horizon
+            covariance = covariance * self.investment_horizon
 
             # Convert to linear returns distribution
             mu = np.exp(mu + 0.5 * np.diag(covariance))
@@ -324,18 +327,18 @@ class EmpiricalPrior(BasePrior):
         # scenarios stay usable by scenario-based risk measures. Columns of
         # non-investable assets are left unchanged and are removed downstream by
         # `ReturnDistribution.investable_subset`.
-        returns = self._returns_buffer.array
+        returns = cast(FloatArray, self._returns_buffer.array)
         investable = np.isfinite(mu) & np.isfinite(np.diag(covariance))
         missing = np.isnan(returns) & investable
         if missing.any():
             self._warn_zero_fill(missing)
-            returns = returns.copy()  # ty: ignore[missing-union-attribute]
+            returns = returns.copy()
             returns[missing] = 0.0
 
         self.return_distribution_ = ReturnDistribution(
             mu=mu,
             covariance=covariance,
-            returns=returns,  # ty: ignore[invalid-argument-type]
+            returns=returns,
         )
         return self
 

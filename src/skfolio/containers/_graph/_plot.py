@@ -399,7 +399,7 @@ def _spring_layout(connectivity: BoolArray) -> FloatArray:
         lengths = np.linalg.norm(displacement, axis=1, keepdims=True)
         positions += temperature * displacement / np.maximum(lengths, 0.01)
     positions -= positions.mean(axis=0)
-    return positions * np.sqrt(n_nodes) * _NODE_HEIGHT / np.abs(positions).max()
+    return positions * np.sqrt(n_nodes) * _NODE_HEIGHT / np.max(np.abs(positions))
 
 
 def _node_layers(connectivity: BoolArray) -> IntArray:
@@ -730,7 +730,7 @@ def _layered_layout(
         offset = np.array([left, top]) - origin
         positions[nodes] = component_positions + offset
         for (source, target), path in component_paths.items():
-            paths[nodes[source], nodes[target]] = path + offset
+            paths[int(nodes[source]), int(nodes[target])] = path + offset
         left += size[0] + _COMPONENT_GAP
         row_height = max(row_height, size[1])
     return positions, paths, preserve_aspect

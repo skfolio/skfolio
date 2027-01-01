@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 import warnings
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import sklearn as sk
@@ -343,7 +343,9 @@ class ImpliedCovariance(BaseCovariance):
 
         if self.volatility_risk_premium_adj is not None:
             if np.isscalar(self.volatility_risk_premium_adj):
-                volatility_risk_premium_adj = self.volatility_risk_premium_adj
+                volatility_risk_premium_adj = cast(
+                    skt.RealScalar, self.volatility_risk_premium_adj
+                )
             else:
                 volatility_risk_premium_adj = input_to_array(
                     items=self.volatility_risk_premium_adj,
@@ -359,7 +361,7 @@ class ImpliedCovariance(BaseCovariance):
                     "volatility_risk_premium_adj must contain a value for each assets, "
                     f"received {self.volatility_risk_premium_adj}"
                 )
-            if np.any(volatility_risk_premium_adj <= 0):  # ty: ignore[unsupported-operator]
+            if np.any(volatility_risk_premium_adj <= 0):
                 raise ValueError(
                     "volatility_risk_premium_adj must be strictly positive, "
                     f"received {self.volatility_risk_premium_adj}"
