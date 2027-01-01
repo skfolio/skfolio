@@ -272,7 +272,8 @@ class EmpiricalPrior(BasePrior):
             self._initialize()
 
         if self.is_log_normal:
-            # Applying log1p directly preserves pandas labels for the sub-estimators.
+            # NumPy 2.6's log1p overloads do not cover ArrayLike. Using np.asarray would
+            # discard the pandas labels needed by the sub-estimators.
             log1p = cast(Callable[[ArrayLike], ArrayLike], np.log1p)
             X_fit = log1p(X)
             y_fit = log1p(y) if y is not None else None
