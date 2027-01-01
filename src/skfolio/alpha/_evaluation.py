@@ -323,11 +323,13 @@ class AlphaForecastEvaluation:
                     self.rank_weighted_portfolio_return,
                     self.rank_weighted_turnover,
                     self.annualization_factor,
+                    holding_period=self.holding_period,
                 ),
                 "zscore_weighted_portfolio": _portfolio_stats(
                     self.zscore_weighted_portfolio_return,
                     self.zscore_weighted_turnover,
                     self.annualization_factor,
+                    holding_period=self.holding_period,
                 ),
             }
         ).T
@@ -338,7 +340,9 @@ class AlphaForecastEvaluation:
         for i, _ in enumerate(self.quantiles):
             records.append(
                 _annualized_return_stats(
-                    self.quantile_spread[:, i], self.annualization_factor
+                    self.quantile_spread[:, i],
+                    self.annualization_factor,
+                    holding_period=self.holding_period,
                 )
             )
         return pd.DataFrame(records, index=pd.Index(self.quantiles, name="quantile"))
@@ -1880,21 +1884,30 @@ def _correlation_stats(
 
 
 def _portfolio_stats(
-    returns: FloatArray, turnover: FloatArray, annualization_factor: float = 1.0
+    returns: FloatArray,
+    turnover: FloatArray,
+    annualization_factor: float = 1.0,
+    holding_period: int = 1,
 ) -> dict[str, float]:
     """Compute annualized return statistics with average turnover."""
-    return_stats = _annualized_return_stats(returns, annualization_factor)
+    return_stats = _annualized_return_stats(
+        returns, annualization_factor, holding_period=holding_period
+    )
     mean_turnover = float(sm.mean(turnover))
     return {**return_stats, "mean_turnover": mean_turnover}
 
 
 def _annualized_return_stats(
-    returns: FloatArray, annualization_factor: float = 1.0
+    returns: FloatArray,
+    annualization_factor: float = 1.0,
+    holding_period: int = 1,
 ) -> dict[str, float]:
-    """Compute annualized mean, volatility, IR and hit rate for returns."""
+    """Compute annualized mean, volatility, IR and hit rate for forward mean returns."""
     return_stats = _return_stats(returns)
     annualized_mean = return_stats["mean"] * annualization_factor
-    annualized_vol = return_stats["vol"] * np.sqrt(annualization_factor)
+    annualized_vol = return_stats["vol"] * np.sqrt(
+        annualization_factor * holding_period
+    )
     return {
         "annualized_mean": annualized_mean,
         "annualized_vol": annualized_vol,

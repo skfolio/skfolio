@@ -379,7 +379,7 @@ evaluation.portfolio_summary()
 
 # %%
 # The rank-weighted and z-score-weighted portfolios produce annualized returns
-# of 6.83% and 7.36%, with information ratios of 13.64 and 14.27. The high
+# of 6.86% and 7.41%, with information ratios of 4.32 and 4.53. The high
 # information ratios reflect diversification of idiosyncratic noise across the
 # broad cross-section. Both portfolios have an 84.3% hit rate. Mean one-way
 # turnover of 93.6% and 105.8% per rebalance also shows that transaction costs
