@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v1.18.9 (2027-01-01)
+
+### Bug Fixes
+
+- **typing**: Resolve type checking errors with NumPy 2.6.0
+  ([#689](https://github.com/skfolio/skfolio/pull/689),
+  [`05508af`](https://github.com/skfolio/skfolio/commit/05508afa715ca808a41bf506167cdde33788a068))
+
+
 ## v1.18.8 (2026-12-27)
 
 ### Bug Fixes
