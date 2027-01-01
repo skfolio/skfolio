@@ -8,10 +8,12 @@ import scipy.linalg as sla
 from sklearn import config_context
 
 from skfolio.moments import ImpliedCovariance
+from skfolio.optimization import MeanRisk, ObjectiveFunction
 from skfolio.prior import EmpiricalPrior
 from skfolio.uncertainty_set import (
     BootstrapCovarianceUncertaintySet,
     BootstrapMuUncertaintySet,
+    UncertaintySetShape,
 )
 from skfolio.utils import bootstrap
 
@@ -72,6 +74,41 @@ class TestBootstrapMuUncertaintySet:
             model.fit(X, implied_vol=implied_vol)
 
         assert model.prior_estimator_.covariance_estimator_.r2_scores_.shape == (20,)
+
+    @pytest.mark.parametrize(
+        ("shape", "expected_norm", "expected_dual_norm"),
+        [
+            (UncertaintySetShape.BOX, np.inf, 1.0),
+            (UncertaintySetShape.DIAMOND, 1.0, np.inf),
+        ],
+    )
+    def test_box_and_diamond_shapes(self, X, shape, expected_norm, expected_dual_norm):
+        ref = BootstrapMuUncertaintySet(n_bootstrap_samples=50, seed=42).fit(X)
+        model = BootstrapMuUncertaintySet(
+            n_bootstrap_samples=50, seed=42, shape=shape
+        ).fit(X)
+
+        assert model.uncertainty_set_.norm == expected_norm
+        assert model.uncertainty_set_.dual_norm == expected_dual_norm
+        np.testing.assert_array_equal(
+            model.uncertainty_set_.geometry, ref.uncertainty_set_.geometry
+        )
+
+        opt = MeanRisk(
+            objective_function=ObjectiveFunction.MAXIMIZE_UTILITY,
+            mu_uncertainty_set_estimator=BootstrapMuUncertaintySet(
+                n_bootstrap_samples=50, seed=42, shape=shape
+            ),
+        ).fit(X)
+        assert np.all(np.isfinite(opt.weights_))
+        np.testing.assert_allclose(np.sum(opt.weights_), 1.0, atol=1e-5)
+
+    def test_invalid_shape(self, X):
+        with pytest.raises(TypeError, match="`shape` must be an `UncertaintySetShape`"):
+            BootstrapMuUncertaintySet(
+                n_bootstrap_samples=10,
+                shape="diamond",  # type: ignore[arg-type]
+            ).fit(X)
 
 
 class TestBootstrapCovarianceUncertaintySet:

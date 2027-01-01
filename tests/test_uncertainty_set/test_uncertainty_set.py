@@ -3,7 +3,24 @@
 import numpy as np
 import pytest
 
-from skfolio.uncertainty_set import CompactCovarianceUncertaintySet, UncertaintySet
+from skfolio.uncertainty_set import (
+    CompactCovarianceUncertaintySet,
+    UncertaintySet,
+    UncertaintySetShape,
+)
+
+
+@pytest.mark.parametrize(
+    ("shape", "expected_norm"),
+    [
+        (UncertaintySetShape.ELLIPSOIDAL, 2.0),
+        (UncertaintySetShape.BOX, np.inf),
+        (UncertaintySetShape.DIAMOND, 1.0),
+    ],
+)
+def test_uncertainty_set_shape_norm(shape, expected_norm):
+    """Each canonical uncertainty-set shape maps to its expected Lp norm."""
+    assert shape.norm == expected_norm
 
 
 @pytest.mark.parametrize(

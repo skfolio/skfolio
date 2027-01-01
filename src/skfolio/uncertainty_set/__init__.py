@@ -15,6 +15,7 @@ from skfolio.uncertainty_set._empirical import (
 from skfolio.uncertainty_set._model import (
     CompactCovarianceUncertaintySet,
     UncertaintySet,
+    UncertaintySetShape,
 )
 from skfolio.uncertainty_set._orthogonal import (
     OrthogonalCovarianceUncertaintySet,
@@ -32,4 +33,5 @@ __all__ = [
     "OrthogonalCovarianceUncertaintySet",
     "OrthogonalMuUncertaintySet",
     "UncertaintySet",
+    "UncertaintySetShape",
 ]
