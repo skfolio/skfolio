@@ -655,7 +655,7 @@ def test_vine_copula(X, expected_marginals, expected_trees):
     n_samples = 100
     sample = model.sample(n_samples=n_samples)
     assert sample.shape == (n_samples, 20)
-    with pytest.warns(UserWarning, match="^The structure of the fitted"):
+    with pytest.warns(UserWarning, match="cannot sample all conditioning assets first"):
         sample = model.sample(
             n_samples=n_samples,
             conditioning={
@@ -669,7 +669,7 @@ def test_vine_copula(X, expected_marginals, expected_trees):
     _ = model.fitted_repr
 
     _ = model.plot_scatter_matrix(X, n_samples=n_samples)
-    with pytest.warns(UserWarning, match="^The structure of the fitted"):
+    with pytest.warns(UserWarning, match="cannot sample all conditioning assets first"):
         _ = model.plot_scatter_matrix(
             n_samples=n_samples,
             conditioning={
@@ -1099,20 +1099,34 @@ def test_vine_copula_conditional_sampling(X):
     )
 
 
-def test_vine_copula_conditional_sampling_without_priority(X):
+@pytest.mark.filterwarnings("error::UserWarning")
+def test_vine_conditional_sample_without_central_assets(X):
     model = VineCopula(
-        n_jobs=-1,
         marginal_candidates=[Gaussian()],
         copula_candidates=[GaussianCopula()],
+        random_state=42,
     )
     model.fit(X)
 
-    for i in range(20):
-        with pytest.warns(UserWarning, match="^When performing conditional sampling"):
-            sample = model.sample(
-                n_samples=1000, conditioning={i: -np.ones(1000) * 0.5}
-            )
-            assert sample.shape == (1000, 20)
+    values = np.array([-0.05, 0.0, 0.05])
+    for i in range(X.shape[1]):
+        samples = model.sample(n_samples=len(values), conditioning={i: values})
+        assert samples.shape == (len(values), X.shape[1])
+        np.testing.assert_array_equal(samples[:, i], values)
+
+    # BAC and JPM are positively correlated. Reusing the seed isolates the effect of the
+    # BAC return on each simulated JPM return.
+    jpm = X.columns.get_loc("JPM")
+    down = model.sample(n_samples=5, conditioning={"BAC": -0.05})
+    up = model.sample(n_samples=5, conditioning={"BAC": 0.05})
+    assert np.all(down[:, jpm] < up[:, jpm])
+
+    # BAC and JPM share an edge in the first tree, so both can be sampled first without
+    # being marked as central during fitting.
+    samples = model.sample(conditioning={"BAC": -0.05, "JPM": -0.04})
+    np.testing.assert_array_equal(
+        samples[0, X.columns.get_indexer(["BAC", "JPM"])], [-0.05, -0.04]
+    )
 
 
 @pytest.fixture(scope="module")
@@ -1127,14 +1141,36 @@ def gaussian_vine(X):
     return model.fit(X)
 
 
+@pytest.fixture(scope="module")
+def gaussian_vine_moments(gaussian_vine):
+    """Estimate the unconditional moments once for all conditioning sets.
+
+    Parameters
+    ----------
+    gaussian_vine : VineCopula
+        Fitted vine with Gaussian marginals and copulas.
+
+    Returns
+    -------
+    mean : ndarray of shape (n_assets,)
+        Sample mean of each asset.
+
+    cov : ndarray of shape (n_assets, n_assets)
+        Sample covariance matrix.
+    """
+    samples = gaussian_vine.sample(n_samples=100_000)
+    return samples.mean(axis=0), np.cov(samples.T)
+
+
 @pytest.mark.parametrize(
     "assets", [["BAC"], ["GE"], ["JPM"], ["AAPL", "JPM"], ["AAPL", "JPM", "XOM"]]
 )
-@pytest.mark.filterwarnings("ignore:When performing conditional sampling")
-def test_vine_conditional_sample_distribution(X, gaussian_vine, assets):
+@pytest.mark.filterwarnings("error::UserWarning")
+def test_vine_conditional_sample_distribution(
+    X, gaussian_vine, gaussian_vine_moments, assets
+):
     """With Gaussian marginals and copulas, the conditional law has a closed form."""
-    samples = gaussian_vine.sample(n_samples=100_000)
-    mean, cov = samples.mean(axis=0), np.cov(samples.T)
+    mean, cov = gaussian_vine_moments
     std = np.sqrt(np.diag(cov))
 
     cond = [X.columns.get_loc(asset) for asset in assets]
@@ -1160,9 +1196,18 @@ def test_vine_conditional_sample_distribution(X, gaussian_vine, assets):
 
 def test_vine_conditional_sample_incompatible_structure(gaussian_vine):
     """JPM links AAPL and XOM, so it cannot be sampled last given only these two."""
-    with pytest.warns(UserWarning, match="samples do not follow the conditional"):
-        samples = gaussian_vine.sample(conditioning={"AAPL": -0.05, "XOM": -0.05})
+    with pytest.warns(
+        UserWarning, match="may not follow the requested conditional"
+    ) as record:
+        samples = gaussian_vine.sample(conditioning={"XOM": -0.05, "AAPL": -0.05})
+    assert len(record) == 1
+    assert "central_assets=['AAPL', 'XOM']" in str(record[0].message)
     assert samples.shape == (1, 20)
+
+
+def test_vine_conditional_sample_incompatible_indices(small_model):
+    with pytest.warns(UserWarning, match=r"central_assets=\[1, 2\]"):
+        small_model.sample(conditioning={2: -0.01, 1: -0.01})
 
 
 @pytest.mark.parametrize("max_depth", [2, 3, 4, 10, None])
@@ -1370,7 +1415,6 @@ def test_vine_sample_truncated_consistency(X):
     np.testing.assert_almost_equal(samples, ref_samples)
 
 
-@pytest.mark.filterwarnings("ignore: When performing conditional sampling")
 @pytest.mark.parametrize(
     "conditioning,log_transform,expected",
     [
@@ -1593,7 +1637,6 @@ def test_vine_fit_raise():
         model.fit(X)
 
 
-@pytest.mark.filterwarnings("ignore: When performing conditional sampling")
 def test_vine_sample_raise(X):
     model = VineCopula(
         marginal_candidates=[Gaussian()],
