@@ -64,7 +64,9 @@ def prices_to_returns(
 
     nan_threshold : float, default=1.0
         Drop observations (rows) that have a percentage of missing assets prices above
-        this threshold. The default (`1.0`) is to keep all the observations.
+        this threshold. The default (`1.0`) does not filter observations by their
+        percentage of missing prices. Other missing-data cleanup still applies
+        (see Notes).
 
     drop_inceptions_nan : bool, default=True
         If set to True, observations at the beginning are dropped if any of
@@ -75,8 +77,10 @@ def prices_to_returns(
 
     fill_nan : bool, default=True
         If set to True, missing prices (NaNs) are forward filled using the previous
-        price. Otherwise, NaNs are kept and the returns of the periods ending on and
-        immediately after a missing price are NaN.
+        price. Otherwise, missing prices in retained observations are kept, and
+        the returns ending on and immediately after them are NaN. Observations
+        where all prices remain missing are removed before returns are computed
+        (see Notes).
 
     Returns
     -------
@@ -85,6 +89,14 @@ def prices_to_returns(
 
     y : DataFrame, optional
         The DataFrame of price returns of the input `y` when provided.
+
+    Notes
+    -----
+    Observations where every price is still missing after optional forward filling
+    are removed, including when `fill_nan=False` or `drop_inceptions_nan=False`.
+    Returns are then computed between consecutive retained observations, so a
+    return after a removed observation can span multiple input periods. See
+    :ref:`Missing prices and observation intervals <missing_price_periods>`.
 
     References
     ----------

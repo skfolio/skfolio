@@ -168,6 +168,47 @@ in the annualized variants (e.g. `annualized_sharpe_ratio`), using its
 `annualization_factor` parameter.
 
 
+.. _missing_price_periods:
+
+Missing prices and observation intervals
+========================================
+
+:func:`~skfolio.preprocessing.prices_to_returns` cleans the price data before
+computing returns. ``nan_threshold`` can remove observations with too many
+missing asset prices, and ``drop_inceptions_nan=True`` removes leading
+incomplete observations. After optional forward filling, observations where
+every price is still missing are also removed. This last cleanup applies even
+with ``fill_nan=False`` and ``drop_inceptions_nan=False``.
+
+Setting ``fill_nan=False`` preserves missing prices within retained observations;
+it does not guarantee that every input date is retained. For example:
+
+.. code-block:: python
+
+    import numpy as np
+    import pandas as pd
+    from skfolio.preprocessing import prices_to_returns
+
+    prices = pd.DataFrame(
+        {"Asset": [100.0, 110.0, np.nan, 121.0]},
+        index=pd.date_range("2026-01-01", periods=4),
+    )
+    returns = prices_to_returns(prices, fill_nan=False)
+    print(returns)
+
+.. code-block:: text
+
+                Asset
+    2026-01-02    0.1
+    2026-01-04    0.1
+
+The all-missing January 3 observation is removed. The January 4 return is
+``121 / 110 - 1``, measured from January 2 to January 4, rather than over one input
+period. With the default ``fill_nan=True``, the January 3 price is forward filled
+instead, and that date is retained with a zero return. Check the retained dates
+before interpreting the output as fixed-frequency returns.
+
+
 .. rubric:: References
 
 .. [1] Note on simple and logarithmic return, Panna Miskolczi (2017)
