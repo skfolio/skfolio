@@ -168,6 +168,10 @@ class DenoiseCovariance(BaseCovariance):
                 x_var * (1 + (1.0 / q) ** 0.5) ** 2,
             )
             e_val_lin = np.linspace(e_min, e_max, 1000)
+            if e_min == 0:
+                # At q = 1 the Marchenko-Pastur density diverges at zero.
+                # Compare both densities only on the positive grid points.
+                e_val_lin = e_val_lin[1:]
             pdf_0 = (
                 q
                 / (2 * np.pi * x_var * e_val_lin)
