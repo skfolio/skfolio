@@ -68,6 +68,11 @@ def test_empirical_prior_log_normal(X):
     model1.fit(X)
     model2.fit(X)
 
+    np.testing.assert_array_equal(model2.mu_estimator_.feature_names_in_, X.columns)
+    np.testing.assert_array_equal(
+        model2.covariance_estimator_.feature_names_in_, X.columns
+    )
+
     np.testing.assert_almost_equal(
         model1.return_distribution_.mu, model2.return_distribution_.mu, 4
     )
@@ -191,6 +196,19 @@ class TestPartialFit:
         np.testing.assert_array_almost_equal(
             stream.return_distribution_.covariance,
             ref.return_distribution_.covariance,
+        )
+
+    def test_horizon_change_alone_does_not_transform_linear_moments(self, X):
+        model = _make_ew_prior()
+        split = len(X) // 2
+        model.partial_fit(X.iloc[:split])
+        model.set_params(investment_horizon=252)
+        model.partial_fit(X.iloc[split:])
+
+        distribution = model.return_distribution_
+        np.testing.assert_array_equal(distribution.mu, model.mu_estimator_.mu_)
+        np.testing.assert_array_equal(
+            distribution.covariance, model.covariance_estimator_.covariance_
         )
 
     def test_returns_accumulation(self, X):

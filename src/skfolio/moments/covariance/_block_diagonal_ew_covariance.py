@@ -833,7 +833,7 @@ class BlockDiagonalEWCovariance(BaseCovariance):
             return issues
 
         abs_corr = np.abs(corr)
-        if abs_corr.min() < _WEAK_CORRELATION:
+        if np.min(abs_corr) < _WEAK_CORRELATION:
             i, j = np.unravel_index(np.argmin(abs_corr), abs_corr.shape)
             assets = (
                 self.feature_names_in_[idx]
@@ -1015,7 +1015,8 @@ def _split_groups(labels: IntArray) -> list[IntArray]:
     order = np.argsort(labels, kind="stable")
     sizes = np.bincount(labels)
     ends = sizes.cumsum()
-    return [order[ends[i] - sizes[i] : ends[i]] for i in np.flatnonzero(sizes > 1)]
+    starts = ends - sizes
+    return [order[starts[i] : ends[i]] for i in np.flatnonzero(sizes > 1)]
 
 
 def _cluster_assets(

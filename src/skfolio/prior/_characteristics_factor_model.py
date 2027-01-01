@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import warnings
 from graphlib import TopologicalSorter
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 
 import numpy as np
 import pandas as pd
@@ -2937,7 +2937,8 @@ class CharacteristicsFactorModel(BasePrior, BaseComposition):
         # Sparsify via thresholding (preserve diagonal ones). `np.where` also zeroes
         # non-finite correlations (asset pairs within the correlation estimator
         # warmup), which would otherwise survive thresholding as NaN.
-        keep = np.abs(corr) > self.idio_corr_threshold
+        threshold = cast(float, self.idio_corr_threshold)
+        keep = np.abs(corr) > threshold
         np.fill_diagonal(keep, True)
         corr = np.where(keep, corr, 0.0)
 

@@ -36,6 +36,7 @@ from skfolio.portfolio._utils import (
 from skfolio.typing import AnyArray, ArrayLike, FloatArray, IntArray, StrArray
 from skfolio.utils.tools import (
     _get_liquidation_turnover_and_cost,
+    _is_real_number,
     args_names,
     cached_property_slots,
     default_asset_names,
@@ -602,7 +603,7 @@ class Portfolio(BasePortfolio):
 
         if previous_weights is None:
             previous_weights = np.zeros(n_assets)
-        elif np.isscalar(previous_weights):
+        elif _is_real_number(previous_weights):
             if not np.isfinite(previous_weights):
                 raise ValueError("previous_weights must be finite.")
             previous_weights = np.full(n_assets, previous_weights, dtype=float)
@@ -1002,7 +1003,7 @@ class Portfolio(BasePortfolio):
             return np.nan
         rets = _nan_to_zero(_to_numpy_returns(self.X))
         assets_std = standard_deviation(rets, sample_weight=self.sample_weight)
-        return self.weights @ assets_std / self.standard_deviation
+        return np.dot(self.weights, assets_std) / self.standard_deviation
 
     @property
     def sric(self) -> float:
