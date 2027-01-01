@@ -131,6 +131,10 @@ class ImpliedCovariance(BaseCovariance):
     prior_covariance_estimator_ : BaseEstimator
         Fitted prior covariance estimator.
 
+    location_ : ndarray of shape (n_assets,)
+        Estimated mean, available when the fitted prior covariance estimator
+        exposes it.
+
     pred_realised_vols_ : ndarray of shape (n_assets,)
         The predicted realised volatilities
 
@@ -311,6 +315,11 @@ class ImpliedCovariance(BaseCovariance):
         self.prior_covariance_estimator_.fit(
             X, y, **routed_params.prior_covariance_estimator.fit
         )
+
+        if hasattr(self.prior_covariance_estimator_, "location_"):
+            self.location_ = self.prior_covariance_estimator_.location_
+        elif hasattr(self, "location_"):
+            del self.location_
 
         corr, _ = cov_to_corr(self.prior_covariance_estimator_.covariance_)
 

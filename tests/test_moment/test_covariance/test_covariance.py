@@ -12,6 +12,7 @@ from sklearn.covariance import OAS as SklearnOAS
 from sklearn.covariance import EmpiricalCovariance as SklearnEmpiricalCovariance
 from sklearn.covariance import LedoitWolf as SklearnLedoitWolf
 from sklearn.covariance import ShrunkCovariance as SklearnShrunkCovariance
+from sklearn.frozen import FrozenEstimator
 from sklearn.model_selection import cross_val_score
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
@@ -45,6 +46,7 @@ from skfolio.typing import FloatArray
 from skfolio.utils.stats import (
     _squared_mahalanobis_dist_from_cholesky,
     safe_cholesky,
+    squared_mahalanobis_dist,
 )
 
 
@@ -1209,6 +1211,53 @@ class TestDenoiseCovariance:
         DenoiseCovariance().fit(X)
         np.testing.assert_allclose(fitted_variances, [2 / 3], atol=0.02)
 
+    def test_location_and_inference_use_wrapped_estimator(self):
+        rng = np.random.default_rng(17)
+        mean = [2.0, -1.0, 4.0, 0.5]
+        X = rng.normal(loc=mean, size=(150, 4))
+        X_test = rng.normal(loc=mean, size=(25, 4))
+
+        model = DenoiseCovariance().fit(X)
+        base = model.covariance_estimator_
+        np.testing.assert_allclose(model.location_, base.location_)
+
+        expected_maha = squared_mahalanobis_dist(
+            X_test, model.covariance_, mean=base.location_
+        )
+        zero_mean_maha = squared_mahalanobis_dist(X_test, model.covariance_, mean=None)
+        np.testing.assert_allclose(model.mahalanobis(X_test), expected_maha)
+        assert expected_maha.mean() < zero_mean_maha.mean()
+
+        expected_score = _manual_observed_subspace_score(
+            X_test, model.covariance_, base.location_
+        )
+        zero_mean_score = _manual_observed_subspace_score(
+            X_test, model.covariance_, None
+        )
+        assert model.score(X_test) == pytest.approx(expected_score)
+        assert expected_score > zero_mean_score
+
+        centered = DenoiseCovariance(
+            covariance_estimator=EmpiricalCovariance(assume_centered=True)
+        ).fit(X)
+        np.testing.assert_array_equal(centered.location_, np.zeros(X.shape[1]))
+
+        frozen = DenoiseCovariance(
+            covariance_estimator=FrozenEstimator(EmpiricalCovariance().fit(X))
+        ).fit(X)
+        np.testing.assert_allclose(frozen.location_, base.location_)
+
+        # Refitting with an estimator without a mean must not retain a stale mean.
+        model.set_params(covariance_estimator=GerberCovariance()).fit(X)
+        assert not hasattr(model, "location_")
+        np.testing.assert_allclose(
+            model.mahalanobis(X_test),
+            squared_mahalanobis_dist(X_test, model.covariance_, mean=None),
+        )
+        assert model.score(X_test) == pytest.approx(
+            _manual_observed_subspace_score(X_test, model.covariance_, None)
+        )
+
 
 class TestDetoneCovariance:
     @pytest.mark.filterwarnings("ignore:The covariance matrix is not positive definite")
@@ -1680,6 +1729,47 @@ class TestDetoneCovariance:
 
         assert model.covariance_estimator_.r2_scores_.shape == (20,)
         assert model.covariance_.shape == (20, 20)
+
+    @pytest.mark.filterwarnings("ignore:The covariance matrix is not positive definite")
+    def test_location_and_inference_use_wrapped_estimator(self):
+        rng = np.random.default_rng(17)
+        mean = [2.0, -1.0, 4.0, 0.5]
+        X = rng.normal(loc=mean, size=(150, 4))
+        X_test = rng.normal(loc=mean, size=(25, 4))
+
+        model = DetoneCovariance().fit(X)
+        base = model.covariance_estimator_
+        np.testing.assert_allclose(model.location_, base.location_)
+
+        expected_maha = squared_mahalanobis_dist(
+            X_test, model.covariance_, mean=base.location_
+        )
+        zero_mean_maha = squared_mahalanobis_dist(X_test, model.covariance_, mean=None)
+        np.testing.assert_allclose(model.mahalanobis(X_test), expected_maha)
+        assert expected_maha.mean() < zero_mean_maha.mean()
+
+        expected_score = _manual_observed_subspace_score(
+            X_test, model.covariance_, base.location_
+        )
+        zero_mean_score = _manual_observed_subspace_score(
+            X_test, model.covariance_, None
+        )
+        assert model.score(X_test) == pytest.approx(expected_score)
+        assert expected_score > zero_mean_score
+
+        nested = DetoneCovariance(covariance_estimator=DenoiseCovariance()).fit(X)
+        np.testing.assert_allclose(nested.location_, base.location_)
+
+        # Refitting with an estimator without a mean must not retain a stale mean.
+        model.set_params(covariance_estimator=GerberCovariance()).fit(X)
+        assert not hasattr(model, "location_")
+        np.testing.assert_allclose(
+            model.mahalanobis(X_test),
+            squared_mahalanobis_dist(X_test, model.covariance_, mean=None),
+        )
+        assert model.score(X_test) == pytest.approx(
+            _manual_observed_subspace_score(X_test, model.covariance_, None)
+        )
 
 
 class TestGerberCovariance:

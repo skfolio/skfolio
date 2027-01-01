@@ -6,8 +6,14 @@ import pytest
 import sklearn.linear_model as skl
 from sklearn import config_context
 from sklearn.exceptions import UnsetMetadataPassedError
+from sklearn.frozen import FrozenEstimator
 
-from skfolio.moments import ImpliedCovariance, LedoitWolf
+from skfolio.moments import (
+    EmpiricalCovariance,
+    GerberCovariance,
+    ImpliedCovariance,
+    LedoitWolf,
+)
 from skfolio.moments.covariance._implied_covariance import (
     _compute_implied_vol,
     _compute_realised_vol,
@@ -15,6 +21,11 @@ from skfolio.moments.covariance._implied_covariance import (
 )
 from skfolio.optimization import MeanRisk
 from skfolio.prior import EmpiricalPrior
+from skfolio.utils.stats import (
+    _squared_mahalanobis_dist_from_cholesky,
+    safe_cholesky,
+    squared_mahalanobis_dist,
+)
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
@@ -610,3 +621,84 @@ def test_implied_covariance_implied_vol_shape_mismatch(X):
     model = ImpliedCovariance()
     with pytest.raises(ValueError, match=r"implied_vol.shape == .* expected"):
         model.fit(X, implied_vol=np.ones((len(X), 3)))
+
+
+@pytest.mark.parametrize("premium", [None, 1.0])
+def test_implied_covariance_location_and_inference(premium):
+    rng = np.random.default_rng(17)
+    mean = [2.0, -1.0, 4.0, 0.5]
+    X = rng.normal(loc=mean, size=(150, 4))
+    X_test = rng.normal(loc=mean, size=(25, 4))
+    implied_vol = rng.uniform(0.15, 0.35, size=X.shape)
+
+    model = ImpliedCovariance(volatility_risk_premium_adj=premium).fit(
+        X, implied_vol=implied_vol
+    )
+    prior = model.prior_covariance_estimator_
+    np.testing.assert_allclose(model.location_, prior.location_)
+
+    expected_maha = squared_mahalanobis_dist(
+        X_test, model.covariance_, mean=prior.location_
+    )
+    zero_mean_maha = squared_mahalanobis_dist(X_test, model.covariance_, mean=None)
+    np.testing.assert_allclose(model.mahalanobis(X_test), expected_maha)
+    assert expected_maha.mean() < zero_mean_maha.mean()
+
+    chol = safe_cholesky(covariance=model.covariance_)
+    logdet = 2.0 * np.sum(np.log(np.diag(chol)))
+    expected_score = float(
+        0.5
+        * (
+            -logdet
+            - np.mean(
+                _squared_mahalanobis_dist_from_cholesky(
+                    X_test, cholesky=chol, mean=prior.location_
+                )
+            )
+            - X_test.shape[1] * np.log(2.0 * np.pi)
+        )
+    )
+    zero_mean_score = float(
+        0.5
+        * (
+            -logdet
+            - np.mean(
+                _squared_mahalanobis_dist_from_cholesky(
+                    X_test, cholesky=chol, mean=None
+                )
+            )
+            - X_test.shape[1] * np.log(2.0 * np.pi)
+        )
+    )
+    assert model.score(X_test) == pytest.approx(expected_score)
+    assert expected_score > zero_mean_score
+
+    frozen = ImpliedCovariance(
+        prior_covariance_estimator=FrozenEstimator(EmpiricalCovariance().fit(X)),
+        volatility_risk_premium_adj=premium,
+    ).fit(X, implied_vol=implied_vol)
+    np.testing.assert_allclose(frozen.location_, prior.location_)
+
+    # Refitting with a prior estimator without a mean must not retain a stale mean.
+    model.set_params(prior_covariance_estimator=GerberCovariance()).fit(
+        X, implied_vol=implied_vol
+    )
+    assert not hasattr(model, "location_")
+    np.testing.assert_allclose(
+        model.mahalanobis(X_test),
+        squared_mahalanobis_dist(X_test, model.covariance_, mean=None),
+    )
+    chol_gerber = safe_cholesky(covariance=model.covariance_)
+    zero_mean_gerber_score = float(
+        0.5
+        * (
+            -2.0 * np.sum(np.log(np.diag(chol_gerber)))
+            - np.mean(
+                _squared_mahalanobis_dist_from_cholesky(
+                    X_test, cholesky=chol_gerber, mean=None
+                )
+            )
+            - X_test.shape[1] * np.log(2.0 * np.pi)
+        )
+    )
+    assert model.score(X_test) == pytest.approx(zero_mean_gerber_score)
