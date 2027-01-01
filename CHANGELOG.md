@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v1.18.12 (2027-01-01)
+
+### Bug Fixes
+
+- **distribution**: Keep Clayton and Gumbel copulas accurate under strong dependence
+  ([#622](https://github.com/skfolio/skfolio/pull/622),
+  [`4375bd7`](https://github.com/skfolio/skfolio/commit/4375bd77504182f2ab7e658e8ab716bed744d289))
+
+
 ## v1.18.11 (2027-01-01)
 
 ### Bug Fixes
