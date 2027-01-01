@@ -198,6 +198,19 @@ class TestPartialFit:
             ref.return_distribution_.covariance,
         )
 
+    def test_horizon_change_alone_does_not_transform_linear_moments(self, X):
+        model = _make_ew_prior()
+        split = len(X) // 2
+        model.partial_fit(X.iloc[:split])
+        model.set_params(investment_horizon=252)
+        model.partial_fit(X.iloc[split:])
+
+        distribution = model.return_distribution_
+        np.testing.assert_array_equal(distribution.mu, model.mu_estimator_.mu_)
+        np.testing.assert_array_equal(
+            distribution.covariance, model.covariance_estimator_.covariance_
+        )
+
     def test_returns_accumulation(self, X):
         """partial_fit accumulates raw returns across calls."""
         X_arr = np.asarray(X)

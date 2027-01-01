@@ -432,6 +432,8 @@ def test_implied_covariance_no_intercept(X, implied_vol):
         (1, 1),
         (1.5, 1.5),
         (100, 100),
+        (np.float32(1.5), 1.5),
+        (np.int64(2), 2),
         (np.arange(1, 21), np.arange(1, 21)),
         (
             {
@@ -469,6 +471,13 @@ def test_implied_covariance_volatility_risk_premium_adj(
 
     res = np.asarray(implied_vol.iloc[-1] / np.sqrt(252) / expected)
     np.testing.assert_almost_equal(model.pred_realised_vols_, res)
+
+
+@pytest.mark.parametrize("premium", [True, np.bool_(True), "1.0", 1 + 1j])
+def test_implied_covariance_rejects_non_real_scalar_premium(X, implied_vol, premium):
+    model = ImpliedCovariance(volatility_risk_premium_adj=premium)
+    with pytest.raises(ValueError, match="volatility_risk_premium_adj"):
+        model.fit(X, implied_vol=implied_vol)
 
 
 @pytest.mark.parametrize("volatility_risk_premium_adj", [-0.5, 0])

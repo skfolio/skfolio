@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import numbers
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import numpy as np
 import pandas as pd
@@ -36,6 +36,7 @@ from skfolio.portfolio._utils import (
 from skfolio.typing import AnyArray, ArrayLike, FloatArray, IntArray, StrArray
 from skfolio.utils.tools import (
     _get_liquidation_turnover_and_cost,
+    _is_real_number,
     args_names,
     cached_property_slots,
     default_asset_names,
@@ -602,11 +603,10 @@ class Portfolio(BasePortfolio):
 
         if previous_weights is None:
             previous_weights = np.zeros(n_assets)
-        elif np.isscalar(previous_weights):
-            previous_weight = cast(skt.RealScalar, previous_weights)
-            if not np.isfinite(previous_weight):
+        elif _is_real_number(previous_weights):
+            if not np.isfinite(previous_weights):
                 raise ValueError("previous_weights must be finite.")
-            previous_weights = np.full(n_assets, previous_weight, dtype=float)
+            previous_weights = np.full(n_assets, previous_weights, dtype=float)
         else:
             previous_weights = input_to_array(
                 items=previous_weights,

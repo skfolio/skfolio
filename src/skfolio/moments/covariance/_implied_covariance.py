@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 import warnings
-from typing import Any, cast
+from typing import Any
 
 import numpy as np
 import sklearn as sk
@@ -27,6 +27,7 @@ from skfolio.moments.covariance._empirical_covariance import EmpiricalCovariance
 from skfolio.typing import ArrayLike, FloatArray
 from skfolio.utils.stats import corr_to_cov, cov_to_corr
 from skfolio.utils.tools import (
+    _is_real_number,
     check_estimator,
     get_feature_names,
     input_to_array,
@@ -342,10 +343,8 @@ class ImpliedCovariance(BaseCovariance):
             implied_vol /= np.sqrt(self.annualization_factor)
 
         if self.volatility_risk_premium_adj is not None:
-            if np.isscalar(self.volatility_risk_premium_adj):
-                volatility_risk_premium_adj = cast(
-                    skt.RealScalar, self.volatility_risk_premium_adj
-                )
+            if _is_real_number(self.volatility_risk_premium_adj):
+                volatility_risk_premium_adj = self.volatility_risk_premium_adj
             else:
                 volatility_risk_premium_adj = input_to_array(
                     items=self.volatility_risk_premium_adj,

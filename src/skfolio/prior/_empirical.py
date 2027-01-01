@@ -301,7 +301,7 @@ class EmpiricalPrior(BasePrior):
         covariance = self.covariance_estimator_.covariance_
 
         # Transform log moments to linear if needed
-        if self.investment_horizon is not None:
+        if self.is_log_normal and self.investment_horizon is not None:
             # We scale copies so that the fitted sub-estimators keep the log moments.
             mu = mu * self.investment_horizon
             covariance = covariance * self.investment_horizon

@@ -15,7 +15,11 @@ from skfolio.optimization import (
     ObjectiveFunction,
     RiskBudgeting,
 )
-from skfolio.optimization.convex._base import _solve, _solve_error_message
+from skfolio.optimization.convex._base import (
+    _measure_reported_risk,
+    _solve,
+    _solve_error_message,
+)
 from skfolio.prior import ReturnDistribution
 
 
@@ -150,6 +154,12 @@ def test_non_finite_reported_values_are_rejected(solve_kwargs, expression):
     solve_kwargs["reporting_expressions"] = {"risk": expression}
     with pytest.raises(ConvexOptimizationError, match="non-finite 'risk'"):
         _solve(**solve_kwargs)
+
+
+def test_reported_risk_rejects_unsolved_scenario_returns():
+    risk = _measure_reported_risk(cp.Variable(2), np.mean)
+    with pytest.raises(ConvexOptimizationError, match="solved scenario returns"):
+        _ = risk.value
 
 
 def test_reported_value_normalization_overflow_is_rejected(solve_kwargs):
