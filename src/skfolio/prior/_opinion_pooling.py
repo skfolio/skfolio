@@ -18,6 +18,7 @@ import sklearn.utils as sku
 import sklearn.utils.metadata_routing as skm
 import sklearn.utils.parallel as skp
 import sklearn.utils.validation as skv
+from sklearn.frozen import FrozenEstimator
 
 import skfolio.measures as sm
 import skfolio.typing as skt
@@ -58,8 +59,9 @@ class OpinionPooling(BasePrior, BaseComposition):
 
     opinion_probabilities : array-like of float, optional
         Probability mass assigned to each opinion. Entries must be in :math:`[0, 1]`
-        and sum to at most one. Any leftover mass is assigned to the uniform
-        (uninformative) prior.
+        and sum to at most one. Any leftover mass is assigned to the prior
+        distribution: the scenario probabilities of `prior_estimator` if it has
+        sample weights, otherwise the uniform (uninformative) prior.
         The default (`None`) assigns the same probability to each opinion.
 
     prior_estimator : BasePrior, optional
@@ -116,7 +118,7 @@ class OpinionPooling(BasePrior, BaseComposition):
           *i*,  with :math:`\sum_{j=1}^M w_{ij} = 1`.
 
         * :math:`p_i` is the initial opinion probability of expert *i*, with
-          :math:`\sum_{i=1}^N p_i \le 1` (any leftover mass goes to a uniform prior).
+          :math:`\sum_{i=1}^N p_i \le 1` (any leftover mass goes to the prior).
 
         * :math:`c_j` is the consensus of scenario :math:`j`:
 
@@ -148,7 +150,7 @@ class OpinionPooling(BasePrior, BaseComposition):
     opinion_probabilities_ : ndarray of shape (n_opinions,) or (n_opinions + 1,)
         Final opinion probabilities after applying the KL-divergence penalty.
         If the initial `opinion_probabilities` sum to less than one, the last element
-        of `opinion_probabilities_` is the probability assigned to the uniform prior.
+        of `opinion_probabilities_` is the probability assigned to the prior.
 
     n_features_in_ : int
         Number of assets seen during `fit`.
@@ -407,18 +409,29 @@ class OpinionPooling(BasePrior, BaseComposition):
             )
             # fitting prior estimator
             self.prior_estimator_.fit(X, y, **routed_params.prior_estimator.fit)
-            returns = self.prior_estimator_.return_distribution_.returns
+            prior_distribution = self.prior_estimator_.return_distribution_
+            returns = prior_distribution.returns
+            prior_sample_weight = prior_distribution.sample_weight
+            # The fitted common prior is passed to each opinion so that their views
+            # are applied to the prior distribution (including its sample weights)
+            # instead of a uniform distribution over the prior scenarios.
+            common_prior = FrozenEstimator(self.prior_estimator_)
             # To keep the asset_names
             if hasattr(self, "feature_names_in_"):
                 returns = pd.DataFrame(returns, columns=self.feature_names_in_)
         else:
             returns = X
+            prior_sample_weight = None
+            common_prior = None
 
         # Fit the prior estimators on the whole training data. Those
         # prior estimators will be used to retrieve the sample weights.
         self.estimators_ = skp.Parallel(n_jobs=self.n_jobs)(
             skp.delayed(fit_single_estimator)(
-                sk.clone(est), returns, None, routed_params[name]["fit"]
+                _with_common_prior(est, common_prior),
+                returns,
+                None,
+                routed_params[name]["fit"],
             )
             for name, est in zip(names, all_estimators, strict=True)
         )
@@ -442,13 +455,17 @@ class OpinionPooling(BasePrior, BaseComposition):
         returns = np.asarray(returns)
         n_observations = len(returns)
 
-        # Add the remaining part of the opinion_probabilities to the uniform prior
+        # Add the remaining part of the opinion_probabilities to the prior
+        # distribution (uniform when the prior has no sample weights)
         total = opinion_probabilities.sum()
         if np.isclose(total, 1.0):
             opinion_probabilities = opinion_probabilities / total
         else:
             opinion_probabilities = np.append(opinion_probabilities, 1.0 - total)
-            q = np.ones(n_observations) / n_observations
+            if prior_sample_weight is None:
+                q = np.ones(n_observations) / n_observations
+            else:
+                q = np.asarray(prior_sample_weight, dtype=float)
             sample_weights = np.vstack((sample_weights, q))
 
         opinion_probabilities = self._compute_robust_opinion_probabilities(
@@ -501,7 +518,7 @@ class OpinionPooling(BasePrior, BaseComposition):
         if total > 1.0 and not np.isclose(total, 1.0):
             raise ValueError(
                 "The entries of `opinion_probabilities` must sum to at most 1; "
-                "any remaining mass (1-sum) is allocated to the uniform prior."
+                "any remaining mass (1-sum) is allocated to the prior."
             )
         return opinion_probabilities
 
@@ -525,3 +542,30 @@ class OpinionPooling(BasePrior, BaseComposition):
         robust_probabilities = np.zeros_like(opinion_probabilities)
         robust_probabilities[active] = np.exp(log_probs - scs.logsumexp(log_probs))
         return robust_probabilities
+
+
+def _with_common_prior(
+    estimator: skt.Estimator[BasePrior], common_prior: FrozenEstimator | None
+) -> skt.Estimator[BasePrior]:
+    """Clone an opinion estimator and set its `prior_estimator` to the common prior.
+
+    Parameters
+    ----------
+    estimator : BasePrior or FrozenEstimator
+        Opinion estimator.
+
+    common_prior : FrozenEstimator or None
+        Fitted common prior. If `None` or if the estimator has no
+        `prior_estimator` parameter, the estimator is only cloned.
+
+    Returns
+    -------
+    estimator : BasePrior or FrozenEstimator
+        Clone of the opinion estimator.
+    """
+    estimator = sk.clone(estimator)
+    if common_prior is not None and "prior_estimator" in estimator.get_params(
+        deep=False
+    ):
+        estimator.set_params(prior_estimator=common_prior)
+    return estimator

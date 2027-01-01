@@ -433,3 +433,75 @@ def test_negative_divergence_penalty_raises(X):
     )
     with pytest.raises(ValueError, match="`divergence_penalty` cannot be negative"):
         model.fit(X)
+
+
+@pytest.mark.parametrize("is_linear_pooling", [True, False])
+@pytest.mark.parametrize("divergence_penalty", [0.0, 1.0])
+@pytest.mark.parametrize("opinion_probabilities", [None, [0.4], [0.0]])
+def test_weighted_prior_is_kept_without_views(
+    X, is_linear_pooling, divergence_penalty, opinion_probabilities
+):
+    # An opinion without views, and any leftover mass, must return the prior
+    # distribution and not a uniform distribution over the prior scenarios.
+    prior = EntropyPooling(mean_views=["AMD == 0.005"])
+    model = OpinionPooling(
+        estimators=[("expert_1", EntropyPooling())],
+        opinion_probabilities=opinion_probabilities,
+        prior_estimator=prior,
+        is_linear_pooling=is_linear_pooling,
+        divergence_penalty=divergence_penalty,
+    )
+    model.fit(X)
+    prior_sample_weight = sk.clone(prior).fit(X).return_distribution_.sample_weight
+    np.testing.assert_allclose(
+        model.return_distribution_.sample_weight, prior_sample_weight, atol=1e-12
+    )
+    amd = X.columns.get_loc("AMD")
+    np.testing.assert_allclose(model.return_distribution_.mu[amd], 0.005, atol=1e-6)
+
+
+def test_views_are_applied_to_weighted_prior(X):
+    # A single opinion with probability one must equal the same views applied
+    # directly on top of the common prior.
+    prior = EntropyPooling(mean_views=["AMD == 0.005"])
+    expert = EntropyPooling(mean_views=["JNJ == 0.001"])
+    model = OpinionPooling(estimators=[("expert_1", expert)], prior_estimator=prior)
+    model.fit(X)
+
+    expected = EntropyPooling(prior_estimator=prior, mean_views=["JNJ == 0.001"]).fit(X)
+    np.testing.assert_allclose(
+        model.return_distribution_.sample_weight,
+        expected.return_distribution_.sample_weight,
+        atol=1e-10,
+    )
+    np.testing.assert_allclose(
+        model.return_distribution_.mu, expected.return_distribution_.mu, atol=1e-10
+    )
+    assert expected.relative_entropy_ < 1e-2
+    # The relative entropy of the expert is measured against the prior
+    assert model.estimators_[0].relative_entropy_ == pytest.approx(
+        expected.relative_entropy_
+    )
+
+
+def test_concentrated_weighted_prior(X):
+    # Prior with a dominant scenario (extreme view): its largest probability is
+    # more than 50 times the uniform one.
+    prior = EntropyPooling(mean_views=["AMD == 0.03"])
+    prior_sample_weight = sk.clone(prior).fit(X).return_distribution_.sample_weight
+    assert prior_sample_weight.max() > 50 / len(X)
+    for is_linear_pooling in [True, False]:
+        model = OpinionPooling(
+            estimators=[
+                ("expert_1", EntropyPooling(mean_views=["JNJ >= prior(JNJ)"])),
+                ("expert_2", EntropyPooling()),
+            ],
+            opinion_probabilities=[0.3, 0.3],
+            prior_estimator=prior,
+            is_linear_pooling=is_linear_pooling,
+        )
+        model.fit(X)
+        sample_weight = model.return_distribution_.sample_weight
+        assert np.all(np.isfinite(sample_weight))
+        assert sample_weight.sum() == pytest.approx(1.0)
+        np.testing.assert_allclose(sample_weight, prior_sample_weight, atol=1e-6)
