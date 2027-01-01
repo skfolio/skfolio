@@ -1098,13 +1098,10 @@ def _rank_scores(scores: FloatArray) -> IntArray:
     NaN values are assigned the worst rank (tied last).
     """
     scores = np.asarray(scores, dtype=np.float64)
-    if scores.size == 0:
-        return np.array([], dtype=np.int32)
-    if np.isnan(scores).all():
-        return np.ones_like(scores, dtype=np.int32)
-    min_score = np.nanmin(scores) - 1
-    scores = np.nan_to_num(scores, nan=min_score)
-    return rankdata(-scores, method="min").astype(np.int32, copy=False)
+    missing = np.isnan(scores)
+    ranks = rankdata(-scores, method="min", nan_policy="omit")
+    ranks[missing] = scores.size - missing.sum() + 1
+    return ranks.astype(np.int32, copy=False)
 
 
 def _check_refit_for_multimetric(

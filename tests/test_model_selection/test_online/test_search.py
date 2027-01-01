@@ -684,6 +684,55 @@ class TestOnlineGridSearch:
         assert isinstance(preds[0], MultiPeriodPortfolio)
         assert preds[1] is None
 
+    def test_infinite_sortino_beats_failed_candidate(self):
+        """A fully invested gain-only portfolio has zero downside at a zero target."""
+        X = pd.DataFrame(
+            {"gain": np.full(12, 0.01), "risky": np.tile([-0.03, 0.02], 6)},
+            index=pd.date_range("2020-03-02", periods=12),
+        )
+        model = MeanRisk(
+            prior_estimator=EmpiricalPrior(
+                mu_estimator=EWMu(half_life=2, min_observations=1),
+                covariance_estimator=EWCovariance(
+                    half_life=2, min_observations=1, assume_centered=True, nearest=False
+                ),
+            ),
+            portfolio_params={"min_acceptable_return": 0.0},
+            solver_params={
+                "tol_gap_abs": 1e-12,
+                "tol_gap_rel": 1e-12,
+                "tol_feas": 1e-12,
+            },
+        )
+        # The first candidate cannot meet the unit budget with both weights capped.
+        search = OnlineGridSearch(
+            model,
+            param_grid=[
+                {"min_weights": [[0.0, 0.0]], "max_weights": [[0.1, 0.1]]},
+                {"min_weights": [[1.0, 0.0]], "max_weights": [[1.0, 0.0]]},
+            ],
+            scoring=RatioMeasure.SORTINO_RATIO,
+            warmup_size=4,
+            test_size=2,
+            return_predictions=True,
+        )
+        with pytest.warns(UserWarning, match="Estimator fit failed"):
+            search.fit(X)
+
+        failed, valid = search.cv_results_["predictions"]
+        assert failed is None
+        np.testing.assert_allclose(valid.returns, np.full(8, 0.01), atol=2e-8, rtol=0)
+        np.testing.assert_array_equal(
+            search.cv_results_["mean_score"], [np.nan, np.inf]
+        )
+        np.testing.assert_array_equal(search.cv_results_["rank"], [2, 1])
+        assert search.best_index_ == 1
+        assert search.best_score_ == np.inf
+        assert search.best_params_["max_weights"] == [1.0, 0.0]
+        np.testing.assert_allclose(
+            search.best_estimator_.weights_, [1.0, 0.0], atol=1e-8
+        )
+
     def test_return_predictions_ignored_for_component_estimators(self, X):
         """Component estimators do not expose predictions in cv_results_."""
         search = OnlineGridSearch(
@@ -983,6 +1032,23 @@ class TestRankScores:
     def test_ties_share_the_same_rank(self):
         ranks = _rank_scores(np.array([0.7, 0.7, np.nan, 0.5]))
         np.testing.assert_array_equal(ranks, np.array([1, 1, 4, 3], dtype=np.int32))
+
+    @pytest.mark.parametrize(
+        ("scores", "expected"),
+        [
+            ([np.inf, np.inf, np.nan], [1, 1, 3]),
+            ([np.inf, np.finfo(float).max, -np.inf, np.nan, np.nan], [1, 2, 3, 4, 4]),
+            ([-np.inf, np.nan], [1, 2]),
+            ([np.nan, np.nan], [1, 1]),
+        ],
+    )
+    def test_missing_scores_rank_after_infinities(self, scores, expected):
+        """Missing scores follow every valid score, even a tied or infinite worst."""
+        values = np.array(scores)
+        values.setflags(write=False)
+        ranks = _rank_scores(values)
+        np.testing.assert_array_equal(ranks, expected)
+        assert ranks.dtype == np.int32
 
 
 class TestSearchFloatSizeRejection:
