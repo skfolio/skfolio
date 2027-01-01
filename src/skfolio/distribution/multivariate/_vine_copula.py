@@ -135,14 +135,15 @@ class VineCopula(BaseMultivariateDist):
         names. To use names, pass a DataFrame to `fit` with the asset names as column
         labels.
 
+        When conditioning on a single asset, setting `central_assets` is optional.
+
         When conditioning on several assets, it is recommended that exactly those assets
-        be marked as central. You can condition on any single asset without setting
-        `central_assets`.
+        be marked as central.
 
         For example, to condition on AAPL and XOM, use `central_assets=["AAPL", "XOM"]`.
-        If you also mark JPM as central, the vine may connect AAPL and XOM through JPM.
-        In that case, the sampler cannot use both specified returns when generating the
-        return of JPM.
+        If you also mark JPM as central, the sampler may process AAPL, JPM and XOM in
+        that order. Since JPM is sampled before XOM, changing the return specified for
+        XOM would have no effect on JPM's simulated return.
 
         Marking assets as central gives the vine a C-like or clustered structure.
 
@@ -230,7 +231,7 @@ class VineCopula(BaseMultivariateDist):
     >>> vine = VineCopula(central_assets=["QUAL", "SIZE", "MTUM"])
     >>> vine.fit(X)
     VineCopula(...)
-    >>> # QUAL varies across scenarios. SIZE loses 20% and MTUM loses at least 30%.
+    >>> # Sample by conditioning on QUAL, SIZE and MTUM returns
     >>> samples = vine.sample(
     ...    n_samples=4,
     ...    conditioning={
@@ -575,11 +576,12 @@ class VineCopula(BaseMultivariateDist):
                If an array-like of length `n_samples` is provided, each sample is
                conditioned on the corresponding value in the array for that asset.
 
+            When conditioning on a single asset, setting `central_assets` is optional.
+
             **Important:** When conditioning on several assets, it is recommended that
             `central_assets` be set to exactly those assets when constructing the vine
             copula. This ensures that the sampler can use all their values when
-            generating returns for the remaining assets. You can condition on any single
-            asset without setting `central_assets`.
+            generating returns for the remaining assets.
 
             When conditioning on multiple assets, returns specified as ranges are
             sampled independently of the other conditioning assets.
@@ -1091,10 +1093,12 @@ class VineCopula(BaseMultivariateDist):
                If an array-like of length `n_samples` is provided, each sample is
                conditioned on the corresponding value in the array for that asset.
 
+            When conditioning on a single asset, setting `central_assets` is optional.
+
             When conditioning on several assets, it is recommended that `central_assets`
-            be set to exactly those assets when constructing the vine copula. For a
-            single asset, `central_assets` is optional. See :meth:`sample` for details
-            on how ranges are handled when conditioning on multiple assets.
+            be set to exactly those assets when constructing the vine copula. See
+            :meth:`sample` for details on how ranges are handled when conditioning on
+            multiple assets.
 
         subset : list[int | str], optional
             Indices or names of assets to include in the plot. If None, all assets are
