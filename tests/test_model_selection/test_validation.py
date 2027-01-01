@@ -42,7 +42,7 @@ from skfolio.optimization import (
 )
 from skfolio.optimization._base import BaseOptimization
 from skfolio.pre_selection import SelectKExtremes
-from skfolio.prior import EmpiricalPrior
+from skfolio.prior import EmpiricalPrior, TimeSeriesFactorModel
 
 
 def assert_weights_dict_subset_equal(d1: dict, d2: dict, tol: float = 1e-15) -> None:
@@ -1551,6 +1551,28 @@ def test_cross_val_predict_accepts_sequence_sample_weight(X, container, as_list)
         )
         for portfolio, (train, _) in zip(prediction, cv.split(X), strict=True):
             expected = clone(estimator).fit(X.iloc[train], sample_weight=weights[train])
+            np.testing.assert_allclose(portfolio.weights, expected.weights_)
+
+
+def test_multiple_randomized_cv_keeps_all_factors(X):
+    X = X.iloc[:100, :6]
+    factors = pd.DataFrame(
+        {"market": X.mean(axis=1), "spread": X.iloc[:, 0] - X.iloc[:, 1]}
+    )
+    cv = MultipleRandomizedCV(
+        walk_forward=WalkForward(train_size=60, test_size=20),
+        n_subsamples=2,
+        asset_subset_size=3,
+        random_state=0,
+    )
+    with config_context(enable_metadata_routing=True):
+        model = MeanRisk(prior_estimator=TimeSeriesFactorModel())
+        predictions = cross_val_predict(model, X, cv=cv, params={"factors": factors})
+        portfolios = [portfolio for path in predictions for portfolio in path]
+        for portfolio, (train, _, assets) in zip(portfolios, cv.split(X), strict=True):
+            expected = clone(model).fit(
+                X.iloc[train, assets], factors=factors.iloc[train]
+            )
             np.testing.assert_allclose(portfolio.weights, expected.weights_)
 
 
