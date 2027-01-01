@@ -25,6 +25,7 @@ import pandas as pd
 import scipy.sparse as sp
 import sklearn as sk
 import sklearn.base as skb
+import sklearn.utils.metadata_routing as skm
 from sklearn.frozen import FrozenEstimator
 from sklearn.utils import Bunch
 
@@ -246,11 +247,72 @@ def _make_indexable(iterable: Any) -> Any:  # noqa: ANN401  # sparse, pandas or 
     return np.array(iterable)
 
 
+def _metadata_request_names(
+    routing: skm.MetadataRequest | skm.MetadataRouter,
+    parameter: str,
+    *,
+    method: str = "fit",
+    use_alias: bool = False,
+) -> set[str]:
+    """Find the keyword names that deliver a metadata parameter to an estimator.
+
+    Parameters
+    ----------
+    routing : MetadataRequest or MetadataRouter
+        Routing description of the estimator or one of its children.
+
+    parameter : str
+        Name of the parameter at the estimator that consumes it.
+
+    method : str, default="fit"
+        Method receiving the parameter. Recursive calls follow the router's method
+        mappings.
+
+    use_alias : bool, default=False
+        Use the name requested from the parent. A direct call to a consumer uses
+        the parameter name, while a router receives the aliases of its children.
+
+    Returns
+    -------
+    names : set of str
+        Keywords that deliver the requested parameter.
+    """
+    if isinstance(routing, skm.MetadataRequest):
+        method_request = getattr(routing, method, None)
+        if method_request is None:
+            return set()
+        request = method_request.requests.get(parameter)
+        if request in (None, False, skm.WARN):
+            return set()
+        if request is True or not use_alias:
+            return {parameter}
+        return {request}
+
+    names = set()
+    for name, route in routing:
+        for caller, callee in route.mapping:
+            if caller == method:
+                # A router's own consumer keeps the current naming rule.
+                # Descendants request their metadata from a parent using aliases.
+                names.update(
+                    _metadata_request_names(
+                        route.router,
+                        parameter,
+                        method=callee,
+                        use_alias=use_alias or name != "$self_request",
+                    )
+                )
+    return names
+
+
 def _check_method_params(
     X: Any,  # noqa: ANN401  # array, pandas or AssetPanel
     params: dict,
     indices: IntArray | slice | None = None,
     axis: int = 0,
+    *,
+    estimator: skb.BaseEstimator | None = None,
+    method: str = "fit",
 ) -> dict[str, Any]:
     """Check and validate the parameters passed to a specific method like `fit`.
 
@@ -274,12 +336,29 @@ def _check_method_params(
         sequences are also preserved because they have no shared asset axis.
         Rectangular metadata with more dimensions must have one column per asset.
 
+    estimator : BaseEstimator, optional
+        Uses metadata routing to identify factor return columns independent of X.
+
+    method : str, default="fit"
+        Estimator method receiving the parameters.
+
     Returns
     -------
     method_params_validated : dict
         Parameters with sample-aligned values made indexable and sliced.
     """
     n_observations = _num_samples(X)
+    factor_keys = set()
+    if (
+        axis == 1
+        and indices is not None
+        and params
+        and estimator is not None
+        and sk.get_config()["enable_metadata_routing"]
+    ):
+        factor_keys = _metadata_request_names(
+            skm.get_routing_for_object(estimator), "factors", method=method
+        )
     method_params_validated = params.copy()
     for param_key, param_value in params.items():
         if (
@@ -291,7 +370,7 @@ def _check_method_params(
         param_value = _make_indexable(param_value)
         method_params_validated[param_key] = param_value
 
-        if indices is None:
+        if indices is None or param_key in factor_keys:
             continue
 
         if axis == 1:
@@ -1197,7 +1276,14 @@ def fit_single_estimator(
         The fitted estimator.
     """
     fit_params = fit_params if fit_params is not None else {}
-    fit_params = _check_method_params(X, params=fit_params, indices=indices, axis=axis)
+    fit_params = _check_method_params(
+        X,
+        params=fit_params,
+        indices=indices,
+        axis=axis,
+        estimator=estimator,
+        method=method,
+    )
 
     X, y = safe_split(X, y, indices=indices, axis=axis)
     getattr(estimator, method)(X, y, **fit_params)
@@ -1254,7 +1340,7 @@ def fit_and_predict(
     fit_params = fit_params if fit_params is not None else {}
     if column_indices is not None:
         fit_params = _check_method_params(
-            X, params=fit_params, indices=column_indices, axis=1
+            X, params=fit_params, indices=column_indices, axis=1, estimator=estimator
         )
     fit_params = _check_method_params(X, params=fit_params, indices=train, axis=0)
 

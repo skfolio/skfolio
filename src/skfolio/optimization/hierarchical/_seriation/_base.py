@@ -26,7 +26,6 @@ from skfolio.optimization.hierarchical._utils import (
     _check_investable_weight_bounds,
     _convert_weight_bounds,
     _fit_distance_from_prior,
-    _sample_weight_names,
 )
 from skfolio.prior import BasePrior, EmpiricalPrior, ReturnDistribution
 from skfolio.seriation import BaseSeriation, HierarchicalSeriation
@@ -34,6 +33,7 @@ from skfolio.typing import ArrayLike, BoolArray, FloatArray, IntArray
 from skfolio.utils.stats import assert_is_symmetric
 from skfolio.utils.tools import (
     _call_estimator,
+    _metadata_request_names,
     _validate_bool,
     check_estimator,
 )
@@ -436,8 +436,8 @@ class _BaseSeriatedOptimization(BaseOptimization):
         if distance_params and self.distance_from_prior and method == "partial_fit":
             # Containers describe the new batch, independently of the prior's scenarios.
             # Scenario weights are replaced with the prior's probabilities during fit.
-            sample_weight_names = _sample_weight_names(
-                distance_estimator.get_metadata_routing()
+            sample_weight_names = _metadata_request_names(
+                distance_estimator.get_metadata_routing(), "sample_weight"
             )
             if any(
                 name not in sample_weight_names and not _is_observation_container(value)
