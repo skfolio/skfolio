@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v1.18.10 (2027-01-01)
+
+### Bug Fixes
+
+- **distribution**: Sample the conditioning assets of a vine copula first
+  ([#618](https://github.com/skfolio/skfolio/pull/618),
+  [`0813afa`](https://github.com/skfolio/skfolio/commit/0813afa30f1f425deda047f94aa1da2da30d030a))
+
+
 ## v1.18.9 (2027-01-01)
 
 ### Bug Fixes
