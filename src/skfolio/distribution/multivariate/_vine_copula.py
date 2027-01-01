@@ -130,19 +130,21 @@ class VineCopula(BaseMultivariateDist):
         DataFrame with the assets names in columns.
 
     central_assets : array-like of asset names or asset positions, optional
-        Assets that should be centrally placed during vine construction.
-        If None, no asset is forced to the center.
-        If an array-like of **integer** is provided, its values must be asset positions.
-        If an array-like of **string** is provided, its values must be asset names and
-        the input `X` of the `fit` method must be a DataFrame with the assets names in
-        columns. Assets marked as central are forced to occupy central positions in the
-        vine, leading to a C-like or clustered structure.
+        Assets to place at the center of the vine during fitting. If `None`, no asset is
+        forced to the center. Specify assets by their integer positions or by their
+        names. To use names, pass a DataFrame to `fit` with the asset names as column
+        labels.
 
-        Any single asset can be sampled first. To ensure that several conditioning
-        assets can be sampled before the other assets, set `central_assets` to exactly
-        those assets. A subset of the central assets may not admit such an order.
+        When conditioning on several assets, it is recommended that exactly those assets
+        be marked as central. You can condition on any single asset without setting
+        `central_assets`.
 
-        For example:
+        For example, to condition on AAPL and XOM, use `central_assets=["AAPL", "XOM"]`.
+        If you also mark JPM as central, the vine may connect AAPL and XOM through JPM.
+        In that case, the sampler cannot use both specified returns when generating the
+        return of JPM.
+
+        Marking assets as central gives the vine a C-like or clustered structure.
 
         - If only asset 1 is marked as central, it will be connected to all other
            assets in the first tree (yielding a C-like structure for the initial
@@ -228,7 +230,7 @@ class VineCopula(BaseMultivariateDist):
     >>> vine = VineCopula(central_assets=["QUAL", "SIZE", "MTUM"])
     >>> vine.fit(X)
     VineCopula(...)
-    >>> # Sample by conditioning on QUAL and SIZE returns
+    >>> # QUAL varies across scenarios. SIZE loses 20% and MTUM loses at least 30%.
     >>> samples = vine.sample(
     ...    n_samples=4,
     ...    conditioning={
@@ -563,22 +565,24 @@ class VineCopula(BaseMultivariateDist):
                If a float is provided, all samples are generated under the condition
                that the asset takes exactly that value.
 
-            2. **Bounds (tuple of two floats):**
-               If a tuple `(min_value, max_value)` is provided, samples are generated
-               under the condition that the asset's value falls within the specified
-               bounds. Use `-np.Inf` for no lower bound or `np.Inf` for no upper bound.
+            2. **Range of returns (tuple):**
+               Use `(min_value, max_value)` to specify a range of returns. For example,
+               `(-0.10, -0.05)` means a loss of 5% to 10%. With fitted marginals, use
+               `None` or `-np.inf` for no minimum and `None` or `np.inf` for no maximum.
+               With `fit_marginals=False`, specify both values between 0 and 1.
 
             3. **Array-like (1D array):**
                If an array-like of length `n_samples` is provided, each sample is
                conditioned on the corresponding value in the array for that asset.
 
-            Any single asset can be conditioned on. For multiple assets, the fitted vine
-            must allow the conditioning assets to be sampled first. To ensure this, set
-            `central_assets` to exactly those assets before fitting.
+            **Important:** When conditioning on several assets, it is recommended that
+            `central_assets` be set to exactly those assets when constructing the vine
+            copula. This ensures that the sampler can use all their values when
+            generating returns for the remaining assets. You can condition on any single
+            asset without setting `central_assets`.
 
-            When bounds are combined with other conditions, each bounded asset is drawn
-            independently from its truncated marginal distribution. This may not
-            reproduce the joint conditional distribution.
+            When conditioning on multiple assets, returns specified as ranges are
+            sampled independently of the other conditioning assets.
 
         Returns
         -------
@@ -589,14 +593,16 @@ class VineCopula(BaseMultivariateDist):
         Raises
         ------
         ValueError
-            If `conditioning` is invalid or the sampling order is incomplete or contains
-            duplicates.
+            If `conditioning` specifies all assets, refers to an unknown asset or
+            contains invalid values, ranges or arrays. Also raised if the sampling order
+            is incomplete or contains duplicates.
 
         Warns
         -----
         UserWarning
-            If the fitted vine cannot sample all conditioning assets first. Samples are
-            still returned but may not follow the requested conditional distribution.
+            If the fitted vine cannot sample all conditioning assets first. Some returns
+            are then generated without using all the specified conditions, so the
+            samples may not follow the requested conditional distribution.
         """
         skv.check_is_fitted(self)
         self.clear_cache()
@@ -877,32 +883,39 @@ class VineCopula(BaseMultivariateDist):
         The sampling order is derived using a top-down elimination strategy that is
         analogous to finding a perfect elimination ordering for chordal graphs. The vine
         factorizes the joint density into univariate marginal densities and bivariate
-        copula densities. We start with the deepest tree, where the conditioning sets
-        are largest. Marginalizing out a leaf variable leaves a smaller vine over the
-        remaining variables.
+        copula densities.
+
+        We start with the deepest tree, where the conditioning sets are largest.
+        Removing a leaf amounts to marginalizing out one variable, leaving a smaller
+        vine over the remaining variables. The last node in the tree corresponds to an
+        edge in the preceding tree. We follow these edges back to the first tree,
+        eliminating one variable at each level until all variables have been ordered.
 
         Sampling proceeds in reverse order, so the values needed to invert each
         conditional CDF are already available. Inverting the conditional CDF one
         bivariate copula at a time simplifies the calculation and can improve numerical
         stability.
 
-        We defer eliminating variables in `conditioning_vars` so that they are sampled
-        first. Among the remaining candidates, we eliminate variables that appear least
-        often in the conditioning sets of the current and shallower trees first. This
-        gives priority during sampling to variables used by many conditional
-        distributions.
+        We eliminate the variables in `conditioning_vars` last whenever possible so that
+        we can sample them first. To break ties, we eliminate the variable that appears
+        least often in the conditioning sets of the current and shallower trees. This
+        gives variables used in many conditioning sets priority during sampling.
 
         Parameters
         ----------
         conditioning_vars : set[int], optional
-            Indices of the assets for which conditioning values are supplied.
+            Set of asset indices for which conditioning values are supplied. The sampler
+            places these assets first whenever the vine structure allows it.
 
         Returns
         -------
         sampling_order : list[tuple[RootNode | ChildNode, bool | None]]
-            Each tuple contains a node and the branch to sample. A root node represents
-            an asset and has no branch (`None`). A child node represents an edge in the
-            preceding tree, with `True` for its left branch and `False` for its right.
+            One `(node, is_left)` tuple per asset, in sampling order.
+
+            - A root node represents an asset. Its value is either drawn directly or
+              supplied by the caller, and `is_left` is `None`.
+            - A child node represents an edge in the preceding tree. The sampler uses
+              the left branch if `is_left` is `True` and the right branch otherwise.
 
         Raises
         ------
@@ -1068,19 +1081,20 @@ class VineCopula(BaseMultivariateDist):
                If a float is provided, all samples are generated under the condition
                that the asset takes exactly that value.
 
-            2. **Bounds (tuple of two floats):**
-               If a tuple `(min_value, max_value)` is provided, samples are generated
-               under the condition that the asset's value falls within the specified
-               bounds. Use `-np.Inf` for no lower bound or `np.Inf` for no upper bound.
+            2. **Range of returns (tuple):**
+               Use `(min_value, max_value)` to specify a range of returns. For example,
+               `(-0.10, -0.05)` means a loss of 5% to 10%. With fitted marginals, use
+               `None` or `-np.inf` for no minimum and `None` or `np.inf` for no maximum.
+               With `fit_marginals=False`, specify both values between 0 and 1.
 
             3. **Array-like (1D array):**
                If an array-like of length `n_samples` is provided, each sample is
                conditioned on the corresponding value in the array for that asset.
 
-            Any single asset can be conditioned on. To ensure that several conditioning
-            assets can be sampled first, set `central_assets` to exactly those assets
-            before fitting. See :meth:`sample` for the limitations of combining bounds
-            with other conditions.
+            When conditioning on several assets, it is recommended that `central_assets`
+            be set to exactly those assets when constructing the vine copula. For a
+            single asset, `central_assets` is optional. See :meth:`sample` for details
+            on how ranges are handled when conditioning on multiple assets.
 
         subset : list[int | str], optional
             Indices or names of assets to include in the plot. If None, all assets are
