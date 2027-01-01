@@ -204,7 +204,7 @@ class ClaytonCopula(BaseBivariateCopula):
             else:
                 kendall_tau = self.kendall_tau
 
-            # For Clayton, the theoretical relationship is: tau = theta/(theta+2)
+            # We cap the absolute value of Kendall's tau to avoid division by zero.
             abs_kendall_tau = min(abs(kendall_tau), 0.9999)
 
             self.theta_ = np.clip(
@@ -510,40 +510,31 @@ def _base_cdf(X: FloatArray, theta: float) -> FloatArray:
 def _base_partial_derivative(
     X: FloatArray, first_margin: bool, theta: float
 ) -> FloatArray:
-    r"""
-    Compute the partial derivative (h-function) for the unrotated Clayton copula.
-
-    For Clayton, the copula is defined as:
+    r"""Compute the h-function for the unrotated Clayton copula.
 
     .. math::
-        C(u,v)=\Bigl(u^{-\theta}+v^{-\theta}-1\Bigr)^{-1/\theta}.
-
-    The partial derivative with respect to v is:
-
-    .. math::
-        \frac{\partial C(u,v)}{\partial v} = \Bigl(u^{-\theta}+v^{-\theta}-1\Bigr)^{-1/\theta-1}\,v^{-\theta-1}.
+        h(u \mid v) = \frac{\partial C(u,v)}{\partial v}
+        = \Bigl(1 + v^\theta (u^{-\theta} - 1)\Bigr)^{-(1+1/\theta)}.
 
     Parameters
     ----------
-    X : array-like of shape (n_observations, 2)
-         An array of bivariate inputs `(u, v)` with values in [0, 1].
+    X : ndarray of shape (n_observations, 2)
+        Bivariate samples (u, v) with both margins in (0, 1).
 
-    first_margin : bool, default=False
-         If True, compute with respect to u (by swapping margins); otherwise
-         compute with respect to v.
+    first_margin : bool
+        If True, swap the margins to differentiate with respect to the first margin.
 
     theta : float
-         The dependence parameter (must be > 0).
+        The dependence parameter (must be greater than 0).
 
     Returns
     -------
     p : ndarray of shape (n_observations,)
-         The computed h-function values.
+        The h-function value for each observation.
     """
     X = _apply_margin_swap(X, first_margin=first_margin)
     log_u, log_v = np.log(X).T
-    # h(u|v) = (1 + v^theta * (u^-theta - 1))^-(1 + 1/theta). The logarithm of the
-    # second term stays finite when u^-theta overflows.
+    # We work in log space because negative powers of u can overflow near zero.
     log_term = theta * (log_v - log_u) + np.log(-np.expm1(theta * log_u))
     p = np.exp(-(1.0 + 1.0 / theta) * np.logaddexp(0.0, log_term))
     return p
@@ -552,41 +543,32 @@ def _base_partial_derivative(
 def _base_inverse_partial_derivative(
     X: FloatArray, first_margin: bool, theta: float
 ) -> FloatArray:
-    r"""
-    Compute the inverse partial derivative for the unrotated Clayton copula,
-    i.e. solve for u in h(u|v)=p.
-
-    In other words, given
-      - p, the value of the h-function, and
-      - v, the conditioning variable,
-    solve:
+    r"""Compute the inverse h-function for the unrotated Clayton copula.
 
     .. math::
-      p = \Bigl(u^{-\theta}+v^{-\theta}-1\Bigr)^{-1/\theta-1}\,v^{-\theta-1},
-
-    for u ∈ [0,1]. Since no closed-form solution exists, we use a Newton method.
+        h^{-1}(p \mid v)
+        = \Bigl(1 + v^{-\theta} (p^{-\theta/(\theta+1)} - 1)\Bigr)^{-1/\theta}.
 
     Parameters
     ----------
-    X : array-like of shape (n_observations, 2)
-         An array with first column p (h-function values) and second column v
-         (conditioning variable).
+    X : ndarray of shape (n_observations, 2)
+        The h-function values and conditioning margin, both in (0, 1).
 
-    first_margin : bool, default=False
-         If True, treat the first margin as the conditioning variable.
+    first_margin : bool
+        If True, the first column is the conditioning margin. Otherwise, the second
+        column is the conditioning margin.
 
     theta : float
-         The dependence parameter (must be > 0).
+        The dependence parameter (must be greater than 0).
 
     Returns
     -------
     u : ndarray of shape (n_observations,)
-         A 1D-array where each element is the solution u ∈ [0,1] such that h(u|v)=p.
+        The inverse h-function value for each observation.
     """
     X = _apply_margin_swap(X, first_margin=first_margin)
     log_p, log_v = np.log(X).T
-    # u = (1 + v^-theta * (p^(-theta / (theta + 1)) - 1))^(-1/theta). The logarithm of
-    # the second term stays finite when v^-theta overflows.
+    # We work in log space because negative powers of v can overflow near zero.
     log_term = np.log(np.expm1(-theta / (theta + 1.0) * log_p)) - theta * log_v
     u = np.exp(-np.logaddexp(0.0, log_term) / theta)
     return u

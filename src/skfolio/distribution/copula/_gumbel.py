@@ -205,7 +205,7 @@ class GumbelCopula(BaseBivariateCopula):
             else:
                 kendall_tau = self.kendall_tau
 
-            # For Gumbel, the theoretical relationship is: tau = 1 - 1/theta.
+            # We cap the absolute value of Kendall's tau to avoid division by zero.
             abs_kendall_tau = min(abs(kendall_tau), 0.9999)
 
             self.theta_ = np.clip(
@@ -541,8 +541,8 @@ def _base_partial_derivative(
     X = _apply_margin_swap(X, first_margin=first_margin)
     x, y = -np.log(X).T
     norm = _lp_norm(x, y, theta=theta)
-    # Both factors are at most 1 because y <= norm, so p cannot exceed 1. Dividing by v
-    # instead of adding y in the exponent would let rounding errors push it above 1.
+    # Keeping both factors at most one prevents rounding errors from pushing the
+    # probability above one.
     p = np.exp(y - norm) * np.power(y / norm, theta - 1.0)
     return p
 
@@ -596,6 +596,6 @@ def _base_inverse_partial_derivative(
         x = x_new
         if diff < tol:
             break
-    # Factoring out x avoids underflow in (x^theta - v^theta)^(1/theta) near zero.
+    # We factor out the larger term so the two powers cannot both underflow near zero.
     u = np.exp(-x * np.power(-np.expm1(theta * np.log(v / x)), 1.0 / theta))
     return u
