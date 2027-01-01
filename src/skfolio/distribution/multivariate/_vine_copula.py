@@ -147,6 +147,8 @@ class VineCopula(BaseMultivariateDist):
 
         Marking assets as central gives the vine a C-like or clustered structure.
 
+        For example:
+
         - If only asset 1 is marked as central, it will be connected to all other
            assets in the first tree (yielding a C-like structure for the initial
            tree), with subsequent trees following the standard R-vine pattern.
