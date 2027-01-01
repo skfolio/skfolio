@@ -110,7 +110,9 @@ def import_edges() -> dict[tuple[str, str], list[str]]:
         source = _subpackage(module)
         for target_module, lineno in visitor.imports:
             target = _subpackage(target_module)
-            if target and target != source:
+            # Sibling modules can depend on each other, but importing their own
+            # package root can read partially initialized re-exports.
+            if target and (target != source or target_module == f"{ROOT}.{source}"):
                 location = f"{path.relative_to(PACKAGE.parent)}:{lineno}"
                 edges[(source, target)].append(f"{location} imports {target_module}")
     return dict(edges)
@@ -167,7 +169,7 @@ def _strongly_connected_components(
 
 
 def test_no_package_import_cycles(import_edges) -> None:
-    """No two `skfolio` subpackages may import each other at import time."""
+    """Subpackages must not form cycles, including imports of their own root."""
     graph: dict[str, set[str]] = defaultdict(set)
     for source, target in import_edges:
         graph[source].add(target)

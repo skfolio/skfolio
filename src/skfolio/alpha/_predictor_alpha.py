@@ -23,8 +23,7 @@ from skfolio._constants import (
     _IDIO_VARIANCES,
     _PASSTHROUGH,
 )
-from skfolio.alpha import ForecastUnit
-from skfolio.alpha._base import BaseAlpha, BaseAlphaDescriptorComposition
+from skfolio.alpha._base import BaseAlpha, BaseAlphaDescriptorComposition, ForecastUnit
 from skfolio.containers import AssetPanel
 from skfolio.descriptor import BaseDescriptor
 from skfolio.preprocessing import BaseCSTransformer, CSWinsorizer
