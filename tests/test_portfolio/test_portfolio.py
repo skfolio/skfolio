@@ -1991,12 +1991,18 @@ class TestPortfolioValidation:
         ):
             Portfolio(X=X, weights=weights, foo=1)
 
-    def test_scalar_previous_weights(self, X, weights):
-        portfolio = Portfolio(X=X, weights=weights, previous_weights=0.05)
+    @pytest.mark.parametrize("value", [0.05, np.float32(0.05), np.int64(1)])
+    def test_scalar_previous_weights(self, X, weights, value):
+        portfolio = Portfolio(X=X, weights=weights, previous_weights=value)
         np.testing.assert_array_equal(
-            portfolio.previous_weights, np.full(len(weights), 0.05)
+            portfolio.previous_weights, np.full(len(weights), value)
         )
-        assert portfolio.turnover == pytest.approx(np.abs(weights - 0.05).sum())
+        assert portfolio.turnover == pytest.approx(np.abs(weights - value).sum())
+
+    @pytest.mark.parametrize("value", [True, np.bool_(True), "1.0", 1 + 1j])
+    def test_non_real_scalar_previous_weights(self, X, weights, value):
+        with pytest.raises(ValueError, match="previous_weights"):
+            Portfolio(X=X, weights=weights, previous_weights=value)
 
     @pytest.mark.parametrize("value", [np.nan, np.inf])
     def test_non_finite_scalar_previous_weights(self, X, weights, value):

@@ -49,6 +49,7 @@ __all__ = [
     "Names",
     "ObjArray",
     "ParametersValues",
+    "RealScalar",
     "Result",
     "RiskResult",
     "Scoring",
@@ -60,6 +61,7 @@ __all__ = [
 
 # Numpy
 ArrayLike: TypeAlias = npt.ArrayLike
+RealScalar: TypeAlias = float | np.integer | np.floating
 BoolArray: TypeAlias = npt.NDArray[np.bool_]
 FloatArray: TypeAlias = npt.NDArray[np.floating]
 IntArray: TypeAlias = npt.NDArray[np.integer]

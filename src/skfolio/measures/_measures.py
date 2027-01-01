@@ -1961,9 +1961,9 @@ def _tail_risk(
             return np.nan
         probs = _normalize_sample_weight(probs)
         if beta == 0:
-            return -probs @ values if conditional else -values.max()
+            return -probs @ values if conditional else -np.max(values)
         if beta == 1:
-            return -values.min()
+            return -np.min(values)
         if np.all(probs == probs[0]):
             # Preserve the unweighted empirical rank convention exactly.
             return float(_unweighted(values))

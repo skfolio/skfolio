@@ -27,6 +27,7 @@ from skfolio.moments.covariance._empirical_covariance import EmpiricalCovariance
 from skfolio.typing import ArrayLike, FloatArray
 from skfolio.utils.stats import corr_to_cov, cov_to_corr
 from skfolio.utils.tools import (
+    _is_real_number,
     check_estimator,
     get_feature_names,
     input_to_array,
@@ -342,7 +343,7 @@ class ImpliedCovariance(BaseCovariance):
             implied_vol /= np.sqrt(self.annualization_factor)
 
         if self.volatility_risk_premium_adj is not None:
-            if np.isscalar(self.volatility_risk_premium_adj):
+            if _is_real_number(self.volatility_risk_premium_adj):
                 volatility_risk_premium_adj = self.volatility_risk_premium_adj
             else:
                 volatility_risk_premium_adj = input_to_array(
@@ -359,7 +360,7 @@ class ImpliedCovariance(BaseCovariance):
                     "volatility_risk_premium_adj must contain a value for each assets, "
                     f"received {self.volatility_risk_premium_adj}"
                 )
-            if np.any(volatility_risk_premium_adj <= 0):  # ty: ignore[unsupported-operator]
+            if np.any(volatility_risk_premium_adj <= 0):
                 raise ValueError(
                     "volatility_risk_premium_adj must be strictly positive, "
                     f"received {self.volatility_risk_premium_adj}"

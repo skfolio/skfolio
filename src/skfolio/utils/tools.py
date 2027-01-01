@@ -37,6 +37,7 @@ from skfolio.typing import (
     IntArray,
     MultiInput,
     ObjArray,
+    RealScalar,
     StrArray,
 )
 
@@ -506,7 +507,7 @@ def _find_stack_level() -> int:
     return stacklevel
 
 
-def _is_real_number(value: object) -> TypeGuard[Real]:
+def _is_real_number(value: object) -> TypeGuard[RealScalar]:
     """Return True for real-valued numbers, excluding booleans.
 
     Accepts Python and NumPy real numeric types, such as `int`, `float`, `np.integer`
@@ -592,8 +593,7 @@ def _validate_non_negative_integer(value: object, name: str) -> None:
 
 def _validate_unit_interval(value: object, name: str) -> None:
     """Raise `ValueError` unless `value` is a finite real number in [0, 1]."""
-    # ty cannot resolve the reflected comparison between int and numbers.Real.
-    if not _is_real_number(value) or not np.isfinite(value) or not 0 <= value <= 1:  # ty: ignore[unsupported-operator]
+    if not _is_real_number(value) or not np.isfinite(value) or not 0 <= value <= 1:
         raise ValueError(
             f"{name} must be a finite number between 0 and 1, got {value!r}"
         )
