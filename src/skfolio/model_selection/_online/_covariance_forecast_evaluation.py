@@ -134,7 +134,8 @@ def online_covariance_forecast_evaluation(
 
     ValueError
         If the data is too short for at least one evaluation step or `portfolio_weights`
-        contains non-finite values.
+        contains non-finite values, has no portfolios, or does not provide one
+        weight per asset in the full universe.
 
     See Also
     --------
@@ -183,7 +184,8 @@ def online_covariance_forecast_evaluation(
 
     estimator = sk.clone(estimator)
     X, y = sku.indexable(X, y)
-    observations = X.index if hasattr(X, "index") else np.arange(len(X))
+    n_observations, n_assets = np.shape(X)
+    observations = X.index if hasattr(X, "index") else np.arange(n_observations)
     routed_params = _route_params(
         estimator,
         params,
@@ -191,7 +193,7 @@ def online_covariance_forecast_evaluation(
         callee="partial_fit",
     )
 
-    portfolio_weights = _prepare_portfolio_weights(portfolio_weights)
+    portfolio_weights = _prepare_portfolio_weights(portfolio_weights, n_assets=n_assets)
     n_portfolios = portfolio_weights.shape[0] if portfolio_weights is not None else 1
 
     evaluation_observations: list = []

@@ -573,6 +573,15 @@ class TestBatchCovarianceForecastEvaluation:
             == (ev_expand.mahalanobis_calibration_ratio.shape[0])
         )
 
+    def test_weights_match_full_asset_universe(self, X_array):
+        with pytest.raises(ValueError, match=r"portfolio_weights.*shape"):
+            covariance_forecast_evaluation(
+                LedoitWolf(),
+                X_array[:, :2],
+                train_size=100,
+                portfolio_weights=[0.1, 0.2, 0.7],
+            )
+
     def test_non_finite_weights(self, X_array):
         with pytest.raises(ValueError, match=r"portfolio_weights.*finite"):
             covariance_forecast_evaluation(

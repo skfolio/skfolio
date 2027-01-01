@@ -243,7 +243,8 @@ def portfolio_variance_calibration_ratio(
     Raises
     ------
     ValueError
-        If `portfolio_weights` contains non-finite values.
+        If `portfolio_weights` contains non-finite values, has no portfolios,
+        or does not provide one weight per asset in the full universe.
 
     See Also
     --------
@@ -253,7 +254,7 @@ def portfolio_variance_calibration_ratio(
         variance.
     """
     cov = _get_covariance(estimator)
-    weights = _prepare_portfolio_weights(portfolio_weights)
+    weights = _prepare_portfolio_weights(portfolio_weights, n_assets=cov.shape[0])
     result = _prepare_active_subset(cov, X_test)
     if result is None:
         return float(np.nan)
@@ -423,7 +424,8 @@ def portfolio_variance_calibration_loss(
     Raises
     ------
     ValueError
-        If `portfolio_weights` contains non-finite values.
+        If `portfolio_weights` contains non-finite values, has no portfolios,
+        or does not provide one weight per asset in the full universe.
 
     See Also
     --------
@@ -502,7 +504,8 @@ def portfolio_variance_qlike_loss(
     Raises
     ------
     ValueError
-        If `portfolio_weights` contains non-finite values.
+        If `portfolio_weights` contains non-finite values, has no portfolios,
+        or does not provide one weight per asset in the full universe.
 
     See Also
     --------
@@ -518,7 +521,7 @@ def portfolio_variance_qlike_loss(
         Journal of Econometrics. Patton, A. J. (2011).
     """
     cov = _get_covariance(estimator)
-    weights = _prepare_portfolio_weights(portfolio_weights)
+    weights = _prepare_portfolio_weights(portfolio_weights, n_assets=cov.shape[0])
     result = _prepare_active_subset(cov, X_test)
     if result is None:
         return float(np.nan)
@@ -645,6 +648,7 @@ def qlike_loss(
 
 def _prepare_portfolio_weights(
     portfolio_weights: ArrayLike | None,
+    n_assets: int,
 ) -> FloatArray | None:
     """Validate portfolio weights and arrange them in rows.
 
@@ -652,6 +656,9 @@ def _prepare_portfolio_weights(
     ----------
     portfolio_weights : array-like of shape (n_assets,) or (n_portfolios, n_assets), optional
         User-provided portfolio weights.
+
+    n_assets : int
+        Number of assets before filtering inactive assets.
 
     Returns
     -------
@@ -661,14 +668,20 @@ def _prepare_portfolio_weights(
     Raises
     ------
     ValueError
-        If `portfolio_weights` contains non-finite values.
+        If `portfolio_weights` contains non-finite values, has no portfolios,
+        or does not provide one weight per asset in the full universe.
     """
     if portfolio_weights is None:
         return None
-    weights = np.atleast_2d(np.asarray(portfolio_weights, dtype=float))
+    weights = np.asarray(portfolio_weights, dtype=float)
+    if weights.ndim not in (1, 2) or weights.shape[-1] != n_assets or weights.size == 0:
+        raise ValueError(
+            f"portfolio_weights must have shape ({n_assets},) or "
+            f"(n_portfolios, {n_assets}) with at least one portfolio, got {weights.shape}."
+        )
     if not np.isfinite(weights).all():
         raise ValueError("portfolio_weights must contain only finite values.")
-    return weights
+    return np.atleast_2d(weights)
 
 
 def _resolve_weights(

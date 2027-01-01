@@ -382,6 +382,28 @@ class TestMultiPortfolioWeights:
             with pytest.raises(ValueError, match=r"portfolio_weights.*finite"):
                 metric(est, X, portfolio_weights=weights)
 
+    @pytest.mark.parametrize(
+        "metric",
+        [
+            portfolio_variance_calibration_ratio,
+            portfolio_variance_calibration_loss,
+            portfolio_variance_qlike_loss,
+        ],
+    )
+    def test_weights_match_full_asset_universe(self, metric):
+        est = _FakeCovEstimator(np.eye(2))
+        # The second asset has no test return. Its weight must still be supplied.
+        X = [[0.01, np.nan]]
+        for weights in (
+            [1.0],
+            [[0.1, 0.2, 0.7]],
+            np.empty((0, 2)),
+            [[[0.4, 0.6]]],
+            1.0,
+        ):
+            with pytest.raises(ValueError, match=r"portfolio_weights.*shape"):
+                metric(est, X, portfolio_weights=weights)
+
     def test_single_row_matches_1d(self, cov_estimator, X_test):
         """A 2D array with one row must match the equivalent 1D array."""
         w = np.array([0.3, 0.2, 0.1, 0.25, 0.15])
