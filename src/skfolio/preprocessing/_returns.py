@@ -117,9 +117,9 @@ def prices_to_returns(
         # Divide the count instead of multiplying the threshold: 100 * 0.29 < 29 in
         # floating point, which would drop observations exactly at the threshold.
         missing_share = df.iloc[:, :n_assets].isna().sum(axis=1) / n_assets
-        to_drop = missing_share[missing_share > nan_threshold].index
-        if len(to_drop) > 0:
-            df = df.drop(to_drop, axis=0)
+        to_drop = missing_share > nan_threshold
+        if to_drop.any():
+            df = df.loc[~to_drop]
         # Drop newly all-NaN columns to avoid removing every remaining row
         df = df.dropna(axis=1, how="all")
 
