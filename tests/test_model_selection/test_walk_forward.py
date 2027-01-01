@@ -890,6 +890,25 @@ def test_walk_forward_accepts_numpy_integer_window_sizes(freq):
     assert all(train.size > 0 and test.size > 0 for train, test in splits)
 
 
+@pytest.mark.parametrize(
+    ("freq", "purged_size"), [(None, np.int8(1)), ("D", np.uint64(1))]
+)
+def test_walk_forward_numpy_purge_matches_python_int(freq, purged_size):
+    """Narrow or unsigned purge sizes must not change fold bounds or index types."""
+    X = pd.DataFrame(
+        {"x": np.arange(252)}, index=pd.date_range("2025-01-01", periods=252)
+    )
+    cv = WalkForward(test_size=30, train_size=100, freq=freq, purged_size=purged_size)
+    reference = WalkForward(test_size=30, train_size=100, freq=freq, purged_size=1)
+
+    assert cv.get_n_splits(X) == reference.get_n_splits(X) == 5
+    for (train, test), (expected_train, expected_test) in zip(
+        cv.split(X), reference.split(X), strict=True
+    ):
+        np.testing.assert_array_equal(train, expected_train, strict=True)
+        np.testing.assert_array_equal(test, expected_test, strict=True)
+
+
 @pytest.mark.parametrize("n_samples", [2, 4, 5])
 @pytest.mark.parametrize("reduce_test", [False, True])
 def test_walk_forward_rejects_insufficient_observations(n_samples, reduce_test):
