@@ -143,14 +143,12 @@ class GerberCovariance(BaseCovariance):
         std = X.std(axis=0).reshape((-1, 1))
         u = X >= std.T * self.threshold
         d = X <= -std.T * self.threshold
-        n = np.invert(u) & np.invert(d)  # np.invert preferred that ~ for type hint
-        n = n.astype(int)
-        u = u.astype(int)
-        d = d.astype(int)
-        concordant = u.T @ u + d.T @ d
-        discordant = u.T @ d + d.T @ u
-        h = concordant - discordant
+        # (U - D).T @ (U - D) counts concordant pairs minus discordant
+        # pairs in one matrix product. Use floats so NumPy can use BLAS.
+        signs = np.subtract(u, d, dtype=float)
+        h = signs.T @ signs
         if self.psd_variant:
+            n = np.invert(u | d).astype(float)
             corr = h / (n_observations - n.T @ n)
         else:
             h_sqrt = np.sqrt(np.diag(h)).reshape((-1, 1))
