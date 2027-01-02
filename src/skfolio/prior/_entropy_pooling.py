@@ -10,7 +10,7 @@ from __future__ import annotations
 import operator
 import re
 import warnings
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from typing import TYPE_CHECKING, Any
 
 import cvxpy as cp
@@ -36,6 +36,8 @@ from skfolio.prior._model import ReturnDistribution
 from skfolio.typing import ArrayLike, BoolArray, FloatArray, StrArray
 from skfolio.utils.equations import equations_to_matrix
 from skfolio.utils.tools import check_estimator, default_asset_names, input_to_array
+
+_MAX_BRACKET_STEPS = 40
 
 
 class EntropyPooling(BasePrior):
@@ -935,7 +937,7 @@ class EntropyPooling(BasePrior):
 
         rows, assets = np.nonzero(a_eq)
         views = b_eq / a_eq[rows, assets]
-        if np.any(views < 0):
+        if np.any(views <= 0):
             raise ValueError("CVaR view must be strictly positive")
 
         if np.unique(assets).size != assets.size:
@@ -984,10 +986,6 @@ class EntropyPooling(BasePrior):
             ]
             pos_part = None
             for i in range(n_views):
-                if not (0 < etas[i] < views[i]):
-                    raise ValueError(
-                        f"eta[{i}] must be between 0 and the CVaR view {views[i]}"
-                    )
                 pos_part = np.maximum(-asset_returns[i] - etas[i], 0)
                 self._add_constraint(
                     a=(pos_part / (1 - self.cvar_beta)).reshape(-1, 1),
@@ -1012,9 +1010,13 @@ class EntropyPooling(BasePrior):
             if n_views == 1:
                 sol = sco.root_scalar(
                     lambda x: func([x])[-1],
-                    bracket=[1e-3, views[0] - 1e-8],
+                    bracket=self._bracket_eta(
+                        lambda x: func([x])[-1],
+                        returns=asset_returns[0],
+                        view=views[0],
+                    ),
                     method="brentq",  # Doesn't required a smooth derivative
-                    xtol=1e-4,
+                    xtol=1e-3 * views[0],
                     maxiter=50,
                 )
                 if not sol.converged:
@@ -1026,11 +1028,11 @@ class EntropyPooling(BasePrior):
             # Multidimensional: we use derivative-free convex descent
             else:
                 sol = sco.minimize(
-                    lambda x: func(x)[-1],
-                    x0=np.array([view * 0.5 for view in views]),
-                    bounds=[(1e-3, view - 1e-8) for view in views],
+                    lambda x: func(x * views)[-1] / np.max(views),
+                    x0=np.full(n_views, 0.5),
+                    bounds=[(1e-2, 1 - 1e-6)] * n_views,
                     method="Powell",
-                    options={"xtol": 1e-4, "maxiter": 80},
+                    options={"xtol": 1e-3, "maxiter": 80},
                 )
                 if not sol.success:
                     raise ValueError(
@@ -1038,10 +1040,64 @@ class EntropyPooling(BasePrior):
                         "relaxing your constraints, using a single CVaR view, or "
                         "substituting with VaR views."
                     )
-                res = sol.x
+                res = sol.x * views
 
         sample_weight = func(res)[0]
         return sample_weight
+
+    def _bracket_eta(
+        self, func: Callable[[float], float], returns: FloatArray, view: float
+    ) -> tuple[float, float]:
+        """Find two VaR levels around the root of a single CVaR view.
+
+        The search starts from the prior VaR, scaled by the ratio of the view to the
+        prior CVaR, and widens until the error changes sign. All steps are relative to
+        the view, so the result doesn't depend on the scale of the returns.
+
+        Parameters
+        ----------
+        func : callable
+            Error of the CVaR problem for a given VaR level.
+
+        returns : ndarray of shape (n_observations,)
+            Returns of the asset with the CVaR view.
+
+        view : float
+            The CVaR view.
+
+        Returns
+        -------
+        lower, upper : tuple[float, float]
+            VaR levels at which the error has opposite signs.
+        """
+        kwargs = {"beta": self.cvar_beta, "sample_weight": self._prior_sample_weight}
+        ratio = sm.value_at_risk(returns, **kwargs) / sm.cvar(returns, **kwargs)
+        # Distance between the VaR level and the view
+        gap = view * (1 - float(np.clip(ratio, -1.0, 0.99)))
+        lower = upper = solver_error = None
+        for _ in range(_MAX_BRACKET_STEPS):
+            eta = view - gap
+            try:
+                error = func(eta)
+            except SolverError as e:
+                # Low levels can be infeasible, so we step back towards the view, or
+                # towards the lowest level known to be above the root.
+                solver_error = e
+                gap = gap / 1.5 if upper is None else (gap + view - upper) / 2
+                continue
+            solver_error = None
+            if error > 0:
+                lower = eta
+                gap /= 1.5
+            else:
+                upper = eta
+                gap *= 1.5
+            if lower is not None and upper is not None:
+                return lower, upper
+        raise solver_error or RuntimeError(
+            "Failed to solve the CVaR view problem. Consider relaxing your "
+            "constraints or substituting with VaR views."
+        )
 
     def _solve(self) -> FloatArray:
         """Solve the base entropy pooling problem.

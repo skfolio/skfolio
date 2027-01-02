@@ -4,6 +4,7 @@ import operator
 import types
 
 import numpy as np
+import pandas as pd
 import pytest
 import scipy.optimize as sco
 import sklearn.utils.metadata_routing as skm
@@ -1489,12 +1490,53 @@ def test_add_variance_views_without_views_is_noop():
     assert model._add_variance_views(mean=np.zeros(2)) is None
 
 
-def test_cvar_view_below_root_bracket(X):
-    model = EntropyPooling(cvar_views=["AAPL == 0.0005"])
-    with pytest.raises(
-        ValueError, match=r"eta\[0\] must be between 0 and the CVaR view 0.0005"
-    ):
-        model.fit(X)
+@pytest.mark.parametrize("n_views", [1, 2])
+@pytest.mark.parametrize("ratio", [0.7, 1.2])
+@pytest.mark.parametrize("scale", [1.0, 1e-1, 1e-2, 1e-3])
+def test_cvar_views_low_volatility(X, n_views, ratio, scale):
+    """CVaR views hold whatever the scale of the returns."""
+    x = X.iloc[:, :n_views] * scale
+    target = sm.cvar(np.asarray(x)) * ratio
+    model = EntropyPooling(
+        cvar_views=[
+            f"{asset} == {float(view)}"
+            for asset, view in zip(x.columns, target, strict=True)
+        ]
+    )
+    model.fit(x)
+    cvar = sm.cvar(
+        np.asarray(x), sample_weight=model.return_distribution_.sample_weight
+    )
+    np.testing.assert_allclose(cvar, target, rtol=1e-3)
+
+
+def test_cvar_view_value_at_risk_below_zero(X):
+    """A CVaR view holds when its VaR is a gain."""
+    x = np.asarray(X[["AAPL"]])
+    target = sm.cvar(x, beta=0.3)[0] * 0.8
+    model = EntropyPooling(cvar_views=[f"AAPL == {float(target)}"], cvar_beta=0.3)
+    model.fit(X[["AAPL"]])
+    sample_weight = model.return_distribution_.sample_weight
+    assert sm.value_at_risk(x, beta=0.3, sample_weight=sample_weight)[0] < 0
+    np.testing.assert_allclose(
+        sm.cvar(x, beta=0.3, sample_weight=sample_weight)[0], target, rtol=1e-3
+    )
+
+
+@pytest.mark.parametrize("ratio", [0.8, 1.1, 1.5])
+def test_cvar_view_with_jumps(solver, ratio):
+    """A CVaR view holds when no loss lies between the usual returns and the jumps."""
+    rng = np.random.default_rng(4)
+    x = np.where(
+        rng.random(1000) < 0.04,
+        -rng.uniform(0.04, 0.06, 1000),
+        rng.normal(0.0005, 0.002, 1000),
+    )
+    target = sm.cvar(x) * ratio
+    model = EntropyPooling(solver=solver, cvar_views=[f"A == {float(target)}"])
+    model.fit(pd.DataFrame({"A": x}))
+    cvar = sm.cvar(x, sample_weight=model.return_distribution_.sample_weight)
+    np.testing.assert_allclose(cvar, target, rtol=1e-3)
 
 
 def test_cvar_root_finding_failure(X, monkeypatch):
