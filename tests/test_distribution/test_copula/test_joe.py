@@ -371,6 +371,23 @@ def test_joe_partial_derivative_inverse_partial_derivative(
         np.testing.assert_almost_equal(X[:, 0], u)
 
 
+@pytest.mark.parametrize("theta", [1.5, 2.0, 3.0, 5.0, 12.0])
+def test_joe_inverse_partial_derivative_upper_tail(fitted_model, theta):
+    """The inverse recovers the target probability both alone and in a batch."""
+    fitted_model.theta_ = theta
+    p, v = np.meshgrid([0.01, 0.1, 0.5, 0.9, 0.99], [0.5, 0.99, 0.999, 0.9999])
+    PV = np.column_stack([p.ravel(), v.ravel()])
+
+    batch = fitted_model.inverse_partial_derivative(PV)
+    alone = np.concatenate(
+        [fitted_model.inverse_partial_derivative(row[None, :]) for row in PV]
+    )
+
+    for u in (batch, alone):
+        h = fitted_model.partial_derivative(np.column_stack([u, PV[:, 1]]))
+        np.testing.assert_allclose(h, PV[:, 0], rtol=1e-8)
+
+
 @pytest.mark.parametrize("itau", [True, False])
 def test_joe_sample_refitting(refitting_sample, itau):
     samples, theta = refitting_sample

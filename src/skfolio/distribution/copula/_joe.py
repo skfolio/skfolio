@@ -604,9 +604,10 @@ def _base_inverse_partial_derivative(
             / w
         )
         x_new = np.clip(x_new, 0.0, 1.0)
-        diff = np.max(np.abs(x_new - x))
+        # A relative tolerance prevents premature convergence when x is close to zero.
+        converged = np.all(np.abs(x_new - x) <= tol * x_new)
         x = x_new
-        if diff < tol:
+        if converged:
             break
 
     u = 1.0 - np.power(x, 1.0 / theta)
