@@ -184,6 +184,24 @@ def evaluation_with_diagnostics():
 class TestAlphaForecastEvaluation:
     """Test alpha forecast evaluation diagnostics."""
 
+    @pytest.mark.parametrize("missing", [False, True])
+    def test_constant_fractional_forecasts(self, missing):
+        """Mean rounding must not turn a constant forecast into a directional bet."""
+        signal = np.full((8, 4 if missing else 3), 0.1)
+        returns = np.full_like(signal, 0.02)
+        if missing:
+            returns[:, -1] = np.nan
+        panel = AssetPanel(
+            fields={"signal": signal, _IDIO_RETURNS: returns},
+            observations=pd.bdate_range("2020-01-01", periods=8).to_numpy(),
+            asset_names=np.array([f"asset_{i}" for i in range(signal.shape[1])]),
+        )
+        evaluation = alpha_forecast_evaluation(
+            _fixed_signal_alpha(), panel, n_forward_periods=1
+        )
+
+        np.testing.assert_array_equal(evaluation.zscore_weighted_portfolio_return, 0.0)
+
     @pytest.mark.parametrize("constant", [False, True])
     @pytest.mark.parametrize("missing_asset", [False, True])
     @pytest.mark.parametrize("swap_tied_assets", [False, True])
