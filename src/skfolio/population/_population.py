@@ -1260,7 +1260,11 @@ class Population(list):
     def plot_returns_distribution(
         self, percentile_cutoff: float | None = None
     ) -> go.Figure:
-        """Plot the Portfolios returns distribution using Gaussian KDE.
+        """Plot the return distribution of each portfolio using Gaussian KDE.
+
+        Failed portfolios are skipped. For each remaining portfolio, NaN returns and
+        their sample weights are excluded. The trace is empty if fewer than two distinct
+        observed returns have positive weight.
 
         Parameters
         ----------
