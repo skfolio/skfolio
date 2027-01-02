@@ -316,6 +316,16 @@ class CombinatorialPurgedCV(BaseCombinatorialCV):
         """
         return self.n_splits
 
+    def _validated_fold_size(self, n_samples: int) -> int:
+        """Return the minimum fold size after checking the purge and embargo."""
+        min_fold_size = n_samples // self.n_folds
+        if self.purged_size + self.embargo_size >= min_fold_size - 1:
+            raise ValueError(
+                "The sum of `purged_size` and `embargo_size` must be smaller than the"
+                f" size of a train fold which is {min_fold_size}"
+            )
+        return min_fold_size
+
     def split(
         self, X: ArrayLike, y: ArrayLike | None = None, groups: ArrayLike | None = None
     ) -> Iterator[tuple[IntArray, list[IntArray]]]:
@@ -347,12 +357,7 @@ class CombinatorialPurgedCV(BaseCombinatorialCV):
 
         X, y = sku.indexable(X, y)
         n_samples = _num_samples(X)
-        min_fold_size = n_samples // self.n_folds
-        if self.purged_size + self.embargo_size >= min_fold_size - 1:
-            raise ValueError(
-                "The sum of `purged_size` and `embargo_size` must be smaller than the"
-                f" size of a train fold which is {min_fold_size}"
-            )
+        min_fold_size = self._validated_fold_size(n_samples)
 
         fold_index_num = np.minimum(
             np.arange(n_samples) // min_fold_size, self.n_folds - 1
@@ -404,14 +409,22 @@ class CombinatorialPurgedCV(BaseCombinatorialCV):
         summary : pandas.Series
             Number of observations, total number of folds, number of test folds,
             purge size, embargo size, average training size, number of test paths
-            and number of training combinations.
+            and number of training combinations. The average training size counts
+            observations after purging and embargo, rounded down to a whole number.
         """
         n_observations = np.shape(X)[0]
-        avg_train_size = _avg_train_size(
-            n_observations=n_observations,
-            n_folds=self.n_folds,
-            n_test_folds=self.n_test_folds,
-        )
+        min_fold_size = self._validated_fold_size(n_observations)
+        n, k = self.n_folds, self.n_test_folds
+        # Each observation is in training whenever all k test folds are elsewhere.
+        total_train_size = n_observations * math.comb(n - 1, k)
+        # At each boundary, each train/test ordering occurs in C(n-2, k-1)
+        # splits. Purging applies in both directions and embargo only after a test.
+        excluded = 2 * self.purged_size + self.embargo_size
+        total_train_size -= (n - 1) * math.comb(n - 2, k - 1) * excluded
+        # In a test/train/test triple, both exclusions can reach the same rows.
+        # Only interior folds can overlap, so the longer last fold is irrelevant.
+        overlap = max(0, excluded - min_fold_size)
+        total_train_size += (n - 2) * math.comb(n - 3, k - 2) * overlap
         return pd.Series(
             {
                 "Number of Observations": n_observations,
@@ -419,7 +432,7 @@ class CombinatorialPurgedCV(BaseCombinatorialCV):
                 "Number of Test Folds": self.n_test_folds,
                 "Purge Size": self.purged_size,
                 "Embargo Size": self.embargo_size,
-                "Average Training Size": int(avg_train_size),
+                "Average Training Size": total_train_size // self.n_splits,
                 "Number of Test Paths": self.n_test_paths,
                 "Number of Training Combinations": self.n_splits,
             }

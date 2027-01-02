@@ -344,6 +344,37 @@ def test_cross_val_predict_and_grid_search(X):
     assert len(pred) == cv.n_test_paths
 
 
+@pytest.mark.parametrize(
+    "n_samples, n_folds, n_test_folds, purged_size, embargo_size",
+    [
+        (100, 4, 2, 0, 0),
+        (100, 4, 2, 2, 0),
+        (100, 4, 2, 0, 1),
+        (63, 5, 3, 2, 1),  # The last fold has extra observations.
+        (40, 4, 2, 6, 1),  # Exclusions overlap in an isolated training fold.
+    ],
+)
+def test_summary_average_training_size(
+    n_samples, n_folds, n_test_folds, purged_size, embargo_size
+):
+    X = np.zeros((n_samples, 1))
+    cv = CombinatorialPurgedCV(
+        n_folds=n_folds,
+        n_test_folds=n_test_folds,
+        purged_size=purged_size,
+        embargo_size=embargo_size,
+    )
+    reported = cv.summary(X)["Average Training Size"]
+    assert reported == int(np.mean([len(train) for train, _ in cv.split(X)]))
+
+
+def test_summary_rejects_exclusions_larger_than_a_fold():
+    X = np.zeros((40, 1))
+    cv = CombinatorialPurgedCV(n_folds=4, n_test_folds=2, purged_size=20)
+    with pytest.raises(ValueError, match="size of a train fold"):
+        cv.summary(X)
+
+
 def test_combinatorial_purged_cv_split_returns_lists():
     """Test that split() yields lists of test indices for multi-path backtesting."""
     X = np.random.randn(12, 2)
