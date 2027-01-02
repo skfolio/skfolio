@@ -145,6 +145,21 @@ def test_dominate_rejects_non_1d_fitnesses(shape_1, shape_2):
         dominate(fitness_1, fitness_2)
 
 
+def test_dominate_requires_comparable_objectives():
+    assert not dominate(np.array([2, np.nan]), np.array([1, 0]))
+    assert not dominate(np.array([2, 0]), np.array([1, np.nan]))
+    assert not dominate(np.array([2, np.nan]), np.array([1, np.nan]))
+    assert dominate(np.array([2, np.inf]), np.array([1, np.inf]))
+
+
+def test_non_dominated_sort_nan_objectives_cannot_form_a_cycle():
+    # Ignoring the missing coordinates makes 0 dominate 1, 1 dominate 2,
+    # and 2 dominate 0, leaving no first front for the full sort to peel off.
+    fitnesses = np.array([[2, np.nan, 1], [1, 2, np.nan], [np.nan, 1, 2]])
+    assert non_dominated_sort(fitnesses, first_front_only=True) == [[0, 1, 2]]
+    assert non_dominated_sort(fitnesses, first_front_only=False) == [[0, 1, 2]]
+
+
 def test_non_dominated_sort(fitnesses):
     res = non_dominated_sort(fitnesses=fitnesses, first_front_only=False)
 
