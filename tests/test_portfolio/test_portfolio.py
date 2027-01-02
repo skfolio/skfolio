@@ -372,6 +372,18 @@ def test_portfolio_summary_with_infinite_measures():
         assert text == str(float(value))
 
 
+def test_portfolio_summary_confidence_levels():
+    returns = np.array([[0.01], [-0.02], [0.005], [-0.015]])
+    portfolio = Portfolio(
+        returns, weights=[1.0], value_at_risk_beta=0.999, cvar_beta=0.975
+    )
+    labels = portfolio.summary().index
+    assert "Value at Risk at 99.9%" in labels
+    assert "CVaR at 97.5%" in labels
+    assert "CVaR Ratio at 97.5%" in labels
+    assert "CDaR at 95%" in labels
+
+
 @pytest.mark.filterwarnings("error:The inplace keyword")
 @pytest.mark.parametrize("name", ["portfolio", "asset", "weight"])
 @pytest.mark.parametrize(
