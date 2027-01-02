@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from skfolio.moments import EWCovariance
+from skfolio.moments import EWCovariance, EWVariance
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -127,14 +127,30 @@ class TestCoreFunctionality:
             model_windowed.covariance_, model_ref.covariance_
         )
 
-    def test_assume_centered_false(self, X_synth):
-        """assume_centered=False tracks EWMA mean in location_."""
-        model = EWCovariance(half_life=20, assume_centered=False, min_observations=1)
-        model.fit(X_synth)
+    def test_covariance_of_prediction_errors(self):
+        """Each return is compared with the mean available before that observation."""
+        X = np.array([[0.02, -0.02], [0.03, 0.01], [-0.01, 0.04]])
+        # With a half-life of one, the mean moves halfway towards each new return.
+        previous_means = np.array([[0.0, 0.0], [0.01, -0.01], [0.02, 0.0]])
+        errors = X - previous_means
+        weights = np.array([1, 2, 4]) / 7
+        expected = errors.T @ (weights[:, None] * errors)
 
-        assert model.covariance_.shape == (X_synth.shape[1], X_synth.shape[1])
-        assert np.all(np.isfinite(model.location_))
-        assert not np.allclose(model.location_, 0.0)
+        model = EWCovariance(half_life=1, assume_centered=False).fit(X)
+        variance = EWVariance(half_life=1, assume_centered=False).fit(X)
+
+        np.testing.assert_allclose(model.location_, [0.005, 0.02])
+        np.testing.assert_allclose(model.covariance_, expected)
+        np.testing.assert_allclose(variance.variance_, expected.diagonal())
+
+        stream = EWCovariance(half_life=1, assume_centered=False, nearest=False)
+        stream.partial_fit(X[:1])
+        np.testing.assert_allclose(stream.location_, previous_means[1])
+        np.testing.assert_allclose(stream.covariance_, np.outer(X[0], X[0]))
+
+        stream.partial_fit(X[1:])
+        np.testing.assert_allclose(stream.location_, model.location_)
+        np.testing.assert_allclose(stream.covariance_, model.covariance_)
 
     def test_min_observations_validation(self, X_synth):
         """min_observations < 1 raises ValueError."""
@@ -501,14 +517,24 @@ class TestAssumeCenteredFalse:
         assert np.isnan(model.location_[3])
         assert np.all(np.isfinite(model.location_[[0, 1, 2, 4]]))
 
-    def test_location_frozen_during_holiday(self, X_synth):
-        X_nan = X_synth.copy()
-        X_nan[180:190, 1] = np.nan
+    def test_prediction_errors_after_holiday_and_reentry(self):
+        """A holiday preserves the previous mean and re-entry resets it to zero."""
+        X = np.array([[0.02, -0.02], [np.nan, 0.03], [0.03, np.nan], [-0.01, 0.04]])
+        active_mask = np.ones_like(X, dtype=bool)
+        active_mask[2, 1] = False
+        errors = np.array(
+            [[0.02, -0.02], [np.nan, 0.04], [0.02, np.nan], [-0.03, 0.04]]
+        )
+        expected = EWCovariance(half_life=1, nearest=False).fit(
+            errors, active_mask=active_mask
+        )
+        model = EWCovariance(half_life=1, assume_centered=False, nearest=False)
+        model.partial_fit(X[:2], active_mask=active_mask[:2])
+        np.testing.assert_allclose(model.location_, [0.01, 0.01])
 
-        model = EWCovariance(half_life=10, assume_centered=False, min_observations=1)
-        model.fit(X_nan)
-
-        assert np.all(np.isfinite(model.location_))
+        model.partial_fit(X[2:], active_mask=active_mask[2:])
+        np.testing.assert_allclose(model.location_, [0.005, 0.02])
+        np.testing.assert_allclose(model.covariance_, expected.covariance_)
 
     def test_location_zeros_when_centered(self, X_synth):
         """location_ is always zeros when assume_centered=True."""

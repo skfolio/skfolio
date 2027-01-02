@@ -122,10 +122,15 @@ class EWCovariance(BaseCovariance):
     assume_centered : bool, default=True
         If True (default), the EWMA update uses raw returns without demeaning. This
         is the standard convention for EWMA covariance estimation in finance.
+
         If False, the covariance update uses the one-step prediction error
         :math:`r_t - \mu_{t-1}`, where :math:`\mu_{t-1}` is the EWMA mean before
         observing :math:`r_t`. The first valid return uses a prior mean of zero.
         After the update, `location_` holds the mean including the new return.
+
+        For portfolio risk forecasting, skfolio uses these prediction errors because
+        they include uncertainty in each asset's estimated mean. Their covariance
+        captures how the errors offset or reinforce one another in the portfolio.
 
     min_observations : int, optional
         Minimum number of valid observations per asset before its covariance entries
@@ -440,6 +445,10 @@ class EWCovariance(BaseCovariance):
 
         ret = returns[valid_idx]
         if not self.assume_centered:
+            # We use the previous mean because portfolio risk includes errors in the
+            # mean forecast. Updating the mean first would shrink each error.
+            # Multiplying the outer product by an extra decay factor would also
+            # underweight these errors (see #550).
             loc = np.nan_to_num(self.location_[valid_idx], nan=0.0)
             ret = ret - loc
             self.location_[valid_idx] = (

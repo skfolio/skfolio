@@ -370,8 +370,10 @@ class RegimeAdjustedEWCovariance(BaseCovariance):
     assume_centered : bool, default=True
         If True (default), the EWMA update uses raw returns without demeaning. This
         is the standard convention for EWMA covariance estimation in finance.
-        If False, returns are demeaned using an EWMA mean estimate before computing
-        the covariance update, and `location_` tracks the EWMA mean.
+
+        If False, the update uses the difference between each return and the asset's
+        previous exponentially weighted mean, as in
+        :class:`~skfolio.moments.EWCovariance`. Each asset's mean starts at zero.
 
     nearest : bool, default=True
         If this is set to True, the covariance is replaced by the nearest covariance

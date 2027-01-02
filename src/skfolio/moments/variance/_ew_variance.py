@@ -122,8 +122,10 @@ class EWVariance(BaseVariance):
     assume_centered : bool, default=True
         If True (default), the EWMA update uses raw returns without demeaning. This
         is the standard convention for EWMA variance estimation in finance.
-        If False, returns are demeaned using an EWMA mean estimate before computing
-        the variance update, and `location_` tracks the EWMA mean.
+
+        If False, the update uses the difference between each return and the asset's
+        previous exponentially weighted mean, as in
+        :class:`~skfolio.moments.EWCovariance`. Each asset's mean starts at zero.
 
     min_observations : int, optional
         Minimum number of valid observations per asset before its variance estimate
@@ -394,6 +396,8 @@ class EWVariance(BaseVariance):
 
         ret = returns[valid_idx]
         if not self.assume_centered:
+            # We use the same forecast errors as EWCovariance so that each variance
+            # matches the corresponding diagonal entry of the covariance matrix.
             loc = np.nan_to_num(self.location_[valid_idx], nan=0.0)
             ret = ret - loc
             self.location_[valid_idx] = (

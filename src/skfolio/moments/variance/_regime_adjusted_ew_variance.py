@@ -201,8 +201,10 @@ class RegimeAdjustedEWVariance(BaseVariance):
     assume_centered : bool, default=True
         If True (default), the EWMA update uses raw returns without demeaning. This
         is the standard convention for EWMA variance estimation in finance.
-        If False, returns are demeaned using an EWMA mean estimate before computing
-        the variance update, and `location_` tracks the EWMA mean.
+
+        If False, the update uses the difference between each return and the asset's
+        previous exponentially weighted mean, as in
+        :class:`~skfolio.moments.EWCovariance`. Each asset's mean starts at zero.
 
         .. note::
             For factor model residuals, centering is typically not needed as residuals
