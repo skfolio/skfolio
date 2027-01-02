@@ -15,7 +15,8 @@ import plotly.express as px
 import plotly.graph_objects as go
 import scipy.stats as st
 
-from skfolio.typing import FloatArray
+from skfolio.typing import ArrayLike, FloatArray
+from skfolio.utils.tools import _validate_sample_weight
 
 
 def format_plot_label(name: str) -> str:
@@ -36,7 +37,7 @@ def format_period(observations: np.ndarray) -> str:
 
 def plot_kde_distributions(
     X: pd.DataFrame,
-    sample_weight: FloatArray | None = None,
+    sample_weight: ArrayLike | None = None,
     percentile_cutoff: float | None = None,
     title: str = "Distribution of Asset Returns",
     unweighted_suffix: str = "",
@@ -51,9 +52,9 @@ def plot_kde_distributions(
         Return data where each column corresponds to an asset and each row to an
         observation.
 
-    sample_weight : ndarray of shape (n_observations,), optional
-        Weights to apply to each observation when computing the KDE.
-        If None, equal weighting is used.
+    sample_weight : array-like of shape (n_observations,), optional
+        Nonnegative observation weights for the weighted traces. Each asset excludes
+        missing returns and their corresponding weights.
 
     percentile_cutoff : float, default=None
         Percentile cutoff for tail truncation (percentile), in percent.
@@ -130,46 +131,65 @@ def plot_kde_distributions(
 
 
 def kde_curve(
-    x: FloatArray,
-    sample_weight: FloatArray | None,
-    percentile_cutoff: float | None,
+    x: ArrayLike,
+    sample_weight: ArrayLike | None = None,
+    percentile_cutoff: float | None = None,
 ) -> tuple[FloatArray, FloatArray]:
-    """
-    Evaluate a Gaussian kernel density estimate (KDE) on 500 evenly spaced points.
+    """Evaluate a Gaussian kernel density estimate (KDE) on 500 evenly spaced points.
 
-    NaN values, such as the returns of failed periods, are skipped together with
-    their sample weights.
+    NaN values, such as the returns of failed periods, are skipped together with their
+    sample weights.
 
     Parameters
     ----------
-    x : ndarray of shape (n_observations,)
-        One-dimensional array of sample values for which the KDE is computed.
+    x : array-like of shape (n_observations,)
+        Sample values for which the KDE is computed.
 
-    sample_weight : ndarray of shape (n_observations,), optional
-        Weights to apply to each observation when computing the KDE.
-        If None, equal weighting is used.
+    sample_weight : array-like of shape (n_observations,), optional
+        Finite, nonnegative observation weights. If None, all observations have equal
+        weight.
 
     percentile_cutoff : float, default=None
-        Percentile cutoff for tail truncation (percentile), in percent.
-        If None, the points span the full min/max of `x`.
+        For a cutoff of p, the grid spans the p-th to the (100 - p)-th percentiles of
+        the observed values. If None, it spans their full range.
 
     Returns
     -------
-    xs, ys : tuple of ndarray
-        The points and their densities. Both are empty if `x` has no valid value.
+    xs : ndarray
+        Evaluation points. Both arrays are empty if fewer than two distinct observed
+        values have positive weight.
+
+    ys : ndarray
+        Estimated density at each evaluation point.
+
+    Raises
+    ------
+    ValueError
+        If `x` is not one-dimensional or `sample_weight` is invalid.
     """
-    observed = ~np.isnan(x)
-    if not observed.any():
-        return np.array([]), np.array([])
-    x = x[observed]
+    x = np.asarray(x, dtype=float)
+    if x.ndim != 1:
+        raise ValueError("x must be a 1D array.")
     if sample_weight is not None:
-        sample_weight = sample_weight[observed]
+        sample_weight = _validate_sample_weight(sample_weight, n_observations=len(x))
+
+    observed = ~np.isnan(x)
+    if not observed.all():
+        x = x[observed]
+        if sample_weight is not None:
+            sample_weight = sample_weight[observed]
+
+    # Zero-weight observations affect the plot range but not the sample variance.
+    values = x
+    if sample_weight is not None and np.any(sample_weight == 0):
+        values = x[sample_weight > 0]
+    if values.size < 2 or values.min() == values.max():
+        return np.array([]), np.array([])
 
     if percentile_cutoff is None:
-        lower, upper = np.min(x), np.max(x)
+        lower, upper = x.min(), x.max()
     else:
-        lower = np.percentile(x, percentile_cutoff)
-        upper = np.percentile(x, 100.0 - percentile_cutoff)
+        lower, upper = np.percentile(x, [percentile_cutoff, 100.0 - percentile_cutoff])
 
     xs = np.linspace(lower, upper, 500)
     ys = st.gaussian_kde(x, weights=sample_weight)(xs)
@@ -177,8 +197,8 @@ def kde_curve(
 
 
 def kde_trace(
-    x: FloatArray,
-    sample_weight: FloatArray | None,
+    x: ArrayLike,
+    sample_weight: ArrayLike | None,
     percentile_cutoff: float | None,
     name: str,
     line_color: str,
@@ -193,14 +213,14 @@ def kde_trace(
 
     Parameters
     ----------
-    x : ndarray of shape (n_observations,)
-        One-dimensional array of sample values for which the KDE is computed.
+    x : array-like of shape (n_observations,)
+        Sample values for which the KDE is computed.
 
-    sample_weight : ndarray of shape (n_observations,), optional
-        Weights to apply to each observation when computing the KDE.
-        If None, equal weighting is used.
+    sample_weight : array-like of shape (n_observations,) or None
+        Finite, nonnegative observation weights. If None, all observations have equal
+        weight.
 
-    percentile_cutoff : float, default=None
+    percentile_cutoff : float or None
         Percentile cutoff for tail truncation (percentile), in percent.
         - If a float p is provided, the distribution support is truncated at
           the p-th and (100 - p)-th percentiles.

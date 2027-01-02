@@ -5,7 +5,12 @@ import pandas as pd
 import plotly.graph_objects as go
 import pytest
 
-from skfolio.utils.figure import format_plot_label, kde_trace, plot_kde_distributions
+from skfolio.utils.figure import (
+    format_plot_label,
+    kde_curve,
+    kde_trace,
+    plot_kde_distributions,
+)
 
 
 def generate_sample_data():
@@ -30,6 +35,39 @@ def generate_sample_data():
 )
 def test_format_plot_label(raw, expected):
     assert format_plot_label(raw) == expected
+
+
+@pytest.mark.parametrize(
+    ("x", "sample_weight"),
+    [
+        ([], None),
+        ([0.01, np.nan], None),
+        ([0.01, 0.01, 0.01], None),
+        ([0.01, np.nan, 0.02], [0, 1, 0]),
+        ([0.01, np.nan, 0.02], [1, 1, 0]),
+        ([0.01, 0.02, 0.01], [1, 0, 1]),
+    ],
+)
+def test_kde_curve_without_two_distinct_values(x, sample_weight):
+    """The KDE is empty when the observations with positive weight lack variation.
+
+    Parameters
+    ----------
+    x : list of float
+        Sample values, potentially including NaNs.
+    sample_weight : list of int or None
+        Observation weights, or None for equal weights.
+    """
+    xs, ys = kde_curve(x, sample_weight=sample_weight)
+    assert xs.size == ys.size == 0
+
+
+def test_kde_curve_validates_inputs_before_filtering():
+    """Missing values must not hide an invalid shape or misaligned weights."""
+    with pytest.raises(ValueError, match="x must be a 1D array"):
+        kde_curve([[0.01, np.nan, 0.02]])
+    with pytest.raises(ValueError, match="sample_weight must have the same length"):
+        kde_curve([0.01, np.nan, 0.02], sample_weight=[1, 2])
 
 
 def test_kde_trace_unweighted():
@@ -94,3 +132,13 @@ def test_plot_kde_distributions_with_weights():
     names = [t.name for t in fig.data]
     # Check weighted suffix applied
     assert "asset1 SW" in names and "asset2 SW" in names
+
+
+def test_plot_kde_distributions_with_list_weights():
+    """The weighted and unweighted curves share the full observed range."""
+    data = pd.DataFrame({"asset": [-0.02, np.nan, 0.01, 0.04]})
+    fig = plot_kde_distributions(data, sample_weight=[0, 1, 2, 3])
+    unweighted, weighted = fig.data
+    np.testing.assert_array_equal(weighted.x, unweighted.x)
+    assert weighted.x[0] == -0.02
+    assert np.isfinite(weighted.y).all()
