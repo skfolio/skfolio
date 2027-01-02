@@ -156,9 +156,10 @@ def predicted_factor_attribution(
     `loading_matrix`, `idio_covariance` and `idio_mu` may contain NaN for non-investable
     assets (delisted, not-yet-listed, warm-up). For `idio_covariance`, inactive assets
     are identified by NaN diagonal entries, following the covariance estimator
-    convention. When a non-zero weight falls on such an asset a warning is emitted and
-    the asset's contribution is effectively zeroed out. `weights`, `factor_covariance`
-    and `factor_mu` must be finite.
+    convention. An asset with NaN in any of these inputs is treated as non-investable
+    and all its estimates are set to zero. When a non-zero weight falls on such an asset
+    a warning is emitted and the asset's contribution is zeroed out. `weights`,
+    `factor_covariance` and `factor_mu` must be finite.
 
     Parameters
     ----------
@@ -398,7 +399,8 @@ def predicted_factor_attribution(
 
     # loading_matrix, idio_covariance and idio_mu may contain NaN for non-investable
     # assets (delistings, warm-up, not-yet-listed). A non-zero weight on such an asset
-    # triggers a warning. NaN entries are then filled with 0 so that 0*NaN do not
+    # triggers a warning. All the estimates of such an asset are then set to 0, even if
+    # only some of them are NaN, so that its contribution is zero and 0*NaN do not
     # propagate.
     non_investable = np.isnan(loadings).any(axis=1)
     non_investable |= np.isnan(np.diag(idio_cov))
@@ -413,9 +415,13 @@ def predicted_factor_attribution(
                 f"Their contributions are zeroed out in the decomposition.",
                 stacklevel=2,
             )
-        loadings = np.where(np.isnan(loadings), 0.0, loadings)
-        idio_cov = np.where(np.isnan(idio_cov), 0.0, idio_cov)
-        idio_mu = np.where(np.isnan(idio_mu), 0.0, idio_mu)
+        loadings = np.where(non_investable[:, np.newaxis], 0.0, loadings)
+        idio_cov = np.where(
+            non_investable[:, np.newaxis] | non_investable | np.isnan(idio_cov),
+            0.0,
+            idio_cov,
+        )
+        idio_mu = np.where(non_investable, 0.0, idio_mu)
 
     # Apply annualization
     factor_cov = factor_cov * annualization_factor
