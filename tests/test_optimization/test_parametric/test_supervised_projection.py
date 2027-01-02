@@ -135,3 +135,37 @@ def test_projection_invalid_solver_fails_without_fallback():
     X, panel = data()
     with pytest.raises(cp.error.SolverError):
         model(projection_solver="NOT_A_SOLVER").fit(X, characteristics=panel)
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        1.0,
+        np.array(1.0),
+        np.array([1.0]),
+        np.array([[0.7, 0.3]]),
+        np.array([np.nan, 0.3]),
+    ],
+    ids=["scalar", "zero-dimensional", "singleton", "row-matrix", "non-finite"],
+)
+def test_projection_rejects_invalid_solver_output(monkeypatch, invalid):
+    from skfolio.optimization.parametric._weight_projection import _WeightProjection
+
+    projection = _WeightProjection(
+        asset_names=["a", "b"],
+        long_only=True,
+        min_weights=None,
+        max_weights=None,
+        groups=None,
+        linear_constraints=None,
+    )
+    solve = projection.problem.solve
+
+    def solve_with_invalid_weights(**kwargs):
+        solve(**kwargs)
+        # A unit scalar meets the budget before broadcasting to [1, 1].
+        projection.weights.save_value(invalid)
+
+    monkeypatch.setattr(projection.problem, "solve", solve_with_invalid_weights)
+    with pytest.raises(ValueError, match="invalid weights"):
+        projection.project(np.array([[0.7, 0.3]]))

@@ -125,7 +125,11 @@ class _WeightProjection:
                     f"Portfolio weight projection failed: {problem.status}."
                 )
             weights = self.weights.value
-            if weights is None or not np.isfinite(weights).all():
+            if (
+                not isinstance(weights, np.ndarray)
+                or weights.shape != self.weights.shape
+                or not np.isfinite(weights).all()
+            ):
                 raise ValueError(
                     "Portfolio weight projection returned invalid weights."
                 )
