@@ -86,10 +86,9 @@ def stationary_bootstrap(
     n_bootstrap_samples: int
         The number of bootstrap samples to generate.
 
-    block_size: float, optional
-        The block size.
-        If this is set to None, we estimate the optimal block size using Politis &
-        White algorithm for all individual asset and the median.
+    block_size : float, optional
+        Expected block size. By default (`None`), the bootstrap takes the median of the
+        Politis & White estimates for assets with non-constant returns.
 
     seed: int, optional
         Random seed used to initialize the pseudo-random number generator
@@ -130,9 +129,10 @@ def _stationary_bootstrap_indices(
         observations.
 
     block_size : float or None
-        Expected number of consecutive observations in a block. If None, use the median
-        of the optimal block sizes estimated for each asset with the Politis & White
-        algorithm.
+        Expected number of consecutive observations in a block. If `None`, the block
+        size is the median of the Politis & White estimates for assets with non-constant
+        returns. The block size is one if the median is below one or all assets have
+        constant returns.
 
     seed : int or None
         Seed for the local pseudo-random number generator. If None, initialize the
@@ -146,11 +146,11 @@ def _stationary_bootstrap_indices(
         corresponding sample is `returns[indices[i]]`.
     """
     rng = np.random.RandomState(seed=seed)
-    n_observations, n_assets = returns.shape
+    n_observations, _ = returns.shape
     if block_size is None:
-        block_size = np.median(
-            [optimal_block_size(returns[:, i]) for i in range(n_assets)]
-        )
+        # The Politis & White ratio is undefined for constant returns.
+        block_sizes = [optimal_block_size(x) for x in returns.T if x.min() != x.max()]
+        block_size = max(np.median(block_sizes), 1.0) if block_sizes else 1.0
 
     indices = rng.randint(n_observations, size=(n_bootstrap_samples, n_observations))
     continue_block = rng.rand(n_bootstrap_samples, n_observations) >= 1.0 / block_size
