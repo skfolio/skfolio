@@ -17,8 +17,7 @@ from skfolio._constants import (
     _MIN_COVERAGE_RTOL,
     _PASSTHROUGH,
 )
-from skfolio.alpha import ForecastUnit
-from skfolio.alpha._base import BaseAlpha, BaseAlphaDescriptorComposition
+from skfolio.alpha._base import BaseAlpha, BaseAlphaDescriptorComposition, ForecastUnit
 from skfolio.containers import AssetPanel
 from skfolio.descriptor import BaseDescriptor
 from skfolio.typing import FloatArray
