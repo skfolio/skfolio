@@ -1683,6 +1683,23 @@ class TestDetoneCovariance:
 
 
 class TestGerberCovariance:
+    @pytest.mark.parametrize("psd_variant", [True, False])
+    def test_signed_counts(self, psd_variant):
+        # Each asset crosses the threshold four times. The pairs differ
+        # in how often both assets are neutral.
+        X = np.array(
+            [[1, 1, -1], [-1, 1, 0], [0, -1, 1], [1, 0, 0], [0, 0, -1], [-1, -1, 1]],
+            dtype=float,
+        )
+        counts = np.array([[4, 1, -2], [1, 4, -3], [-2, -3, 4]])
+        if psd_variant:
+            corr = counts / np.array([[4, 5, 6], [5, 4, 5], [6, 5, 4]])
+        else:
+            corr = counts / 4
+        std = X.std(axis=0)
+        model = GerberCovariance(psd_variant=psd_variant, nearest=False).fit(X)
+        np.testing.assert_allclose(model.covariance_, corr * np.outer(std, std))
+
     def test_gerber_covariance(self, X):
         model = GerberCovariance()
         model.fit(X)
