@@ -321,6 +321,14 @@ def test_equations_to_matrix_normalized_label_collision():
         equations_to_matrix(groups, ["1 <= 0.25"])
 
 
+def test_equations_to_matrix_assets_without_group():
+    groups = np.array([["A", "B", "C"], ["x", "x", ""], ["y", "z", ""]])
+    _, _, a_ineq, b_ineq = equations_to_matrix(groups, ["x <= 0.6", "z + C <= 0.5"])
+
+    np.testing.assert_array_equal(a_ineq, [[1.0, 1.0, 0.0], [0.0, 1.0, 1.0]])
+    np.testing.assert_array_equal(b_ineq, [0.6, 0.5])
+
+
 def test_views():
     groups = np.array(
         [
