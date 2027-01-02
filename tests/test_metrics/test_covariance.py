@@ -366,6 +366,22 @@ class TestPriorEstimatorDispatch:
 class TestMultiPortfolioWeights:
     """Tests for 2D portfolio_weights (multiple test portfolios)."""
 
+    @pytest.mark.parametrize(
+        "metric",
+        [
+            portfolio_variance_calibration_ratio,
+            portfolio_variance_calibration_loss,
+            portfolio_variance_qlike_loss,
+        ],
+    )
+    @pytest.mark.parametrize("weight", [np.nan, np.inf, -np.inf])
+    def test_non_finite_weights(self, metric, weight):
+        est = _FakeCovEstimator(np.eye(2))
+        weights = [[1.0, 0.0], [0.0, weight]]
+        for X in ([[0.01, 0.02]], [[0.01, np.nan]], [[np.nan, np.nan]]):
+            with pytest.raises(ValueError, match=r"portfolio_weights.*finite"):
+                metric(est, X, portfolio_weights=weights)
+
     def test_single_row_matches_1d(self, cov_estimator, X_test):
         """A 2D array with one row must match the equivalent 1D array."""
         w = np.array([0.3, 0.2, 0.1, 0.25, 0.15])
@@ -455,6 +471,75 @@ class TestMultiPortfolioWeights:
             cov_estimator, X_test, portfolio_weights=W
         )
         assert abs(loss - abs(ratio - 1.0)) < 1e-12
+
+
+class TestLongShortWeights:
+    """Portfolio diagnostics use unit gross exposure on the active assets."""
+
+    @pytest.mark.parametrize("scale", [1, -1, 3, 1e-15])
+    def test_hand_computed_dollar_neutral(self, scale):
+        est = _FakeCovEstimator(np.diag([1e-4, 4e-4]))
+        X = np.array([[0.01, -0.02], [-0.01, 0.02]])
+        w = scale * np.array([0.5, -0.5])
+        # The two daily returns are 0.015 and -0.015 at unit gross exposure.
+        forecast_variance = 2 * 1.25e-4
+        realized_variance = 4.5e-4
+        ratio = portfolio_variance_calibration_ratio(est, X, portfolio_weights=w)
+        assert ratio == pytest.approx(realized_variance / forecast_variance)
+        qlike = portfolio_variance_qlike_loss(est, X, portfolio_weights=w)
+        assert qlike == pytest.approx(np.log(forecast_variance) + 1.8)
+
+    @pytest.mark.parametrize(
+        ("weights", "normalized_weights"),
+        [
+            ([1.3, -0.3], [0.8125, -0.1875]),
+            ([-1.3, 0.3], [-0.8125, 0.1875]),
+            ([1.3000013, -1.2999987], [0.5000005, -0.4999995]),
+            ([0.49999, -0.50001], [0.49999, -0.50001]),
+            ([0.50001, -0.49999], [0.50001, -0.49999]),
+        ],
+    )
+    def test_unit_gross_exposure(self, weights, normalized_weights):
+        est = _FakeCovEstimator(np.diag([1e-4, 4e-4]))
+        X = np.array([[0.01, -0.02], [-0.01, 0.02]])
+        w = np.array(normalized_weights)
+        forecast_variance = len(X) * (w @ est.covariance_ @ w)
+        realized_variance = np.sum((X @ w) ** 2)
+        qlike = portfolio_variance_qlike_loss(est, X, portfolio_weights=weights)
+        assert qlike == pytest.approx(
+            np.log(forecast_variance) + realized_variance / forecast_variance
+        )
+
+    def test_net_short_after_dropping_inactive_asset(self):
+        est = _FakeCovEstimator(np.diag([np.nan, 1e-4, 4e-4]))
+        X = np.array([[0.05, 0.01, -0.02]])
+        qlike = portfolio_variance_qlike_loss(
+            est, X, portfolio_weights=[0.8, 0.1, -0.3]
+        )
+        # The remaining weights have gross exposure 0.4 and become 0.25 and -0.75.
+        forecast_variance = 0.25**2 * 1e-4 + 0.75**2 * 4e-4
+        realized_variance = (0.25 * 0.01 + 0.75 * 0.02) ** 2
+        assert qlike == pytest.approx(
+            np.log(forecast_variance) + realized_variance / forecast_variance
+        )
+
+    @pytest.mark.parametrize(
+        "metric",
+        [
+            portfolio_variance_calibration_ratio,
+            portfolio_variance_calibration_loss,
+            portfolio_variance_qlike_loss,
+        ],
+    )
+    def test_no_active_holdings(self, metric):
+        est = _FakeCovEstimator(np.diag([1e-4, 4e-4, 1e-4]))
+        X = np.array([[np.nan, np.nan, 0.02]])
+        inactive = [0.5, -0.5, 0.0]
+        active = [0.0, 0.0, 1.0]
+        assert np.isnan(metric(est, X, portfolio_weights=inactive))
+        assert metric(est, X, portfolio_weights=[inactive, active]) == pytest.approx(
+            metric(est, X, portfolio_weights=active)
+        )
 
 
 class TestNaNHandling:

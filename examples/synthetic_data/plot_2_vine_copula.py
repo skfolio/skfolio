@@ -253,9 +253,8 @@ copula.plot_tail_concentration(U)
 #
 # Let's generate 1000 samples conditioned on AMD returns being at -20%.
 #
-# When using conditional sampling, it is recommended that the assets you condition on
-# are set as central during the vine copula construction. This can be specified via
-# `central_assets`:
+# For a single conditioning asset, setting `central_assets` is optional. Here we set AMD
+# as central so that it connects directly to every other asset in the first tree.
 vine = VineCopula(n_jobs=-1, log_transform=True, central_assets=["AMD"])
 vine.fit(X)
 vine.display_vine()
@@ -276,6 +275,10 @@ print(cond_samples.shape)
 #
 # * HD between -10% and -15%
 # * JPM below -5%
+#
+# When conditioning on several assets, we recommend setting `central_assets` to exactly
+# those assets when fitting the vine. This ensures that HD and JPM can be sampled before
+# the other assets.
 vine = VineCopula(
     n_jobs=-1, log_transform=True, central_assets=["HD", "JPM"], random_state=0
 )

@@ -242,3 +242,17 @@ def test_returns_invalid_nan_threshold(nan_threshold):
     prices = pd.DataFrame({"asset": [100.0, 101.0, 102.0]}, index=index)
     with pytest.raises(ValueError, match="`nan_threshold` must be between 0 and 1"):
         prices_to_returns(X=prices, nan_threshold=nan_threshold)
+
+
+@pytest.mark.parametrize("n_missing, dropped", [(28, False), (29, False), (30, True)])
+def test_returns_nan_threshold_boundary(n_missing, dropped):
+    """An observation is dropped only when its missing share exceeds the threshold."""
+    index = pd.date_range("2026-01-05", periods=3)
+    prices = pd.DataFrame(100.0, index=index, columns=range(100))
+    prices.iloc[1, :n_missing] = np.nan
+    prices.iloc[1, -1] = 80.0
+
+    X = prices_to_returns(X=prices, nan_threshold=0.29)
+
+    expected = [0.0] if dropped else [-0.20, 0.25]
+    np.testing.assert_allclose(X.iloc[:, -1], expected)

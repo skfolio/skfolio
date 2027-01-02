@@ -1952,6 +1952,86 @@ class TestScoreCaching:
 class TestGramDiagnosticsWithBasis:
     """Gram diagnostics and plots when a basket-neutral basis is present."""
 
+    @pytest.mark.parametrize("dropped", ["A", "B", "C"])
+    def test_empty_countries(self, dropped):
+        """Holiday diagnostics use the regression fitted on the open countries."""
+        fm = _make_factor_model(
+            n_obs=4,
+            n_assets=12,
+            n_factors=5,
+            factor_families=["market", "country", "country", "country", "currency"],
+        )
+        names = np.array(["market", "A", "B", "C", "USD"])
+        countries = np.repeat(np.eye(3), 4, axis=0)
+        fm.exposures[:] = np.column_stack([np.ones(12), countries, countries[:, 0]])
+        # A change in membership on the last date must not affect the lagged fit.
+        fm.exposures[-1] = np.roll(fm.exposures[-1], 2, axis=0)
+        basis, _ = compute_family_constraint_basis(
+            constrained_families=[("country", dropped)],
+            factor_exposures=fm.exposures,
+            benchmark_weights=np.ones((4, 12)),
+            factor_names=names,
+            factor_families=fm.factor_families,
+        )
+        weights = np.ones((4, 12))
+        weights[-2:] = np.repeat([[3, 1, 0], [1, 0, 0]], 4, axis=1)
+        fm.factor_returns[-2:] = [[2, 1, -1, 0, 0], [2, 0, 0, 0, 0]]
+        fm.idio_returns[-2:] = np.tile([-1, 1], 6)
+        fm = replace(
+            fm,
+            factor_names=names,
+            regression_weights=weights,
+            family_constraint_basis=basis,
+        )
+
+        # With A and B open, the regressors are the market and a country contrast.
+        # With only A open, the market is the sole regressor.
+        t_stats = fm.cs_regression_t_stats.iloc[-2:]
+        vif = fm.exposure_vif.iloc[-2:]
+        np.testing.assert_allclose(t_stats["market"], np.sqrt([18, 12]))
+        np.testing.assert_allclose(vif["market"], [4 / 3, 1])
+        for name, sign in [("A", 1), ("B", -1)]:
+            if name != dropped:
+                assert t_stats[name].iloc[0] == pytest.approx(sign * np.sqrt(4.5))
+                assert vif[name].iloc[0] == pytest.approx(4 / 3)
+        assert t_stats.iloc[-1].drop("market").isna().all()
+        assert vif.iloc[-1].drop("market").isna().all()
+        assert fm.exposure_condition_number.iloc[-1] == pytest.approx(1)
+        scores = fm.cs_regression_scores.iloc[-2:]
+        np.testing.assert_allclose(scores["adjusted_r2"], [0.2, -0.5])
+        np.testing.assert_allclose(scores["aic"], [4, 2])
+        np.testing.assert_allclose(scores["bic"], [2 * np.log(8), np.log(4)])
+
+    def test_empty_industries_without_regression_weights(self, factor_model_with_basis):
+        fm = factor_model_with_basis
+        # The first industry lacks lagged style exposures and the second lacks returns.
+        fm.exposures[-2, :10, -1] = np.nan
+        fm.idio_returns[-1, 10:20] = np.nan
+        fm.factor_returns[-1, 1:4] = 0
+
+        for diagnostic in (fm.cs_regression_t_stats, fm.exposure_vif):
+            row = diagnostic.iloc[-1]
+            assert np.isfinite(row[["mkt", "style"]]).all()
+            assert row.drop(["mkt", "style"]).isna().all()
+        scores = fm.cs_regression_scores.iloc[-1]
+        assert scores["bic"] - scores["aic"] == pytest.approx(2 * (np.log(10) - 2))
+
+    def test_singular_design_with_empty_industries(self, factor_model_with_basis):
+        fm = factor_model_with_basis
+        fm.idio_returns[-1, :20] = np.nan
+        fm.exposures[-2, :, -1] = 0
+        fm.factor_returns[-1, 1:] = 0
+
+        # The remaining industry has no style exposure, but the market is estimable.
+        rss = np.sum(fm.idio_returns[-1, 20:] ** 2)
+        expected = fm.factor_returns[-1, 0] / np.sqrt(rss / (10 - 1) / 10)
+        assert fm.cs_regression_t_stats["mkt"].iloc[-1] == pytest.approx(expected)
+        assert fm.exposure_vif["mkt"].iloc[-1] == pytest.approx(1)
+        assert np.isinf(fm.exposure_condition_number.iloc[-1])
+        assert fm.cs_regression_scores["aic"].iloc[-1] == pytest.approx(
+            10 * np.log(rss / 10) + 2
+        )
+
     def test_cs_regression_t_stats_shape(self, factor_model_with_basis):
         fm = factor_model_with_basis
         t = fm.cs_regression_t_stats

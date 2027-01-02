@@ -37,6 +37,7 @@ from skfolio.typing import (
     IntArray,
     MultiInput,
     ObjArray,
+    RealScalar,
     StrArray,
 )
 
@@ -506,7 +507,7 @@ def _find_stack_level() -> int:
     return stacklevel
 
 
-def _is_real_number(value: object) -> TypeGuard[Real]:
+def _is_real_number(value: object) -> TypeGuard[RealScalar]:
     """Return True for real-valued numbers, excluding booleans.
 
     Accepts Python and NumPy real numeric types, such as `int`, `float`, `np.integer`
@@ -592,8 +593,7 @@ def _validate_non_negative_integer(value: object, name: str) -> None:
 
 def _validate_unit_interval(value: object, name: str) -> None:
     """Raise `ValueError` unless `value` is a finite real number in [0, 1]."""
-    # ty cannot resolve the reflected comparison between int and numbers.Real.
-    if not _is_real_number(value) or not np.isfinite(value) or not 0 <= value <= 1:  # ty: ignore[unsupported-operator]
+    if not _is_real_number(value) or not np.isfinite(value) or not 0 <= value <= 1:
         raise ValueError(
             f"{name} must be a finite number between 0 and 1, got {value!r}"
         )
@@ -1181,7 +1181,8 @@ def fit_single_estimator(
         Parameters that will be passed to the estimator method.
 
     indices : ndarray, slice, optional
-        Rows or columns to select from X, y, and fit_params.
+        Rows or asset columns to select from X and fit_params. Only rows are
+        selected from y.
         The default (`None`) is to select the entire data.
 
     axis : int, default=0
@@ -1199,7 +1200,10 @@ def fit_single_estimator(
     fit_params = fit_params if fit_params is not None else {}
     fit_params = _check_method_params(X, params=fit_params, indices=indices, axis=axis)
 
-    X, y = safe_split(X, y, indices=indices, axis=axis)
+    if axis == 1:
+        X = safe_indexing(X, indices=indices, axis=1)
+    else:
+        X, y = safe_split(X, y, indices=indices, axis=axis)
     getattr(estimator, method)(X, y, **fit_params)
     return estimator
 
@@ -1258,7 +1262,7 @@ def fit_and_predict(
         )
     fit_params = _check_method_params(X, params=fit_params, indices=train, axis=0)
 
-    X, y = safe_split(X, y, indices=column_indices, axis=1)
+    X = safe_indexing(X, indices=column_indices, axis=1)
     X_train, y_train = safe_split(X, y, indices=train, axis=0)
     if y_train is None and not isinstance(estimator, FrozenEstimator):
         estimator.fit(X_train, **fit_params)

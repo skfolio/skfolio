@@ -35,6 +35,7 @@ from skfolio.moments import (
     ImpliedCovariance,
 )
 from skfolio.optimization import (
+    BenchmarkTracker,
     EqualWeighted,
     InverseVolatility,
     MeanRisk,
@@ -1588,3 +1589,42 @@ def test_cross_val_predict_with_scalar_and_sequence_metadata(
         mean = np.average(X.iloc[train, columns], weights=weights[train], axis=0)
         pd.testing.assert_frame_equal(portfolio.X, X.iloc[test, columns] - mean)
         np.testing.assert_allclose(portfolio.weights, 2.0 / len(columns))
+
+
+@pytest.mark.parametrize("kind", ["frame", "series", "array"])
+@pytest.mark.parametrize("randomized", [False, True])
+def test_asset_subset_preserves_benchmark(X, kind, randomized):
+    X = X.iloc[:100, :6]
+    y = X.mean(axis=1)
+    if kind == "frame":
+        y = y.to_frame()
+    elif kind == "array":
+        y = y.to_numpy()
+
+    cv = WalkForward(train_size=60, test_size=20)
+    model = BenchmarkTracker()
+    if randomized:
+        multiple = MultipleRandomizedCV(
+            walk_forward=cv, n_subsamples=2, asset_subset_size=3, random_state=0
+        )
+        predictions = cross_val_predict(model, X, y, cv=multiple)
+        subsets = [cols for _, _, cols in multiple.split(X)][:: cv.get_n_splits(X)]
+    else:
+        subsets = [np.array([1, 3, 5])]
+        predictions = [cross_val_predict(model, X, y, cv=cv, column_indices=subsets[0])]
+
+    for prediction, cols in zip(predictions, subsets, strict=True):
+        expected = cross_val_predict(model, X.iloc[:, cols], y, cv=cv)
+        np.testing.assert_allclose(prediction.returns, expected.returns)
+
+
+def test_asset_subset_preserves_all_targets(X):
+    class CheckTargets(EqualWeighted):
+        def fit(self, X, y=None):
+            pd.testing.assert_frame_equal(y, targets.loc[X.index])
+            return super().fit(X)
+
+    targets = X.iloc[:100, :8]
+    cross_val_predict(
+        CheckTargets(), X.iloc[:100, :4], targets, cv=KFold(2), column_indices=[1, 3]
+    )

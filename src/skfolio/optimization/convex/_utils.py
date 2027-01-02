@@ -297,7 +297,8 @@ def _ratio_normalization_target(mu: FloatArray) -> float:
     value : float
         Normalization target.
     """
-    return min(1e3, max(1e-3, np.mean(np.abs(mu))))
+    target = float(np.mean(np.abs(mu)))
+    return min(1e3, max(1e-3, target))
 
 
 def _round_up_to_float(value: Fraction) -> float:

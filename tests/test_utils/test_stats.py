@@ -733,8 +733,11 @@ class TestCorrToCov:
 
 
 class TestSafeDivide:
-    def test_scalar_division(self):
-        assert safe_divide(6.0, 2.0) == 3.0
+    @pytest.mark.parametrize("dtype", [float, np.int64, np.float32])
+    def test_scalar_division(self, dtype):
+        result = safe_divide(dtype(6), dtype(2))
+        assert isinstance(result, float)
+        assert result == 3.0
 
     def test_zero_denominator_uses_fill_value(self):
         assert np.isnan(safe_divide(1.0, 0.0, np.nan))

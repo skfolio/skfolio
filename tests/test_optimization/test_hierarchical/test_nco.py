@@ -11,7 +11,7 @@ from skfolio import RiskMeasure
 from skfolio.cluster import HierarchicalClustering, LinkageMethod
 from skfolio.model_selection import CombinatorialPurgedCV
 from skfolio.moments import ImpliedCovariance
-from skfolio.optimization import EqualWeighted
+from skfolio.optimization import BenchmarkTracker, EqualWeighted
 from skfolio.optimization.convex import MeanRisk, ObjectiveFunction
 from skfolio.optimization.hierarchical import NestedClustersOptimization
 from skfolio.population import Population
@@ -291,3 +291,23 @@ def test_nco_with_y_and_cv():
     model.fit(X, y)
     assert model.inner_estimators_ == []
     np.testing.assert_almost_equal(model.weights_, np.full(6, 1 / 6))
+
+
+@pytest.mark.parametrize("kind", ["frame", "series", "array"])
+def test_nco_preserves_benchmark(X, kind):
+    X = X.iloc[:100, :6]
+    y = X.mean(axis=1)
+    if kind == "frame":
+        y = y.to_frame()
+    elif kind == "array":
+        y = y.to_numpy()
+
+    model = NestedClustersOptimization(
+        inner_estimator=BenchmarkTracker(),
+        clustering_estimator=HierarchicalClustering(max_clusters=2),
+        outer_estimator=EqualWeighted(),
+    ).fit(X, y)
+    assert model.inner_estimators_
+    for inner in model.inner_estimators_:
+        expected = BenchmarkTracker().fit(X[inner.feature_names_in_], y)
+        np.testing.assert_allclose(inner.weights_, expected.weights_)

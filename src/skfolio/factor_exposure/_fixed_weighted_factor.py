@@ -14,7 +14,7 @@ import sklearn.utils.metadata_routing as skm
 import sklearn.utils.parallel as skp
 
 import skfolio.typing as skt
-from skfolio._constants import _BENCHMARK_WEIGHTS, _PASSTHROUGH
+from skfolio._constants import _BENCHMARK_WEIGHTS, _MIN_COVERAGE_RTOL, _PASSTHROUGH
 from skfolio.containers import AssetPanel
 from skfolio.descriptor import BaseDescriptor
 from skfolio.descriptor._base import BaseDescriptorComposition
@@ -298,7 +298,10 @@ class FixedWeightedFactor(BaseFactorExposure, BaseDescriptorComposition):
             np.add(weighted_scores, contribution, out=weighted_scores, where=valid)
 
         composite = safe_divide(weighted_scores, w_sum, fill_value=np.nan)
-        composite[w_sum < self.min_coverage] = np.nan
+        # Rounding errors in the weight sums can push coverage just below the threshold
+        min_coverage = float(self.min_coverage) * (1.0 - _MIN_COVERAGE_RTOL)
+        min_weight = min_coverage * self.descriptor_weights_.sum()
+        composite[w_sum < min_weight] = np.nan
         return composite
 
     def _reset(self) -> None:
@@ -337,7 +340,7 @@ class FixedWeightedFactor(BaseFactorExposure, BaseDescriptorComposition):
         if self.weights is None:
             self.descriptor_weights_ = np.ones(len(descriptors)) / len(descriptors)
         else:
-            self.descriptor_weights_ = np.asarray(self.weights)
+            self.descriptor_weights_ = np.asarray(self.weights, dtype=float)
             if self.descriptor_weights_.ndim != 1:
                 raise ValueError("Descriptor weights should be a 1D array")
             if self.descriptor_weights_.size != len(descriptors):

@@ -130,14 +130,22 @@ class VineCopula(BaseMultivariateDist):
         DataFrame with the assets names in columns.
 
     central_assets : array-like of asset names or asset positions, optional
-        Assets that should be centrally placed during vine construction.
-        If None, no asset is forced to the center.
-        If an array-like of **integer** is provided, its values must be asset positions.
-        If an array-like of **string** is provided, its values must be asset names and
-        the input `X` of the `fit` method must be a DataFrame with the assets names in
-        columns. Assets marked as central are forced to occupy central positions in the
-        vine, leading to C-like or clustered structure. This is needed for conditional
-        sampling, where the conditioning assets should be central nodes.
+        Assets to place at the center of the vine during fitting. If `None`, no asset is
+        forced to the center. Specify assets by their integer positions or by their
+        names. To use names, pass a DataFrame to `fit` with the asset names as column
+        labels.
+
+        When conditioning on a single asset, setting `central_assets` is optional.
+
+        When conditioning on several assets, it is recommended that exactly those assets
+        be marked as central.
+
+        For example, to condition on AAPL and XOM, use `central_assets=["AAPL", "XOM"]`.
+        If you also mark JPM as central, the sampler may process AAPL, JPM and XOM in
+        that order. Since JPM is sampled before XOM, changing the return specified for
+        XOM would have no effect on JPM's simulated return.
+
+        Marking assets as central gives the vine a C-like or clustered structure.
 
         For example:
 
@@ -225,7 +233,7 @@ class VineCopula(BaseMultivariateDist):
     >>> vine = VineCopula(central_assets=["QUAL", "SIZE", "MTUM"])
     >>> vine.fit(X)
     VineCopula(...)
-    >>> # Sample by conditioning on QUAL and SIZE returns
+    >>> # Sample by conditioning on QUAL, SIZE and MTUM returns
     >>> samples = vine.sample(
     ...    n_samples=4,
     ...    conditioning={
@@ -560,25 +568,45 @@ class VineCopula(BaseMultivariateDist):
                If a float is provided, all samples are generated under the condition
                that the asset takes exactly that value.
 
-            2. **Bounds (tuple of two floats):**
-               If a tuple `(min_value, max_value)` is provided, samples are generated
-               under the condition that the asset's value falls within the specified
-               bounds. Use `-np.Inf` for no lower bound or `np.Inf` for no upper bound.
+            2. **Range of returns (tuple):**
+               Use `(min_value, max_value)` to specify a range of returns. For example,
+               `(-0.10, -0.05)` means a loss of 5% to 10%. With fitted marginals, use
+               `None` or `-np.inf` for no minimum and `None` or `np.inf` for no maximum.
+               With `fit_marginals=False`, specify both values between 0 and 1.
 
             3. **Array-like (1D array):**
                If an array-like of length `n_samples` is provided, each sample is
                conditioned on the corresponding value in the array for that asset.
 
-            **Important:** When using conditional sampling, it is recommended that the
-            assets you condition on are set as central during the vine copula
-            construction. This can be specified via the `central_assets` parameter in
-            the vine copula instantiation.
+            When conditioning on a single asset, setting `central_assets` is optional.
+
+            **Important:** When conditioning on several assets, it is recommended that
+            `central_assets` be set to exactly those assets when constructing the vine
+            copula. This ensures that the sampler can use all their values when
+            generating returns for the remaining assets.
+
+            When conditioning on multiple assets, returns specified as ranges are
+            sampled independently of the other conditioning assets.
 
         Returns
         -------
         X : array-like of shape (n_samples, n_assets)
             A two-dimensional array where each row is a multivariate observation sampled
             from the vine copula.
+
+        Raises
+        ------
+        ValueError
+            If `conditioning` specifies all assets, refers to an unknown asset or
+            contains invalid values, ranges or arrays. Also raised if the sampling order
+            is incomplete or contains duplicates.
+
+        Warns
+        -----
+        UserWarning
+            If the fitted vine cannot sample all conditioning assets first. Some returns
+            are then generated without using all the specified conditions, so the
+            samples may not follow the requested conditional distribution.
         """
         skv.check_is_fitted(self)
         self.clear_cache()
@@ -771,22 +799,10 @@ class VineCopula(BaseMultivariateDist):
             name="conditioning",
         )
 
-        missing_central_vars = set(conditioning_vars).difference(self.central_assets_)
-
         if len(conditioning_vars) >= n_assets:
             raise ValueError(
                 "`conditioning` must be provided for strictly fewer assets "
                 "than the total."
-            )
-
-        if missing_central_vars:
-            warnings.warn(
-                "When performing conditional sampling, it is recommended to set "
-                "conditioning assets as central during Vine Copula construction. "
-                "The following conditioning assets were not set as central: "
-                f"{missing_central_vars}. "
-                "This can be achieved by using the `central_assets` parameter.",
-                stacklevel=2,
             )
 
         for var, value in zip(conditioning_vars, conditioning.values(), strict=True):
@@ -866,120 +882,146 @@ class VineCopula(BaseMultivariateDist):
     def _sampling_order(
         self, conditioning_vars: set[int] | None = None
     ) -> list[tuple[RootNode | ChildNode, bool | None]]:
-        """
-        Determine the optimal sampling order for the vine copula.
+        """Determine the sampling order for the vine copula.
 
         The sampling order is derived using a top-down elimination strategy that is
-        analogous to finding a perfect elimination ordering for chordal graphs. In our
-        vine copula, each conditional density is expressed as a product of bivariate
-        copula densities and univariate margins. The algorithm starts with the deepest
-        tree (i.e., the tree with the largest conditioning sets) and selects a variable
-        from its conditioned set. This variable is then marginalized out, effectively
-        generating a new sub-vine with a new deepest node. This process is repeated
-        until the first tree level is reached and all n variables have been ordered.
+        analogous to finding a perfect elimination ordering for chordal graphs. The vine
+        factorizes the joint density into univariate marginal densities and bivariate
+        copula densities.
 
-        Choosing the optimal sampling order in this manner simplifies the inversion of
-        conditional CDFs, thereby improving numerical stability. At each elimination
-        step, among the candidate variables, the one that appears least frequently in
-        the conditioning sets of shallower trees is chosen, ensuring that variables
-        critical for conditional sampling occupy central roles.
+        We start with the deepest tree, where the conditioning sets are largest.
+        Removing a leaf amounts to marginalizing out one variable, leaving a smaller
+        vine over the remaining variables. The last node in the tree corresponds to an
+        edge in the preceding tree. We follow these edges back to the first tree,
+        eliminating one variable at each level until all variables have been ordered.
+
+        Sampling proceeds in reverse order, so the values needed to invert each
+        conditional CDF are already available. Inverting the conditional CDF one
+        bivariate copula at a time simplifies the calculation and can improve numerical
+        stability.
+
+        We eliminate the variables in `conditioning_vars` last whenever possible so that
+        we can sample them first. To break ties, we eliminate the variable that appears
+        least often in the conditioning sets of the current and shallower trees. This
+        gives variables used in many conditioning sets priority during sampling.
 
         Parameters
         ----------
         conditioning_vars : set[int], optional
-            A set of asset indices for which conditioning samples are provided.
-            If specified, these assets will be prioritized during the sampling order
-            determination.
+            Set of asset indices for which conditioning values are supplied. The sampler
+            places these assets first whenever the vine structure allows it.
 
         Returns
         -------
-        sampling_order : list[tuple(Node, bool | None)]
-            A list of tuples representing the optimal sampling order. Each tuple
-            contains:
-              - A Node object corresponding to an asset or an edge in the vine.
-              - A boolean flag indicating whether the left branch is used for sampling
-               at that node, or None if the node is the root.
+        sampling_order : list[tuple[RootNode | ChildNode, bool | None]]
+            One `(node, is_left)` tuple per asset, in sampling order.
+
+            - A root node represents an asset. Its value is either drawn directly or
+              supplied by the caller, and `is_left` is `None`.
+            - A child node represents an edge in the preceding tree. The sampler uses
+              the left branch if `is_left` is `True` and the right branch otherwise.
+
+        Raises
+        ------
+        ValueError
+            If the sampling order is incomplete or contains duplicates.
+
+        Warns
+        -----
+        UserWarning
+            If the fitted vine cannot sample all conditioning assets first.
         """
         conditioning_vars = conditioning_vars or set()
         sampling_order: list[tuple[RootNode | ChildNode, bool | None]] = []
-        n_assets = self.n_features_in_
         conditioning_counts = self._conditioning_count()
 
-        edges = self.trees_[-1].edges
-        if len(edges) == 1:
-            edge = edges[0]
-            is_left = _is_left_branch(
-                edge=edge,
-                conditioning_vars=conditioning_vars,
-                conditioning_counts=conditioning_counts[-1],
-            )
-            sampling_order.append((edge.ref_node, is_left))
-        else:
-            # For truncated trees, select edges minimizing conditioning counts.
-            remaining = edges
-            visited: set[Edge] = set()
-            prev_visited: set[Edge] = set()
-            while remaining:
-                selected = []
-                costs = []
-                for edge in remaining:
-                    c1 = len(edge.node1.edges - prev_visited) == 1
-                    c2 = len(edge.node2.edges - prev_visited) == 1
-                    if c1 or c2:
-                        if c1 and c2:
-                            # Last node
-                            is_left = _is_left_branch(
-                                edge=edge,
-                                conditioning_vars=conditioning_vars,
-                                conditioning_counts=conditioning_counts[-1],
-                            )
-                        else:
-                            is_left = c1
-                        costs.append(
-                            conditioning_counts[
-                                -1, edge.cond_sets.conditioned[0 if is_left else 1]
-                            ]
-                        )
-                        selected.append((edge.ref_node, is_left))
-                        visited.add(edge)
-                remaining = [x for x in remaining if x not in visited]
-                # Sort selected nodes by cost and add to sampling order.
-                ordered_selected = sorted(
-                    zip(costs, selected, strict=True), key=lambda pair: pair[0]
-                )
-                sampling_order.extend(node for _, node in ordered_selected)
-                prev_visited = visited.copy()
+        # The deepest tree has a single edge in a full vine. In a truncated vine it can
+        # have several edges, and removing its leaves can expose new ones.
+        remaining = self.trees_[-1].edges
+        visited: set[Edge] = set()
+        while remaining:
+            candidates = []
+            for edge in remaining:
+                left_leaf = len(edge.node1.edges - visited) == 1
+                right_leaf = len(edge.node2.edges - visited) == 1
+                if not (left_leaf or right_leaf):
+                    continue
 
-        # Marginalization: Peeling off the tree level by level.
-        # We have two valid choices (two conditioned vars: left or right),
-        # we chose the conditioned var with the less conditioning cost
+                # Either endpoint can be eliminated when only one edge remains.
+                if left_leaf and right_leaf:
+                    is_left = _is_left_branch(
+                        edge=edge,
+                        conditioning_vars=conditioning_vars,
+                        conditioning_counts=conditioning_counts[-1],
+                    )
+                else:
+                    is_left = left_leaf
+                var = edge.ref_node.get_var(is_left)
+                candidates.append((edge, is_left, var))
+
+            # Removing one leaf cannot prevent us from removing another later. We can
+            # therefore defer conditioning variables until no other leaf is available
+            # without losing a valid sampling order.
+            selected = [
+                candidate
+                for candidate in candidates
+                if candidate[2] not in conditioning_vars
+            ] or candidates
+
+            # We sort by increasing conditioning count because we reverse the order
+            # before sampling. Ties preserve the order of the edges in the fitted tree.
+            selected.sort(key=lambda candidate: conditioning_counts[-1, candidate[2]])
+            for edge, is_left, _ in selected:
+                visited.add(edge)
+                sampling_order.append((edge.ref_node, is_left))
+            remaining = [edge for edge in remaining if edge not in visited]
+
+        # The last batch of leaves shares a single remaining node. Its edge in the
+        # previous tree gives us two conditioned variables to choose from. At each level
+        # we can marginalize out either one, so we defer conditioning variables and use
+        # the conditioning counts at that level to break ties.
+        edge, is_left, _ = selected[-1]
         i = 2
         while True:
             node = edge.node2 if is_left else edge.node1
             if isinstance(node, RootNode):
                 sampling_order.append((node, None))
                 break
-            else:
-                edge = node.ref
-                is_left = _is_left_branch(
-                    edge=edge,
-                    conditioning_vars=conditioning_vars,
-                    conditioning_counts=conditioning_counts[-i],
-                )
-                sampling_order.append((node, is_left))
+            edge = node.ref
+            is_left = _is_left_branch(
+                edge=edge,
+                conditioning_vars=conditioning_vars,
+                conditioning_counts=conditioning_counts[-i],
+            )
+            sampling_order.append((node, is_left))
             i += 1
 
-        # Replace nodes with conditioning samples where applicable.
+        sampling_order.reverse()
         if conditioning_vars:
+            # Conditioning values are supplied directly at the root nodes. Any asset
+            # sampled before a conditioning variable cannot depend on its value.
+            compatible = True
             for i, (node, is_left) in enumerate(sampling_order):
                 node_var = (
                     node.ref if isinstance(node, RootNode) else node.get_var(is_left)
                 )
                 if node_var in conditioning_vars:
                     sampling_order[i] = (self._root_nodes[node_var], None)
+                    if i >= len(conditioning_vars):
+                        compatible = False
 
-        sampling_order = sampling_order[::-1]
-        if not (len(set(sampling_order)) == len(sampling_order) == n_assets):
+            if not compatible:
+                assets = sorted(conditioning_vars)
+                if hasattr(self, "feature_names_in_"):
+                    assets = self.feature_names_in_[assets].tolist()
+                warnings.warn(
+                    "The fitted vine cannot sample all conditioning assets first. "
+                    "Samples may not follow the requested conditional distribution. "
+                    f"Consider refitting with `central_assets={assets}`.",
+                    stacklevel=3,
+                )
+
+        if not (len(set(sampling_order)) == len(sampling_order) == self.n_features_in_):
             raise ValueError(
                 "Sampling order computation failed: ordering is not unique or complete."
             )
@@ -1043,19 +1085,22 @@ class VineCopula(BaseMultivariateDist):
                If a float is provided, all samples are generated under the condition
                that the asset takes exactly that value.
 
-            2. **Bounds (tuple of two floats):**
-               If a tuple `(min_value, max_value)` is provided, samples are generated
-               under the condition that the asset's value falls within the specified
-               bounds. Use `-np.Inf` for no lower bound or `np.Inf` for no upper bound.
+            2. **Range of returns (tuple):**
+               Use `(min_value, max_value)` to specify a range of returns. For example,
+               `(-0.10, -0.05)` means a loss of 5% to 10%. With fitted marginals, use
+               `None` or `-np.inf` for no minimum and `None` or `np.inf` for no maximum.
+               With `fit_marginals=False`, specify both values between 0 and 1.
 
             3. **Array-like (1D array):**
                If an array-like of length `n_samples` is provided, each sample is
                conditioned on the corresponding value in the array for that asset.
 
-            When using conditional sampling, it is recommended that the
-            assets you condition on are set as central during the vine copula
-            construction. This can be specified via the `central_assets` parameter in
-            the vine copula instantiation.
+            When conditioning on a single asset, setting `central_assets` is optional.
+
+            When conditioning on several assets, it is recommended that `central_assets`
+            be set to exactly those assets when constructing the vine copula. See
+            :meth:`sample` for details on how ranges are handled when conditioning on
+            multiple assets.
 
         subset : list[int | str], optional
             Indices or names of assets to include in the plot. If None, all assets are
@@ -1091,11 +1136,7 @@ class VineCopula(BaseMultivariateDist):
             name="subset",
         )
         if X is not None:
-            X = np.asarray(X)
-            if X.ndim != 2:
-                raise ValueError("X should be an 2D array")
-            if X.shape[1] != n_assets:
-                raise ValueError(f"X should have {n_assets} columns")
+            X = skv.validate_data(self, X, reset=False)
             if X.shape[0] > n_samples:
                 # We subsample for improved graph readability
                 rng = sku.check_random_state(self.random_state)

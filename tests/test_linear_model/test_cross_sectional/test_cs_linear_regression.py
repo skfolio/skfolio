@@ -126,6 +126,48 @@ def test_equivalence_to_sklearn(n_observations, n_assets, n_factors, fit_interce
         assert_allclose(score, score_ref, atol=1e-8, rtol=1e-6)
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("weights", [[1, 1, 1, 1], [1, 2, 3, 4]])
+def test_collinear_exposures_return_minimum_norm_solution(dtype, weights):
+    """Roundoff can let a singular Gram matrix pass a direct solve."""
+    X = np.array([[1, 2, 3], [3, 2, 5], [4, 3, 7], [3, -1, 2]], dtype=dtype)
+    y = np.array([1, 2, 3, 4], dtype=dtype)
+    sqrt_weights = np.sqrt(weights)
+    expected, *_ = np.linalg.lstsq(
+        X * sqrt_weights[:, None], y * sqrt_weights, rcond=None
+    )
+
+    # The last column is the sum of the first two on one date and zero on the other.
+    batch = np.stack([X, X])
+    batch[1, :, -1] = 0.0
+    model = CSLinearRegression().fit(batch, np.stack([y, y]), cs_weights=[weights] * 2)
+    single = CSLinearRegression().fit(batch[:1], y[None], cs_weights=[weights])
+
+    assert_allclose(model.coef_[0], expected, rtol=1e-6)
+    assert_allclose(single.coef_[0], expected, rtol=1e-6)
+
+
+def test_singular_observation_preserves_small_exposures():
+    """A zero column on one date must not discard a small but informative column."""
+    X = np.array([[[1, 0], [0, 1e-9]], [[1, 0], [1, 0]]])
+    y = np.array([[1.0, 2e-9], [2.0, 4.0]])
+
+    model = CSLinearRegression().fit(X, y)
+
+    assert_allclose(model.coef_, [[1, 2], [3, 0]])
+
+
+def test_zero_weight_assets_do_not_affect_rank_cutoff():
+    """Only the two assets with positive regression weights affect the rank cutoff."""
+    X = np.full((1, 1000, 3), np.nan, dtype=np.float32)
+    X[0, :2] = [[1, 0, 0], [0, 1e-4, 0]]
+    y = X @ np.array([1, 2, 0], dtype=np.float32)
+
+    model = CSLinearRegression().fit(X, y, cs_weights=np.isfinite(y).astype(float))
+
+    assert_allclose(model.coef_, [[1, 2, 0]])
+
+
 @pytest.mark.parametrize("fit_intercept", [True, False])
 def test_underdetermined_system_returns_finite_outputs(fit_intercept):
     """Underdetermined systems must fit and predict without non-finite outputs."""

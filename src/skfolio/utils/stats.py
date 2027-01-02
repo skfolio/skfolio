@@ -26,7 +26,7 @@ import scipy.spatial.distance as scd
 import scipy.special as scs
 from scipy.sparse import csr_matrix
 
-from skfolio.typing import ArrayLike, BoolArray, FloatArray, IntArray
+from skfolio.typing import ArrayLike, BoolArray, FloatArray, IntArray, RealScalar
 from skfolio.utils.tools import (
     AutoEnum,
     _validate_non_negative_integer,
@@ -109,14 +109,18 @@ class NBinsMethod(AutoEnum):
 
 @overload
 def safe_divide(  # numpydoc ignore=GL08
-    numerator: float, denominator: float, fill_value: float = 0.0, *, atol: float = 0.0
+    numerator: RealScalar,
+    denominator: RealScalar,
+    fill_value: float = 0.0,
+    *,
+    atol: float = 0.0,
 ) -> float: ...
 
 
 @overload
 def safe_divide(  # numpydoc ignore=GL08
-    numerator: float | FloatArray | IntArray,
-    denominator: float | FloatArray | IntArray,
+    numerator: RealScalar | FloatArray | IntArray,
+    denominator: RealScalar | FloatArray | IntArray,
     fill_value: float = 0.0,
     *,
     atol: float = 0.0,
@@ -124,8 +128,8 @@ def safe_divide(  # numpydoc ignore=GL08
 
 
 def safe_divide(
-    numerator: float | FloatArray | IntArray,
-    denominator: float | FloatArray | IntArray,
+    numerator: RealScalar | FloatArray | IntArray,
+    denominator: RealScalar | FloatArray | IntArray,
     fill_value: float = 0.0,
     *,
     atol: float = 0.0,
@@ -133,14 +137,14 @@ def safe_divide(
     """Safely divide arrays or scalars.
 
     Division is performed elementwise where `abs(denominator) > atol`. Elsewhere and for
-    any non-finite output produced by the division,`fill_value` is returned.
+    any non-finite output produced by the division, `fill_value` is returned.
 
     Parameters
     ----------
-    numerator : float or ndarray
+    numerator : real scalar or ndarray
         Numerator values.
 
-    denominator : float or ndarray
+    denominator : real scalar or ndarray
         Denominator values.
 
     fill_value : float, default=0.0
@@ -338,6 +342,35 @@ def is_cholesky_dec(x: FloatArray, *, overwrite_input: bool = False) -> bool:
         return True
     except np.linalg.LinAlgError:
         return False
+
+
+def _ill_conditioned_gram_mask(gram_matrices: FloatArray) -> BoolArray:
+    """Identify observations where solving the normal equations is unreliable.
+
+    Parameters
+    ----------
+    gram_matrices : ndarray of shape (n_observations, n_features, n_features)
+        Weighted Gram matrix for each observation.
+
+    Returns
+    -------
+    mask : ndarray of shape (n_observations,)
+        True where the Gram matrix fails the Cholesky check after a small relative
+        reduction of its diagonal.
+    """
+    # Roundoff can leave a positive pivot for collinear exposures. We scale the diagonal
+    # only for this check so the margin is relative to each factor's scale.
+    shifted_gram = gram_matrices.copy()
+    diagonal_idx = np.arange(gram_matrices.shape[-1])
+    tolerance = np.sqrt(np.finfo(gram_matrices.dtype).eps)
+    shifted_gram[:, diagonal_idx, diagonal_idx] *= 1.0 - tolerance
+    try:
+        np.linalg.cholesky(shifted_gram)
+    except np.linalg.LinAlgError:
+        # Check each observation individually because batched Cholesky only reports
+        # failure.
+        return np.array([not is_cholesky_dec(matrix) for matrix in shifted_gram])
+    return np.zeros(len(gram_matrices), dtype=bool)
 
 
 def is_positive_definite(x: FloatArray) -> bool:
