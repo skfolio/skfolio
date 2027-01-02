@@ -158,13 +158,14 @@ class cached_property_slots:
     __class_getitem__ = classmethod(GenericAlias)
 
 
-def _make_key(args: tuple, kwds: dict[str, Any]) -> int:
-    """Make a cache key from optionally typed positional and keyword arguments."""
-    key = args
+_KWD_MARK = object()
+
+
+def _make_key(args: tuple[Any, ...], kwds: dict[str, Any]) -> tuple[Any, ...]:
+    """Make a cache key from positional and keyword arguments."""
     if kwds:
-        for item in kwds.items():
-            key += item
-    return hash(key)
+        return (*args, _KWD_MARK, *sorted(kwds.items()))
+    return args
 
 
 def _is_arraylike(value: Any) -> bool:  # noqa: ANN401  # array or sequence protocol

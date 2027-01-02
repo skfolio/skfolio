@@ -995,6 +995,31 @@ class TestCacheMethod:
         assert obj.compute(3) == 6
         assert obj.calls == 2
 
+    def test_distinct_arguments_with_equal_hashes(self):
+        obj = self._Cached({})
+        assert obj.compute(-1) == -2
+        assert obj.compute(-2) == -4
+        assert obj.compute(-1) == -2
+        assert obj.calls == 2
+
+    def test_positional_and_keyword_arguments(self):
+        class _MultiArgCached:
+            def __init__(self):
+                self._cache = {}
+                self.calls = 0
+
+            @cache_method("_cache")
+            def compute(self, *args, **kwargs):
+                self.calls += 1
+                return args, tuple(sorted(kwargs.items()))
+
+        obj = _MultiArgCached()
+        assert obj.compute("a", 1) == (("a", 1), ())
+        assert obj.compute(a=1) == ((), (("a", 1),))
+        assert obj.compute(a=1, b=2) == ((), (("a", 1), ("b", 2)))
+        assert obj.compute(b=2, a=1) == ((), (("a", 1), ("b", 2)))
+        assert obj.calls == 3
+
     def test_missing_cache_attribute_raises(self):
         obj = self._Cached(None)
         with pytest.raises(AttributeError, match="create a dictionary class attribute"):
