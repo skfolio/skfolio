@@ -1585,6 +1585,130 @@ def deflated_sharpe_ratio(
     )
 
 
+def autocorrelation_adjusted_sharpe_ratio(
+    returns: ArrayLike,
+    annualization_factor: int = 252,
+    risk_free_rate: float = 0.0,
+) -> float | FloatArray:
+    r"""Compute the autocorrelation-adjusted annualized Sharpe ratio.
+
+    The conventional square-root-of-time annualization of the Sharpe
+    ratio assumes that returns are serially uncorrelated. This measure
+    accounts for serial correlation using the time-aggregation formula
+    of Lo (2002).
+
+    .. math::
+
+        SR_q =
+        \frac{q(\mu-r_f)}
+        {\sqrt{q\gamma_0+
+        2\sum_{k=1}^{q-1}(q-k)\gamma_k}}
+
+    where :math:`q` is the annualization factor, :math:`\mu` is the
+    mean return, :math:`r_f` is the per-period risk-free rate, and
+    :math:`\gamma_k` is the autocovariance at lag :math:`k`.
+
+    Parameters
+    ----------
+    returns : ndarray of shape (n_observations,) or (n_observations, n_assets)
+        Chronologically ordered returns sampled at a regular frequency.
+
+    annualization_factor : int, default=252
+        Number of return periods per year. Common values are 252 for
+        daily returns, 52 for weekly returns, and 12 for monthly returns.
+        Must be a positive integer.
+
+    risk_free_rate : float, default=0.0
+        Risk-free rate per return period, expressed at the same
+        frequency as `returns`.
+
+    Returns
+    -------
+    value : float or ndarray of shape (n_assets,)
+        Autocorrelation-adjusted annualized Sharpe ratio.
+        If `returns` is a 1D-array, the result is a float.
+        If `returns` is a 2D-array, the result is an ndarray of
+        shape (n_assets,).
+
+    Raises
+    ------
+    ValueError
+        If `annualization_factor` is not a positive integer,
+        `risk_free_rate` is not finite, or `returns` is not a
+        1D or 2D-array.
+
+    Notes
+    -----
+    The calculation assumes weakly stationary returns and uses a
+    common denominator of n_observations - 1 for all sample
+    autocovariances.
+
+    When the autocovariances at nonzero lags vanish, the formula
+    reduces to conventional square-root-of-time annualization.
+
+    A series with fewer than max(2, annualization_factor)
+    observations, zero variance, or non-finite observations
+    yields NaN. Missing observations are not dropped because
+    doing so would alter the temporal spacing of the returns.
+
+    See Also
+    --------
+    probabilistic_sharpe_ratio
+    deflated_sharpe_ratio
+
+    References
+    ----------
+    .. [1] Lo, A. W. (2002). "The Statistics of Sharpe Ratios".
+        Financial Analysts Journal, 58(4), 36-52.
+        https://doi.org/10.2469/faj.v58.n4.2453
+    """
+    if (
+        isinstance(annualization_factor, (bool, np.bool_))
+        or not isinstance(annualization_factor, (int, np.integer))
+        or annualization_factor < 1
+    ):
+        raise ValueError("annualization_factor must be a positive integer")
+
+    if not np.isfinite(risk_free_rate):
+        raise ValueError("risk_free_rate must be finite")
+
+    returns = np.asarray(returns, dtype=float)
+
+    if returns.ndim not in (1, 2):
+        raise ValueError("returns must be a 1D or 2D array")
+
+    is_1d = returns.ndim == 1
+    if is_1d:
+        returns = returns[:, None]
+
+    n_observations, n_assets = returns.shape
+    q = int(annualization_factor)
+    value = np.full(n_assets, np.nan)
+
+    if n_observations < max(2, q):
+        return float(value[0]) if is_1d else value
+
+    window = np.ones(q)
+
+    for i, column in enumerate(returns.T):
+        if not np.isfinite(column).all() or np.all(column == column[0]):
+            continue
+
+        mean_return = np.mean(column)
+        centered = column - mean_return
+
+        # The squared norm of the full convolution equals the
+        # autocovariance-weighted variance of the aggregated returns.
+        # This avoids cancellation when autocovariances are negative.
+        rolling_sums = np.convolve(centered, window, mode="full")
+        variance = np.dot(rolling_sums, rolling_sums) / (n_observations - 1)
+
+        if np.isfinite(variance) and variance > 0:
+            value[i] = q * (mean_return - risk_free_rate) / np.sqrt(variance)
+
+    return float(value[0]) if is_1d else value
+
+
 def _prepare_weighted_returns(
     returns: FloatArray, *, sample_weight: FloatArray
 ) -> tuple[FloatArray, FloatArray]:
