@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v1.18.14 (2027-01-02)
+
+### Bug Fixes
+
+- **factor-exposure**: Rounding error in min_coverage
+  ([#624](https://github.com/skfolio/skfolio/pull/624),
+  [`53be0f1`](https://github.com/skfolio/skfolio/commit/53be0f19e8f4f19992e7dcbd47b702a26c09ade2))
+
+
 ## v1.18.13 (2027-01-02)
 
 ### Bug Fixes
