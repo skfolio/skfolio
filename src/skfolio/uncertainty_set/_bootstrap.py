@@ -74,8 +74,8 @@ class BootstrapMuUncertaintySet(BaseMuUncertaintySet):
         Number of bootstrap samples to generate. The default value is `1000`.
 
     block_size : float, optional
-        Bootstrap block size. The default (`None`) is to estimate the optimal block size
-        using Politis & White algorithm for all individual assets.
+        Expected block size. By default (`None`), the bootstrap takes the median of the
+        Politis & White estimates for assets with non-constant returns.
 
     seed : int, optional
         Random seed used to initialize the pseudo-random number generator.
@@ -229,8 +229,8 @@ class BootstrapCovarianceUncertaintySet(BaseCovarianceUncertaintySet):
         Number of bootstrap samples to generate. The default value is `1000`.
 
     block_size : float, optional
-        Bootstrap block size. The default (`None`) is to estimate the optimal block size
-        using Politis & White algorithm for all individual assets.
+        Expected block size. By default (`None`), the bootstrap takes the median of the
+        Politis & White estimates for assets with non-constant returns.
 
     seed : int, optional
         Random seed used to initialize the pseudo-random number generator.

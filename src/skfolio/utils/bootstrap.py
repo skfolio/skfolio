@@ -87,9 +87,8 @@ def stationary_bootstrap(
         The number of bootstrap samples to generate.
 
     block_size : float, optional
-        Expected number of consecutive observations in a block. If None, use the median
-        of the optimal block sizes estimated by the Politis & White algorithm for assets
-        with non-constant returns. If all assets have constant returns, use one.
+        Expected block size. By default (`None`), the bootstrap takes the median of the
+        Politis & White estimates for assets with non-constant returns.
 
     seed: int, optional
         Random seed used to initialize the pseudo-random number generator
@@ -130,9 +129,10 @@ def _stationary_bootstrap_indices(
         observations.
 
     block_size : float or None
-        Expected number of consecutive observations in a block. If None, use the median
-        of the optimal block sizes estimated by the Politis & White algorithm for assets
-        with non-constant returns. If all assets have constant returns, use one.
+        Expected number of consecutive observations in a block. If `None`, the block
+        size is the median of the Politis & White estimates for assets with non-constant
+        returns. The block size is one if the median is below one or all assets have
+        constant returns.
 
     seed : int or None
         Seed for the local pseudo-random number generator. If None, initialize the
@@ -150,7 +150,7 @@ def _stationary_bootstrap_indices(
     if block_size is None:
         # The Politis & White ratio is undefined for constant returns.
         block_sizes = [optimal_block_size(x) for x in returns.T if x.min() != x.max()]
-        block_size = np.median(block_sizes) if block_sizes else 1.0
+        block_size = max(np.median(block_sizes), 1.0) if block_sizes else 1.0
 
     indices = rng.randint(n_observations, size=(n_bootstrap_samples, n_observations))
     continue_block = rng.rand(n_bootstrap_samples, n_observations) >= 1.0 / block_size

@@ -6,7 +6,7 @@ import pytest
 
 from skfolio.datasets import load_sp500_dataset
 from skfolio.preprocessing import prices_to_returns
-from skfolio.utils.bootstrap import stationary_bootstrap
+from skfolio.utils.bootstrap import optimal_block_size, stationary_bootstrap
 
 
 @pytest.fixture(scope="module")
@@ -139,3 +139,23 @@ def test_stationary_bootstrap_all_constant_assets():
     returns = np.column_stack([np.zeros(50), np.full(50, 0.001)])
     samples = stationary_bootstrap(returns, 5, block_size=None, seed=42)
     np.testing.assert_array_equal(samples, np.broadcast_to(returns, (5, 50, 2)))
+
+
+@pytest.mark.filterwarnings("error::RuntimeWarning")
+def test_stationary_bootstrap_minimum_block_size():
+    """The minimum block size applies to the median of the per-asset estimates."""
+    # The two nonzero returns cancel and are far enough apart that the estimated
+    # autocovariances at all positive lags used by the algorithm are zero.
+    returns = np.zeros((32, 1))
+    returns[[0, -1], 0] = [0.01, -0.01]
+    samples = stationary_bootstrap(returns, 5, seed=42)
+    expected = stationary_bootstrap(returns, 5, block_size=1, seed=42)
+    np.testing.assert_array_equal(samples, expected)
+
+    # The first asset still contributes zero to the median when we add a second asset.
+    trend = np.linspace(-0.01, 0.01, len(returns))
+    returns = np.column_stack([returns, trend])
+    block_size = optimal_block_size(trend) / 2
+    samples = stationary_bootstrap(returns, 5, seed=42)
+    expected = stationary_bootstrap(returns, 5, block_size=block_size, seed=42)
+    np.testing.assert_array_equal(samples, expected)
