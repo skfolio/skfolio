@@ -216,17 +216,21 @@ jobs:
         if: ${{ matrix.python-version == env.MAIN_PYTHON && matrix.deps == 'latest' }}
         run: uv run --no-sync pytest -q --cov=skfolio --cov-report=xml --durations=50 --junitxml=test-results.xml
 
-      # Timing reports remain useful after failures, but an upload outage
-      # should not change the test job's result.
+      # Timing reports remain useful even when tests fail.
       - name: Upload test timings
+        id: timings
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
-        continue-on-error: true
+        continue-on-error: true  # rhiza-allow: an upload outage should not change the test result
         timeout-minutes: 2
         with:
           name: test-results-linux-${{ matrix.python-version }}-${{ matrix.deps }}
           path: test-results.xml
           retention-days: 7
+
+      - name: Warn on test timing upload failure
+        if: ${{ !cancelled() && steps.timings.outcome == 'failure' }}
+        run: echo '::warning title=Test timing upload failed::See the test step log for the slowest durations.'
 
       # Upload failures block same-repo pull requests, where they reveal an
       # authentication or configuration regression before it reaches `main`.
@@ -293,14 +297,19 @@ jobs:
         run: uv run --no-sync pytest -q tests --durations=50 --junitxml=test-results.xml
 
       - name: Upload test timings
+        id: timings
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
-        continue-on-error: true
+        continue-on-error: true  # rhiza-allow: an upload outage should not change the test result
         timeout-minutes: 2
         with:
           name: test-results-${{ matrix.os }}-${{ env.MAIN_PYTHON }}-latest
           path: test-results.xml
           retention-days: 7
+
+      - name: Warn on test timing upload failure
+        if: ${{ !cancelled() && steps.timings.outcome == 'failure' }}
+        run: echo '::warning title=Test timing upload failed::See the test step log for the slowest durations.'
 
 # -----------------------------------------------------------------------------
 # 4) Documentation build

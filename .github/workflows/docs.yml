@@ -65,12 +65,14 @@ jobs:
       # https://github.com/actions/deploy-pages/issues/451
       - name: Deploy Sphinx Docs to GitHub Pages
         id: gh_pages_deployment
-        continue-on-error: true
+        continue-on-error: true  # rhiza-allow: the retry below must succeed if this attempt fails
         uses: actions/deploy-pages@v5
 
       - name: Wait before retrying deployment
         if: steps.gh_pages_deployment.outcome == 'failure'
-        run: sleep 60
+        run: |
+          echo '::warning title=Pages deployment failed::Retrying with the same documentation artifact in 60 seconds.'
+          sleep 60
 
       - name: Retry Sphinx Docs deployment to GitHub Pages
         id: gh_pages_deployment_retry
