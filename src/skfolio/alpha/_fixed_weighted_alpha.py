@@ -11,7 +11,12 @@ import numpy as np
 import sklearn.utils.metadata_routing as skm
 
 import skfolio.typing as skt
-from skfolio._constants import _EXPOSURES, _IDIO_VARIANCES, _PASSTHROUGH
+from skfolio._constants import (
+    _EXPOSURES,
+    _IDIO_VARIANCES,
+    _MIN_COVERAGE_RTOL,
+    _PASSTHROUGH,
+)
 from skfolio.alpha import ForecastUnit
 from skfolio.alpha._base import BaseAlpha, BaseAlphaDescriptorComposition
 from skfolio.containers import AssetPanel
@@ -252,7 +257,9 @@ class FixedWeightedAlpha(BaseAlphaDescriptorComposition, BaseAlpha):
         )
         total_abs_weight = float(abs_weights.sum())
         coverage = safe_divide(available_abs_weight, total_abs_weight, fill_value=0.0)
-        composite[coverage < self.min_coverage] = np.nan
+        # Rounding errors in the weight sums can push coverage just below the threshold.
+        min_coverage = float(self.min_coverage) * (1.0 - _MIN_COVERAGE_RTOL)
+        composite[coverage < min_coverage] = np.nan
         return composite
 
     def _compute_alpha(

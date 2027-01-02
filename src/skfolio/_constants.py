@@ -1,4 +1,4 @@
-"""Internal string constants used across skfolio."""
+"""Internal constants used across skfolio."""
 
 # Copyright (c) 2023-2026
 # Author: Hugo Delatte <hugo.delatte@skfoliolabs.com>
@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 _ANNUALIZATION_FACTOR_DEFAULT = 252.0
+_MIN_COVERAGE_RTOL = 1e-12
 
 _TRANSACTION_COSTS = "transaction_costs"
 _MANAGEMENT_FEES = "management_fees"
