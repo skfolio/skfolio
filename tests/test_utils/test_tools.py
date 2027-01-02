@@ -182,6 +182,13 @@ def test_safe_indexing_sequence_nullable_boolean_mask(container):
     assert safe_indexing(values, indices) == ["a", "c"]
 
 
+@pytest.mark.parametrize("container", [list, tuple, UserList])
+@pytest.mark.parametrize("mask", [[True, False], [True, False, True, False]])
+def test_safe_indexing_sequence_rejects_wrong_length_mask(container, mask):
+    with pytest.raises(IndexError, match="boolean"):
+        safe_indexing(container(["a", "b", "c"]), mask)
+
+
 def test_check_method_params_slices_sparse_metadata():
     X = np.arange(24).reshape(6, 4)
     params = {"metadata": sp.coo_matrix(X)}

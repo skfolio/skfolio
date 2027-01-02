@@ -326,6 +326,7 @@ def safe_indexing(
 
     indices : int, array-like, slice, or None
         An integer, integer indices, a boolean mask, slice, or None.
+        A boolean mask must have one entry per item along the selected axis.
         When `None`, the entire data is returned.
         When a `slice`, standard Python slicing is used (zero-copy for
         NumPy arrays and :class:`~skfolio.containers.AssetPanel`).
@@ -364,6 +365,10 @@ def safe_indexing(
         # Sequence indexing preserves ragged values and mixed element types.
         indices_array = np.asarray(indices)
         if getattr(indices, "dtype", indices_array.dtype).kind == "b":
+            if len(indices_array) != len(X):
+                raise IndexError(
+                    f"boolean mask has length {len(indices_array)}, expected {len(X)}"
+                )
             return list(compress(X, indices_array))
         return [X[index] for index in indices_array]
 
