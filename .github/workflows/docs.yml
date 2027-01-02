@@ -11,6 +11,7 @@ on:
 jobs:
   deploy:
     runs-on: ubuntu-22.04
+    timeout-minutes: 90
     # Same reasoning as the release job it chains from: only the canonical repository
     # publishes the documentation site.
     if: >-
