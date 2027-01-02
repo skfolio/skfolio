@@ -169,11 +169,16 @@ class Graph:
             )
         if output_format == "adjacency":
             if isinstance(self._adjacency, sps.csr_array):
-                return pd.DataFrame.sparse.from_spmatrix(
+                frame = pd.DataFrame.sparse.from_spmatrix(
                     self._adjacency,
                     index=self._nodes.copy(),
                     columns=self._nodes.copy(),
                 )
+                # All columns share the matrix dtype. pandas 3.0 can use NaN
+                # for implicit entries, but absent edges have weight zero.
+                if not frame.empty and pd.isna(frame.iloc[:, 0].dtype.fill_value):
+                    return frame.fillna(0.0)
+                return frame
             return pd.DataFrame(
                 self._adjacency,
                 index=self._nodes.copy(),

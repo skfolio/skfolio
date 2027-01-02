@@ -48,7 +48,8 @@ def test_graph_to_dataframe(sparse, dtype):
         frame.sparse.to_dense() if sparse else frame, expected
     )
     if sparse:
-        assert all(isinstance(dtype, pd.SparseDtype) for dtype in frame.dtypes)
+        assert all(column == pd.SparseDtype(dtype, 0.0) for column in frame.dtypes)
+        assert frame.sparse.density == np.count_nonzero(adjacency) / adjacency.size
         frame["Z"].array.sp_values[:] = 99
     else:
         frame.iloc[0, 0] = 99
