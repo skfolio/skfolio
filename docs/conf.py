@@ -624,6 +624,7 @@ TUTORIAL_ORDER = {
         "plot_16_mip_threshold_constraints.py",
         "plot_custom_constraint.py",
         "plot_17_failure_and_fallbacks.py",
+        "plot_18_nonlinear_shrinkage.py",
     ),
     "factor_models": (
         "plot_characteristics_factor_model.py",
