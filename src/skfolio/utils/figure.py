@@ -46,6 +46,9 @@ def plot_kde_distributions(
     """
     Plot the Kernel Density Estimate (KDE) of return distributions for multiple assets.
 
+    If a return is NaN, the KDE for that asset skips the return and its weight. Returns
+    for other assets in the same row are still used.
+
     Parameters
     ----------
     X : DataFrame of shape (n_observations, n_assets)
@@ -53,8 +56,8 @@ def plot_kde_distributions(
         observation.
 
     sample_weight : array-like of shape (n_observations,), optional
-        Nonnegative observation weights for the weighted traces. Each asset excludes
-        missing returns and their corresponding weights.
+        Weights to apply to each observation when computing the KDE. If None, equal
+        weighting is used. Weights must be finite and nonnegative.
 
     percentile_cutoff : float, default=None
         Percentile cutoff for tail truncation (percentile), in percent.
@@ -68,7 +71,7 @@ def plot_kde_distributions(
     unweighted_suffix : str, default=""
         Suffix to append to asset names for unweighted KDE traces.
 
-    weighted_suffix : str, default="weighted"
+    weighted_suffix : str, default="with Sample Weight"
         Suffix to append to asset names for weighted KDE traces.
 
     Returns
@@ -143,15 +146,16 @@ def kde_curve(
     Parameters
     ----------
     x : array-like of shape (n_observations,)
-        Sample values for which the KDE is computed.
+        One-dimensional array of sample values for which the KDE is computed.
 
     sample_weight : array-like of shape (n_observations,), optional
-        Finite, nonnegative observation weights. If None, all observations have equal
-        weight.
+        Weights to apply to each observation when computing the KDE. If None, equal
+        weighting is used. Weights must be finite and nonnegative.
 
     percentile_cutoff : float, default=None
-        For a cutoff of p, the grid spans the p-th to the (100 - p)-th percentiles of
-        the observed values. If None, it spans their full range.
+        Percentage to exclude from each tail of the plot. For example, a cutoff of 1
+        evaluates the KDE from the 1st to the 99th percentile. If None, the full range
+        of observed values is used.
 
     Returns
     -------
@@ -165,7 +169,8 @@ def kde_curve(
     Raises
     ------
     ValueError
-        If `x` is not one-dimensional or `sample_weight` is invalid.
+        If `x` is not one-dimensional, or if `sample_weight` does not contain one
+        finite, nonnegative weight per observation.
     """
     x = np.asarray(x, dtype=float)
     if x.ndim != 1:
@@ -214,11 +219,11 @@ def kde_trace(
     Parameters
     ----------
     x : array-like of shape (n_observations,)
-        Sample values for which the KDE is computed.
+        One-dimensional array of sample values for which the KDE is computed.
 
     sample_weight : array-like of shape (n_observations,) or None
-        Finite, nonnegative observation weights. If None, all observations have equal
-        weight.
+        Weights to apply to each observation when computing the KDE. If None, equal
+        weighting is used. Weights must be finite and nonnegative.
 
     percentile_cutoff : float or None
         Percentile cutoff for tail truncation (percentile), in percent.
