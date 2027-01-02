@@ -123,6 +123,50 @@ def test_dominate():
     assert not dominate(np.array([2, 3, 4]), np.array([1, 2, 5]))
 
 
+@pytest.mark.parametrize("nan_position", range(3))
+@pytest.mark.parametrize("nan_in_first", [False, True])
+def test_dominate_nan_is_incomparable(nan_position, nan_in_first):
+    fitness_1 = np.array([2.0, 2.0, 2.0])
+    fitness_2 = np.array([1.0, 1.0, 1.0])
+    (fitness_1 if nan_in_first else fitness_2)[nan_position] = np.nan
+
+    assert not dominate(fitness_1, fitness_2)
+    assert not dominate(fitness_2, fitness_1)
+
+
+@pytest.mark.parametrize(
+    ("fitness_1", "fitness_2", "expected"),
+    [
+        ([np.inf, 2.0], [np.inf, 1.0], True),
+        ([-np.inf, 2.0], [-np.inf, 1.0], True),
+        ([np.inf, 1.0], [2.0, 1.0], True),
+        ([1.0, -np.inf], [1.0, 2.0], False),
+        ([np.inf, -np.inf], [np.inf, -np.inf], False),
+    ],
+)
+def test_dominate_infinite_objectives(fitness_1, fitness_2, expected):
+    assert dominate(np.array(fitness_1), np.array(fitness_2)) == expected
+
+
+@pytest.mark.parametrize("first_front_only", [False, True])
+def test_non_dominated_sort_nan_objectives(first_front_only):
+    # Ignoring the NaNs would create the cycle 1 -> 0 -> 2 -> 1.
+    fitnesses = np.array(
+        [
+            [np.nan, 1.0, 0.0],
+            [0.0, np.nan, 1.0],
+            [1.0, 0.0, np.nan],
+            [2.0, 2.0, 2.0],
+            [1.0, 1.0, 1.0],
+        ]
+    )
+
+    # Check the first front before full sorting so a regression fails without looping.
+    assert non_dominated_sort(fitnesses, True) == [[0, 1, 2, 3]]
+    expected = [[0, 1, 2, 3]] if first_front_only else [[0, 1, 2, 3], [4]]
+    assert non_dominated_sort(fitnesses, first_front_only) == expected
+
+
 @pytest.mark.parametrize(
     ("shape_1", "shape_2"),
     [
