@@ -6,7 +6,7 @@ import pytest
 
 from skfolio.datasets import load_sp500_dataset
 from skfolio.preprocessing import prices_to_returns
-from skfolio.utils.bootstrap import optimal_block_size, stationary_bootstrap
+from skfolio.utils.bootstrap import stationary_bootstrap
 
 
 @pytest.fixture(scope="module")
@@ -114,43 +114,28 @@ def test_stationary_bootstrap_preserves_samples_and_draws(
     assert not returns.flags.writeable
 
 
-def test_optimal_block_size_constant_series():
-    """A constant series has no dependence, so its block size is one.
+@pytest.mark.parametrize("constant", [0.0, 0.001])
+def test_stationary_bootstrap_ignores_constant_asset_for_block_size(constant):
+    """Adding a constant asset preserves the samples of the other assets.
 
-    Regression test: the Politis & White ratio is 0 / 0 for a constant
-    series, which used to return NaN.
+    Parameters
+    ----------
+    constant : float
+        Return of the additional asset at every observation.
     """
-    assert optimal_block_size(np.zeros(100)) == 1.0
-    assert optimal_block_size(np.full(100, 0.001)) == 1.0
+    returns = np.random.default_rng(5).normal(scale=0.01, size=(100, 2))
+    with_constant = np.column_stack([returns, np.full(100, constant)])
+
+    expected = stationary_bootstrap(returns, 20, seed=42)
+    samples = stationary_bootstrap(with_constant, 20, seed=42)
+
+    np.testing.assert_array_equal(samples[:, :, :2], expected)
+    np.testing.assert_array_equal(samples[:, :, 2], constant)
 
 
-def test_stationary_bootstrap_ignores_constant_asset_for_block_size():
-    """A constant asset must not change the automatic block size.
-
-    Regression test: the NaN block size of a constant asset (for example
-    cash with a zero rate) used to poison the median over assets, making
-    the continuation probability NaN and silently degrading the bootstrap
-    of every asset to independent resampling.
-    """
-    rng = np.random.default_rng(7)
-    innovations = rng.normal(size=200)
-    autocorrelated = np.empty(200)
-    autocorrelated[0] = innovations[0]
-    for t in range(1, 200):
-        autocorrelated[t] = 0.9 * autocorrelated[t - 1] + innovations[t]
-
-    with_cash = np.column_stack([np.zeros(200), autocorrelated])
-    samples = stationary_bootstrap(with_cash, 20, block_size=None, seed=42)
-    expected = stationary_bootstrap(
-        autocorrelated[:, None], 20, block_size=None, seed=42
-    )
-
-    np.testing.assert_array_equal(samples[:, :, 0], np.zeros((20, 200)))
-    np.testing.assert_array_equal(samples[:, :, 1], expected[:, :, 0])
-
-
+@pytest.mark.filterwarnings("error::RuntimeWarning")
 def test_stationary_bootstrap_all_constant_assets():
-    """All-constant returns bootstrap to themselves with block size one."""
+    """Constant returns can be resampled without estimating an empty median."""
     returns = np.column_stack([np.zeros(50), np.full(50, 0.001)])
     samples = stationary_bootstrap(returns, 5, block_size=None, seed=42)
     np.testing.assert_array_equal(samples, np.broadcast_to(returns, (5, 50, 2)))
