@@ -92,7 +92,9 @@ class DropCorrelated(skf.SelectorMixin, skb.BaseEstimator):
         # Keep pair ranking and mean-correlation decisions on the same scale.
         if self.absolute:
             corr = np.abs(corr)
-        mean_corr = corr.mean(axis=0)
+        # The correlation with a constant asset is undefined (NaN). Exclude it so that it
+        # does not make every average NaN.
+        mean_corr = np.nan_to_num(corr).mean(axis=0)
 
         triu_idx = np.triu_indices(n_assets, 1)
 
