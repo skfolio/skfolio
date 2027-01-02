@@ -1118,6 +1118,81 @@ class TestRollingRealizedFactorAttribution:
                 decimal=10,
             )
 
+    @pytest.mark.parametrize("compute_uncertainty", [False, True])
+    def test_families_match_single_attribution_when_ranking_changes(
+        self, compute_uncertainty
+    ):
+        """Test that family values keep their label when the family ranking changes."""
+        window_size = 60
+        n_observations, n_assets, n_factors = 2 * window_size, 6, 3
+        rng = np.random.default_rng(0)
+        factor_returns = rng.normal(scale=0.01, size=(n_observations, n_factors))
+        # The first factor dominates the first window and the last factor the second.
+        factor_returns[:window_size, 0] *= 5
+        factor_returns[window_size:, 2] *= 5
+        exposures = rng.normal(loc=1, scale=0.3, size=(n_assets, n_factors))
+        exposures = exposures * rng.uniform(0.8, 1.2, size=(n_observations, 1, 1))
+        idio_returns = rng.normal(scale=0.002, size=(n_observations, n_assets))
+        weights = np.full(n_assets, 1 / n_assets)
+        asset_returns = (exposures @ factor_returns[:, :, np.newaxis])[:, :, 0]
+        observation_inputs = {
+            "factor_returns": factor_returns,
+            "portfolio_returns": (asset_returns + idio_returns) @ weights,
+            "exposures": exposures,
+            "idio_returns": idio_returns,
+        }
+        if compute_uncertainty:
+            observation_inputs["regression_weights"] = np.ones_like(idio_returns)
+            observation_inputs["idio_variances"] = np.full_like(idio_returns, 4e-6)
+        static_inputs = {
+            "weights": weights,
+            "factor_names": np.array(["momentum", "energy", "rates"]),
+            "asset_names": np.array([f"asset_{i}" for i in range(n_assets)]),
+            "factor_families": np.array(["Style", "Industry", "Macro"]),
+            "compute_uncertainty": compute_uncertainty,
+            "exposure_lag": 0,
+        }
+
+        rolling = rolling_realized_factor_attribution(
+            **observation_inputs,
+            **static_inputs,
+            observations=np.arange(n_observations),
+            window_size=window_size,
+            step=window_size,
+        )
+        singles = [
+            realized_factor_attribution(
+                **{
+                    name: values[start : start + window_size]
+                    for name, values in observation_inputs.items()
+                },
+                **static_inputs,
+            )
+            for start in (0, window_size)
+        ]
+
+        assert singles[0].families.names[0] == "Style"
+        assert singles[1].families.names[0] == "Macro"
+
+        fields = [
+            "exposure",
+            "exposure_std",
+            "vol_contrib",
+            "pct_total_variance",
+            "mu_contrib",
+        ]
+        if compute_uncertainty:
+            fields.append("mu_contrib_uncertainty")
+        for i, single in enumerate(singles):
+            position = {name: j for j, name in enumerate(single.families.names)}
+            order = [position[name] for name in rolling.families.names]
+            for field in fields:
+                np.testing.assert_allclose(
+                    getattr(rolling.families, field)[i],
+                    getattr(single.families, field)[order],
+                    err_msg=f"{field} in window {i}",
+                )
+
     # === DataFrame Output Tests ===
 
     def test_factors_df_multiindex(self, rolling_static_model):
