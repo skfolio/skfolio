@@ -128,9 +128,12 @@ def test_min_coverage_masks_low_coverage_cells(simple_panel):
     ("weights", "missing", "min_coverage", "covered"),
     [
         (None, None, 1.0, True),  # Six weights of 1/6 add up to less than 1
+        ([0.1] * 10, None, np.float32(1.0), True),
+        (np.array([0.27, 0.66, 0.07], dtype=np.float32), None, 1.0, True),
         ([0.1, 0.2, 0.7], 1, 0.8, True),  # 0.1 + 0.7 < 0.8
         ([0.333333, 0.333333, 0.333333], None, 1.0, True),
         ([1 - 1e-6, 1e-6], 1, 1.0, False),
+        ([2e-13, 1 - 2e-13], 1, 1e-12, False),
     ],
 )
 def test_min_coverage_at_threshold(

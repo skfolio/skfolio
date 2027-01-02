@@ -157,8 +157,10 @@ class TestFixedWeights:
         ("weights", "missing", "min_coverage", "covered"),
         [
             ([0.1] * 10, None, 1.0, True),  # The running sum is less than 1
+            ([0.1] * 10, None, np.float32(1.0), True),
             ([0.1, 0.2, 0.7], 1, 0.8, True),  # 0.1 + 0.7 < 0.8
             ([1 - 1e-6, 1e-6], 1, 1.0, False),
+            ([2e-13, 1 - 2e-13], 1, 1e-12, False),
         ],
     )
     def test_min_coverage_at_threshold(
