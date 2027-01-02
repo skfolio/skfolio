@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from sklearn import config_context
 
-from skfolio import PerfMeasure
+from skfolio import PerfMeasure, RatioMeasure
 from skfolio.pre_selection import SelectKExtremes
 
 
@@ -31,6 +31,19 @@ def test_select_k_extremes(X):
         new_X = model.fit_transform(X)
         lowest = X.columns[np.argsort(means)][:10]
         assert set(new_X.columns) == set(lowest)
+
+
+@pytest.mark.parametrize("highest", [True, False])
+def test_select_k_extremes_ignores_nan_measure(highest):
+    rng = np.random.default_rng(0)
+    # Asset 1 has zero returns, so its Sharpe ratio is NaN (0 / 0).
+    X = rng.normal([0.002, 0.0, 0.0005, 0.001], [0.01, 0.0, 0.01, 0.01], (100, 4))
+    expected = [True, False, False, True] if highest else [False, False, True, True]
+    with pytest.warns(RuntimeWarning, match="invalid value"):
+        model = SelectKExtremes(
+            k=2, measure=RatioMeasure.SHARPE_RATIO, highest=highest
+        ).fit(X)
+    np.testing.assert_array_equal(model.to_keep_, expected)
 
 
 @pytest.mark.parametrize("k", [0, -1])
