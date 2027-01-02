@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import pytest
+import scipy.stats as st
 
 import skfolio.measures as mt
 from skfolio import (
@@ -17,6 +18,7 @@ from skfolio import (
     FailedPortfolio,
     MultiPeriodPortfolio,
     PerfMeasure,
+    Population,
     Portfolio,
     RatioMeasure,
     RiskMeasure,
@@ -2216,3 +2218,52 @@ def test_empty_multi_period_dependency_exposure(history):
         MultiPeriodPortfolio().dependency_exposure(
             GraphSeries([graph]) if history else graph
         )
+
+
+@pytest.mark.parametrize("percentile_cutoff", [None, 1.0])
+@pytest.mark.parametrize("weighted", [False, True])
+def test_returns_distribution_ignores_failed_periods(
+    portfolio_and_returns_with_failed_ptf, percentile_cutoff, weighted
+):
+    """Compare both plots with a KDE fitted to the two successful periods.
+
+    Parameters
+    ----------
+    portfolio_and_returns_with_failed_ptf : tuple of MultiPeriodPortfolio and ndarray
+        Portfolio with a failed middle period and its expected returns.
+    percentile_cutoff : float or None
+        Percentile excluded from each tail of the plot.
+    weighted : bool
+        Whether to assign unequal sample weights across the three periods.
+    """
+    portfolio, returns = portfolio_and_returns_with_failed_ptf
+    valid = ~np.isnan(returns)
+    sample_weight = None
+    if weighted:
+        sample_weight = np.arange(1, len(returns) + 1, dtype=float)
+        portfolio.sample_weight = sample_weight / sample_weight.sum()
+        sample_weight = sample_weight[valid]
+
+    returns = returns[valid]
+    cutoff = percentile_cutoff or 0.0
+    lower, upper = np.percentile(returns, [cutoff, 100 - cutoff])
+    expected_x = np.linspace(lower, upper, 500)
+    expected_y = st.gaussian_kde(returns, weights=sample_weight)(expected_x)
+
+    for obj in (portfolio, Population([portfolio])):
+        trace = obj.plot_returns_distribution(percentile_cutoff).data[0]
+        np.testing.assert_allclose(trace.x, expected_x)
+        np.testing.assert_allclose(trace.y, expected_y)
+
+
+def test_returns_distribution_without_observed_returns():
+    """Failed portfolios are plotted without raising."""
+    X = np.random.default_rng(0).normal(scale=0.01, size=(60, 3))
+    failed = FailedPortfolio(X=X[:30])
+    mpp = MultiPeriodPortfolio([failed, FailedPortfolio(X=X[30:])])
+    success = Portfolio(X=X, weights=[0.3, 0.3, 0.4])
+
+    assert len(failed.plot_returns_distribution().data[0].x) == 0
+    assert len(mpp.plot_returns_distribution().data[0].x) == 0
+    traces = Population([mpp, success]).plot_returns_distribution().data
+    assert [len(trace.x) for trace in traces] == [0, 500]

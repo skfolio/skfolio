@@ -15,7 +15,8 @@ import plotly.express as px
 import plotly.graph_objects as go
 import scipy.stats as st
 
-from skfolio.typing import FloatArray
+from skfolio.typing import ArrayLike, FloatArray
+from skfolio.utils.tools import _validate_sample_weight
 
 
 def format_plot_label(name: str) -> str:
@@ -36,7 +37,7 @@ def format_period(observations: np.ndarray) -> str:
 
 def plot_kde_distributions(
     X: pd.DataFrame,
-    sample_weight: FloatArray | None = None,
+    sample_weight: ArrayLike | None = None,
     percentile_cutoff: float | None = None,
     title: str = "Distribution of Asset Returns",
     unweighted_suffix: str = "",
@@ -45,15 +46,18 @@ def plot_kde_distributions(
     """
     Plot the Kernel Density Estimate (KDE) of return distributions for multiple assets.
 
+    If a return is NaN, the KDE for that asset skips the return and its weight. Returns
+    for other assets in the same row are still used.
+
     Parameters
     ----------
     X : DataFrame of shape (n_observations, n_assets)
         Return data where each column corresponds to an asset and each row to an
         observation.
 
-    sample_weight : ndarray of shape (n_observations,), optional
-        Weights to apply to each observation when computing the KDE.
-        If None, equal weighting is used.
+    sample_weight : array-like of shape (n_observations,), optional
+        Weights to apply to each observation when computing the KDE. If None, equal
+        weighting is used. Weights must be finite and nonnegative.
 
     percentile_cutoff : float, default=None
         Percentile cutoff for tail truncation (percentile), in percent.
@@ -67,7 +71,7 @@ def plot_kde_distributions(
     unweighted_suffix : str, default=""
         Suffix to append to asset names for unweighted KDE traces.
 
-    weighted_suffix : str, default="weighted"
+    weighted_suffix : str, default="with Sample Weight"
         Suffix to append to asset names for weighted KDE traces.
 
     Returns
@@ -129,9 +133,77 @@ def plot_kde_distributions(
     return fig
 
 
+def kde_curve(
+    x: ArrayLike,
+    sample_weight: ArrayLike | None = None,
+    percentile_cutoff: float | None = None,
+) -> tuple[FloatArray, FloatArray]:
+    """Evaluate a Gaussian kernel density estimate (KDE) on 500 evenly spaced points.
+
+    NaN values, such as the returns of failed periods, are skipped together with their
+    sample weights.
+
+    Parameters
+    ----------
+    x : array-like of shape (n_observations,)
+        One-dimensional array of sample values for which the KDE is computed.
+
+    sample_weight : array-like of shape (n_observations,), optional
+        Weights to apply to each observation when computing the KDE. If None, equal
+        weighting is used. Weights must be finite and nonnegative.
+
+    percentile_cutoff : float, default=None
+        Percentage to exclude from each tail of the plot. For example, a cutoff of 1
+        evaluates the KDE from the 1st to the 99th percentile. If None, the full range
+        of observed values is used.
+
+    Returns
+    -------
+    xs : ndarray
+        Evaluation points. Both arrays are empty if fewer than two distinct observed
+        values have positive weight.
+
+    ys : ndarray
+        Estimated density at each evaluation point.
+
+    Raises
+    ------
+    ValueError
+        If `x` is not one-dimensional, or if `sample_weight` does not contain one
+        finite, nonnegative weight per observation.
+    """
+    x = np.asarray(x, dtype=float)
+    if x.ndim != 1:
+        raise ValueError("x must be a 1D array.")
+    if sample_weight is not None:
+        sample_weight = _validate_sample_weight(sample_weight, n_observations=len(x))
+
+    observed = ~np.isnan(x)
+    if not observed.all():
+        x = x[observed]
+        if sample_weight is not None:
+            sample_weight = sample_weight[observed]
+
+    # Zero-weight observations affect the plot range but not the sample variance.
+    values = x
+    if sample_weight is not None and np.any(sample_weight == 0):
+        values = x[sample_weight > 0]
+    if values.size < 2 or values.min() == values.max():
+        return np.array([]), np.array([])
+
+    if percentile_cutoff is None:
+        lower, upper = x.min(), x.max()
+    else:
+        lower, upper = np.percentile(x, [percentile_cutoff, 100.0 - percentile_cutoff])
+
+    xs = np.linspace(lower, upper, 500)
+    ys = st.gaussian_kde(x, weights=sample_weight)(xs)
+    return xs, ys
+
+
 def kde_trace(
-    x: FloatArray,
-    sample_weight: FloatArray | None,
+    x: ArrayLike,
+    sample_weight: ArrayLike | None,
     percentile_cutoff: float | None,
     name: str,
     line_color: str,
@@ -146,14 +218,14 @@ def kde_trace(
 
     Parameters
     ----------
-    x : ndarray of shape (n_observations,)
+    x : array-like of shape (n_observations,)
         One-dimensional array of sample values for which the KDE is computed.
 
-    sample_weight : ndarray of shape (n_observations,), optional
-        Weights to apply to each observation when computing the KDE.
-        If None, equal weighting is used.
+    sample_weight : array-like of shape (n_observations,) or None
+        Weights to apply to each observation when computing the KDE. If None, equal
+        weighting is used. Weights must be finite and nonnegative.
 
-    percentile_cutoff : float, default=None
+    percentile_cutoff : float or None
         Percentile cutoff for tail truncation (percentile), in percent.
         - If a float p is provided, the distribution support is truncated at
           the p-th and (100 - p)-th percentiles.
@@ -183,14 +255,7 @@ def kde_trace(
     go.Scatter
         A Plotly Scatter trace with the KDE line and shaded area under the curve.
     """
-    if percentile_cutoff is None:
-        lower, upper = np.min(x), np.max(x)
-    else:
-        lower = np.percentile(x, percentile_cutoff)
-        upper = np.percentile(x, 100.0 - percentile_cutoff)
-
-    xs = np.linspace(lower, upper, 500)
-    ys = st.gaussian_kde(x, weights=sample_weight)(xs)
+    xs, ys = kde_curve(x, sample_weight, percentile_cutoff)
 
     # build RGBA fill color from the line_color hex
     r, g, b = tuple(int(line_color.lstrip("#")[i : i + 2], 16) for i in (0, 2, 4))

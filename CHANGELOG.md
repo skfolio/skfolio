@@ -2,6 +2,39 @@
 
 <!-- version list -->
 
+## v1.18.14 (2027-01-02)
+
+### Bug Fixes
+
+- **factor-exposure**: Rounding error in min_coverage
+  ([#624](https://github.com/skfolio/skfolio/pull/624),
+  [`53be0f1`](https://github.com/skfolio/skfolio/commit/53be0f19e8f4f19992e7dcbd47b702a26c09ade2))
+
+
+## v1.18.13 (2027-01-02)
+
+### Bug Fixes
+
+- **portfolio**: Skip failed Portfolio in returns distribution plots
+  ([#623](https://github.com/skfolio/skfolio/pull/623),
+  [`29606ac`](https://github.com/skfolio/skfolio/commit/29606ac49fa7a8ecfbeec35314195b35db6c3fe9))
+
+### Documentation
+
+- **moments**: Clarify which mean EWCovariance uses
+  ([#562](https://github.com/skfolio/skfolio/pull/562),
+  [`2d7fab6`](https://github.com/skfolio/skfolio/commit/2d7fab6497e137f0a916205605b1cb9a160f5255))
+
+
+## v1.18.12 (2027-01-01)
+
+### Bug Fixes
+
+- **distribution**: Keep Clayton and Gumbel copulas accurate under strong dependence
+  ([#622](https://github.com/skfolio/skfolio/pull/622),
+  [`4375bd7`](https://github.com/skfolio/skfolio/commit/4375bd77504182f2ab7e658e8ab716bed744d289))
+
+
 ## v1.18.11 (2027-01-01)
 
 ### Bug Fixes
